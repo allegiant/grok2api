@@ -17,6 +17,7 @@ import (
 	accountapp "github.com/chenyme/grok2api/backend/internal/application/account"
 	accountsyncapp "github.com/chenyme/grok2api/backend/internal/application/accountsync"
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/repository"
 	"github.com/chenyme/grok2api/backend/internal/shared/response"
 	"github.com/gin-gonic/gin"
@@ -168,7 +169,7 @@ func (h *Handler) Register(router *gin.RouterGroup) {
 	router.POST("/accounts/:id/clear-cooldown", h.clearCooldown)
 	router.POST("/accounts/:id/refresh-token", h.refreshToken)
 	router.POST("/accounts/:id/refresh-billing", h.refreshBilling)
-	router.POST("/accounts/:id/refresh-quota", h.refreshWebQuota)
+	router.POST("/accounts/:id/refresh-quota", h.refreshQuota)
 }
 
 type updateRequest struct {
@@ -1142,13 +1143,13 @@ func readAccountImportDocuments(c *gin.Context, fileDescription string) ([][]byt
 	return documents, true
 }
 
-func (h *Handler) refreshWebQuota(c *gin.Context) {
+func (h *Handler) refreshQuota(c *gin.Context) {
 	id, ok := pathID(c)
 	if !ok {
 		return
 	}
-	if _, err := h.service.RefreshQuota(c.Request.Context(), id); err != nil {
-		h.writeServiceError(c, "quotaRefreshFailed", err, http.StatusBadGateway, "同步 Provider 额度失败")
+	if windows, err := h.service.RefreshQuota(c.Request.Context(), id); err != nil {
+		h.writeQuotaRefreshError(c, err, len(windows) > 0)
 		return
 	}
 	value, err := h.service.Get(c.Request.Context(), id)
@@ -1157,6 +1158,25 @@ func (h *Handler) refreshWebQuota(c *gin.Context) {
 		return
 	}
 	response.Success(c, http.StatusOK, newAccountResponse(value))
+}
+
+func (h *Handler) writeQuotaRefreshError(c *gin.Context, err error, snapshotSaved bool) {
+	code, message := "quotaRefreshFailed", "同步账号额度失败"
+	switch {
+	case snapshotSaved:
+		code, message = "quotaRefreshFollowUpFailed", "额度已更新，但后续状态同步失败。请检查账号状态。"
+	case errors.Is(err, provider.ErrQuotaBinding):
+		code, message = "quotaRefreshBindingConflict", "当前节点的作用域不匹配。请在「代理配置」中为此账号绑定 Grok Web 节点，再同步额度。"
+	case errors.Is(err, provider.ErrConsoleUnlinked):
+		code, message = "quotaRefreshConsoleUnlinked", "此 Grok Console 账号未与 Cursor 关联，没有可同步的 Console 额度。"
+	case errors.Is(err, provider.ErrUnauthorized):
+		code, message = "quotaRefreshAuthRejected", "上游拒绝了此账号的授权。请检查账号的授权状态。"
+	case errors.Is(err, provider.ErrEgressBlocked):
+		code, message = "quotaRefreshEgressBlocked", "上游暂时拒绝了该出口的额度查询。请稍后重试。"
+	case errors.Is(err, context.DeadlineExceeded):
+		code, message = "quotaRefreshTimeout", "同步账号额度超时。请稍后重试。"
+	}
+	h.writeServiceError(c, code, err, http.StatusBadGateway, message)
 }
 
 func (h *Handler) exportCredentials(c *gin.Context) {

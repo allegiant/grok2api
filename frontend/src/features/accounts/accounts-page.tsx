@@ -520,11 +520,15 @@ export function AccountsPage() {
 
   const quotaMutation = useMutation({
     mutationFn: refreshAccountQuota,
-    onSuccess: () => {
-      invalidateAccountData();
-      toast.success(t("accounts.billingRefreshed"));
+    onSuccess: () => toast.success(t("accounts.billingRefreshed")),
+    onError: (error) => {
+      if (error instanceof ApiError && error.requestId) {
+        toast.error(error.message, { description: `${t("audits.requestId")} ${error.requestId}` });
+        return;
+      }
+      showError(error);
     },
-    onError: showError,
+    onSettled: invalidateAccountData,
   });
 
   const webConfirmationMutation = useMutation({
@@ -2112,7 +2116,9 @@ export function AccountsPage() {
                         <SelectContent>
                           {bindableEgressNodes.map((node) => (
                             <SelectItem key={node.id} value={node.id}>
-                              {node.name} ({node.assignedAccountCount}{node.accountCapacity > 0 ? ` / ${node.accountCapacity}` : ` / ${t("settings.egress.unlimited")}`})
+                              {node.name}
+                              {provider === "grok_console" && <> · {node.scope === "grok_web" ? t("settings.egress.scopeWeb") : t("console.name")}</>}
+                              {" "}({node.assignedAccountCount}{node.accountCapacity > 0 ? ` / ${node.accountCapacity}` : ` / ${t("settings.egress.unlimited")}`})
                             </SelectItem>
                           ))}
                         </SelectContent>

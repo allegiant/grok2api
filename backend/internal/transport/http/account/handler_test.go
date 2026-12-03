@@ -145,6 +145,33 @@ func TestWriteServiceErrorUsesCredentialLimitCodes(t *testing.T) {
 	}
 }
 
+func TestQuotaRefreshReturnsSafeCauseAndRequestID(t *testing.T) {
+	for _, test := range []struct {
+		cause error
+		saved bool
+		code  string
+	}{
+		{provider.ErrQuotaBinding, false, "quotaRefreshBindingConflict"},
+		{errors.Join(provider.ErrUnauthorized, provider.ErrConsoleUnlinked), false, "quotaRefreshConsoleUnlinked"},
+		{provider.ErrUnauthorized, false, "quotaRefreshAuthRejected"},
+		{provider.ErrEgressBlocked, false, "quotaRefreshEgressBlocked"},
+		{context.DeadlineExceeded, false, "quotaRefreshTimeout"},
+		{provider.ErrUnauthorized, true, "quotaRefreshFollowUpFailed"},
+		{errors.New("unexpected upstream failure"), false, "quotaRefreshFailed"},
+	} {
+		t.Run(test.code, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Set("requestId", "quota-test-id")
+			new(Handler).writeQuotaRefreshError(c, fmt.Errorf("private upstream detail: %w", test.cause), test.saved)
+			body := recorder.Body.String()
+			if recorder.Code != http.StatusBadGateway || !strings.Contains(body, `"code":"`+test.code+`"`) || !strings.Contains(body, `"requestId":"quota-test-id"`) || strings.Contains(body, "private upstream detail") {
+				t.Fatalf("status=%d response=%s", recorder.Code, body)
+			}
+		})
+	}
+}
+
 func TestCredentialExportRejectsOffsetPagination(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
