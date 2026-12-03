@@ -21,7 +21,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { EgressAutomation, EgressSources } from "@/features/settings/egress-operations";
 import { EgressProxyProfiles } from "@/features/settings/egress-proxy-profiles";
-import { cleanupUnhealthyEgressNodes, createEgressNode, deleteEgressNode, deleteEgressNodes, getEgressNodeProxyURL, getEgressProxyProfile, importEgressText, listEgressProxyProfiles, listEgressNodes, previewUnhealthyEgressNodes, refreshEgressClearance, testEgressNode, updateEgressNode, updateEgressNodesEnabled, type ClearanceMode, type EgressIPProbeDTO, type EgressNodeDTO, type EgressNodeInput, type EgressScope } from "@/features/settings/settings-api";
+import { cleanupUnhealthyEgressNodes, createEgressNode, deleteEgressNode, deleteEgressNodes, getEgressNodeProxyURL, getEgressOperationsConfig, getEgressProxyProfile, importEgressText, listEgressProxyProfiles, listEgressNodes, previewUnhealthyEgressNodes, refreshEgressClearance, testEgressNode, updateEgressNode, updateEgressNodesEnabled, type ClearanceMode, type EgressIPProbeDTO, type EgressNodeDTO, type EgressNodeInput, type EgressScope } from "@/features/settings/settings-api";
 import { ErrorState, TableLoadingRow } from "@/shared/components/data-state";
 import { DataTableShell } from "@/shared/components/data-table-shell";
 import { DataTableFilters } from "@/shared/components/data-table-filters";
@@ -39,6 +39,7 @@ const emptyImport: ImportForm = { name: "", scope: "grok_build", accountCapacity
 export function EgressNodes({ title, clearanceMode }: { title: string; clearanceMode: ClearanceMode }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  const operationsQuery = useQuery({ queryKey: ["egress-operations"], queryFn: getEgressOperationsConfig });
   const [editing, setEditing] = useState<EgressNodeDTO | null | undefined>(undefined);
   const [proxyVisible, setProxyVisible] = useState(false);
   const [revealedProxyURL, setRevealedProxyURL] = useState("");
@@ -325,7 +326,7 @@ export function EgressNodes({ title, clearanceMode }: { title: string; clearance
                 <TableCell className="text-center"><ClearanceBadge node={node} clearanceMode={clearanceMode} /></TableCell>
                 <TableCell className="text-center text-xs tabular-nums"><span className="font-medium">{node.assignedAccountCount}</span>{node.accountCapacity > 0 ? <span className="text-muted-foreground"> / {node.accountCapacity}</span> : null}</TableCell>
                 <TableCell><HealthMeter value={node.health} /></TableCell>
-                <TableCell><ProbeSummary node={node} /></TableCell>
+                <TableCell><ProbeSummary node={node} ipv4Only={operationsQuery.data?.probeIPv4Only ?? false} /></TableCell>
                 <TableActionCell>
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild><Button type="button" variant="ghost" size="icon" className="size-8" aria-label={t("common.actions")}><MoreHorizontal /></Button></DropdownMenuTrigger>
@@ -345,7 +346,7 @@ export function EgressNodes({ title, clearanceMode }: { title: string; clearance
         </DataTableShell>
       </section>
 
-      <EgressAutomation scopeLabel={scopeLabel} />
+      <EgressAutomation scopeLabel={scopeLabel} operationsQuery={operationsQuery} />
 
       <AlertDialog open={batchDeleteOpen} onOpenChange={setBatchDeleteOpen}>
         <AlertDialogContent>
@@ -635,12 +636,12 @@ function HealthMeter({ value }: { value: number }) {
   );
 }
 
-function ProbeSummary({ node }: { node: EgressNodeDTO }) {
+function ProbeSummary({ node, ipv4Only }: { node: EgressNodeDTO; ipv4Only: boolean }) {
   return (
     <div className="flex w-full justify-center">
-      <div className="grid w-fit max-w-full grid-cols-[2rem_auto] grid-rows-2 items-center gap-x-2 gap-y-1 py-1 text-left text-xs">
+      <div className="grid w-fit max-w-full grid-cols-[2rem_auto] items-center gap-x-2 gap-y-1 py-1 text-left text-xs">
         <ProbeFamilySummary family="IPv4" probe={node.ipv4Probe} row={1} />
-        <ProbeFamilySummary family="IPv6" probe={node.ipv6Probe} row={2} />
+        {!ipv4Only && <ProbeFamilySummary family="IPv6" probe={node.ipv6Probe} row={2} />}
       </div>
     </div>
   );

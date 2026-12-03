@@ -1231,6 +1231,7 @@ type probeBatchRequest struct {
 
 type operationsConfigRequest struct {
 	ProbeProvider             string                               `json:"probeProvider"`
+	ProbeIPv4Only             *bool                                `json:"probeIPv4Only"`
 	ProbeIntervalSeconds      int                                  `json:"probeIntervalSeconds"`
 	AutoAssignEnabled         bool                                 `json:"autoAssignEnabled"`
 	AutoBalanceEnabled        bool                                 `json:"autoBalanceEnabled"`
@@ -1245,6 +1246,7 @@ type operationsFallbackRequest struct {
 
 type operationsConfigResponse struct {
 	ProbeProvider             string                                `json:"probeProvider"`
+	ProbeIPv4Only             bool                                  `json:"probeIPv4Only"`
 	ProbeIntervalSeconds      int                                   `json:"probeIntervalSeconds"`
 	AutoAssignEnabled         bool                                  `json:"autoAssignEnabled"`
 	AutoBalanceEnabled        bool                                  `json:"autoBalanceEnabled"`
@@ -1260,6 +1262,7 @@ type operationsFallbackResponse struct {
 
 func (value operationsConfigRequest) input() (egressapp.OperationsConfigInput, error) {
 	result := egressapp.OperationsConfigInput{
+		ProbeIPv4Only: value.ProbeIPv4Only,
 		ProbeProvider: egressdomain.ProbeProvider(strings.TrimSpace(value.ProbeProvider)), ProbeIntervalSeconds: value.ProbeIntervalSeconds, AutoAssignEnabled: value.AutoAssignEnabled,
 		AutoBalanceEnabled: value.AutoBalanceEnabled, AssignmentIntervalSeconds: value.AssignmentIntervalSeconds,
 	}
@@ -1311,6 +1314,7 @@ func newOperationsConfigResponse(value egressdomain.OperationsConfig) operations
 		fallbacks[string(scope)] = item
 	}
 	return operationsConfigResponse{
+		ProbeIPv4Only: value.ProbeIPv4Only,
 		ProbeProvider: string(value.ProbeProvider.Normalized()), ProbeIntervalSeconds: value.ProbeIntervalSeconds, AutoAssignEnabled: value.AutoAssignEnabled,
 		AutoBalanceEnabled: value.AutoBalanceEnabled, AssignmentIntervalSeconds: value.AssignmentIntervalSeconds,
 		Fallbacks: fallbacks, UpdatedAt: value.UpdatedAt,

@@ -88,6 +88,7 @@ type ProbeBatchResult struct {
 
 type OperationsConfigInput struct {
 	ProbeProvider             domain.ProbeProvider
+	ProbeIPv4Only             *bool
 	ProbeIntervalSeconds      int
 	AutoAssignEnabled         bool
 	AutoBalanceEnabled        bool
@@ -403,6 +404,10 @@ func (s *Service) UpdateOperationsConfig(ctx context.Context, input OperationsCo
 	if !probeProvider.IsValid() {
 		return domain.OperationsConfig{}, fmt.Errorf("%w: 不支持的代理探测服务", ErrInvalidInput)
 	}
+	probeIPv4Only := current.ProbeIPv4Only
+	if input.ProbeIPv4Only != nil {
+		probeIPv4Only = *input.ProbeIPv4Only
+	}
 	fallbacks := current.Fallbacks
 	if input.Fallbacks != nil {
 		fallbacks, err = s.validateFallbacks(ctx, current, input.Fallbacks)
@@ -411,6 +416,7 @@ func (s *Service) UpdateOperationsConfig(ctx context.Context, input OperationsCo
 		}
 	}
 	saved, err := operations.SaveEgressOperationsConfig(ctx, domain.OperationsConfig{
+		ProbeIPv4Only: probeIPv4Only,
 		ProbeProvider: probeProvider, ProbeIntervalSeconds: input.ProbeIntervalSeconds, AutoAssignEnabled: input.AutoAssignEnabled,
 		AutoBalanceEnabled: input.AutoBalanceEnabled, AssignmentIntervalSeconds: input.AssignmentIntervalSeconds,
 		Fallbacks: fallbacks, UpdatedAt: time.Now().UTC(),

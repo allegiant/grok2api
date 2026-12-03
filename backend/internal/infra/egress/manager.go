@@ -492,21 +492,16 @@ type preparedEgressProbe struct {
 	proxyURL  string
 }
 
-// ProbeEgressNode verifies IPv4 and IPv6 independently through fixed provider
-// endpoints. Both requests share one immutable node snapshot so a concurrent
-// administrator edit cannot mix results from different proxy configurations.
+// ProbeEgressNode checks the enabled address families against fixed endpoints
+// using the same snapshot of the node and its probe settings.
 func (m *Manager) ProbeEgressNode(ctx context.Context, node domain.Node) (domain.ProbeResult, error) {
-	type outcome struct {
-		family string
-		result domain.ProbeFamilyResult
-		err    error
-	}
 	startedAt := time.Now().UTC()
 	var provider domain.ProbeProvider
 	config, supported, configErr := m.loadOperationsConfig(ctx, time.Now().UTC())
 	if configErr != nil {
 		message := "读取代理探测服务配置失败"
-		result := failedEgressProbeResult(provider, message, startedAt)
+		// Without the settings we cannot mark the optional IPv6 probe as failed.
+		result := failedEgressProbeResult(provider, message, startedAt, false)
 		m.logProbeSetupFailure(ctx, node, provider, "load_probe_config", message, configErr, result.LatencyMS)
 		return result, configErr
 	}
@@ -517,28 +512,24 @@ func (m *Manager) ProbeEgressNode(ctx context.Context, node domain.Node) (domain
 	}
 	target, stage, message, prepareErr := m.prepareEgressProbe(node)
 	if prepareErr != nil {
-		result := failedEgressProbeResult(provider, message, startedAt)
+		result := failedEgressProbeResult(provider, message, startedAt, !config.ProbeIPv4Only)
 		m.logProbeSetupFailure(ctx, node, provider, stage, message, prepareErr, result.LatencyMS)
 		return result, prepareErr
 	}
 	ipv4Endpoint, ipv6Endpoint := probeEndpoints(provider)
-	outcomes := make(chan outcome, 2)
-	for _, probe := range []struct{ family, endpoint string }{{"ipv4", ipv4Endpoint}, {"ipv6", ipv6Endpoint}} {
-		go func() {
-			result, err := m.probeEgressEndpoint(ctx, target, provider, probe.family, probe.endpoint)
-			outcomes <- outcome{family: probe.family, result: result, err: err}
-		}()
+	result := domain.ProbeResult{
+		Status: domain.ProbeStatusUnhealthy, Provider: provider,
+		IPv6: domain.ProbeFamilyResult{Status: domain.ProbeStatusUnknown},
 	}
 	var ipv4Err, ipv6Err error
-	result := domain.ProbeResult{Status: domain.ProbeStatusUnhealthy, Provider: provider}
-	for range 2 {
-		current := <-outcomes
-		if current.family == "ipv4" {
-			result.IPv4, ipv4Err = current.result, current.err
-		} else {
-			result.IPv6, ipv6Err = current.result, current.err
-		}
+	var probes sync.WaitGroup
+	if !config.ProbeIPv4Only {
+		probes.Go(func() {
+			result.IPv6, ipv6Err = m.probeEgressEndpoint(ctx, target, provider, "ipv6", ipv6Endpoint)
+		})
 	}
+	result.IPv4, ipv4Err = m.probeEgressEndpoint(ctx, target, provider, "ipv4", ipv4Endpoint)
+	probes.Wait()
 	result.TestedAt = time.Now().UTC()
 	result.LatencyMS = max(result.IPv4.LatencyMS, result.IPv6.LatencyMS)
 	if result.IPv4.Status == domain.ProbeStatusHealthy {
@@ -558,7 +549,7 @@ func (m *Manager) ProbeEgressNode(ctx context.Context, node domain.Node) (domain
 	}
 	result.Error = strings.Join(errorsByFamily, "; ")
 	if result.Error == "" {
-		result.Error = "IPv4 和 IPv6 代理探测均失败"
+		result.Error = "代理连通探测失败"
 	}
 	return result, errors.Join(ipv4Err, ipv6Err, errors.New(result.Error))
 }
@@ -591,16 +582,20 @@ func (m *Manager) prepareEgressProbe(node domain.Node) (preparedEgressProbe, str
 	return target, "", "", nil
 }
 
-func failedEgressProbeResult(provider domain.ProbeProvider, message string, startedAt time.Time) domain.ProbeResult {
+func failedEgressProbeResult(provider domain.ProbeProvider, message string, startedAt time.Time, probeIPv6 bool) domain.ProbeResult {
 	completedAt := time.Now().UTC()
 	latencyMS := max(1, int(completedAt.Sub(startedAt).Milliseconds()))
 	family := domain.ProbeFamilyResult{
 		Status: domain.ProbeStatusUnhealthy, TestedAt: completedAt, LatencyMS: latencyMS, Error: message,
 	}
-	return domain.ProbeResult{
+	result := domain.ProbeResult{
 		Status: domain.ProbeStatusUnhealthy, TestedAt: completedAt, LatencyMS: latencyMS, Error: message,
-		Provider: provider, IPv4: family, IPv6: family,
+		Provider: provider, IPv4: family, IPv6: domain.ProbeFamilyResult{Status: domain.ProbeStatusUnknown},
 	}
+	if probeIPv6 {
+		result.IPv6 = family
+	}
+	return result
 }
 
 func (m *Manager) logProbeSetupFailure(ctx context.Context, node domain.Node, provider domain.ProbeProvider, stage, message string, err error, durationMS int) {

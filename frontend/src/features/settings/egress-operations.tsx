@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { CircleAlert, CircleHelp, MoreHorizontal, Network, Pencil, Plus, RefreshCw, Search, Shuffle, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -18,7 +18,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import {
   createEgressSource,
   deleteEgressSource,
-  getEgressOperationsConfig,
   listAllEgressNodes,
   listEgressSources,
   rebalanceEgressAccounts,
@@ -46,9 +45,8 @@ type SourceForm = Omit<EgressSourceInput, "url" | "proxyURL" | "clearProxyURL"> 
 const emptySource: SourceForm = {
   name: "", scope: "grok_build", enabled: true, url: "", proxyEnabled: false, proxyURL: "", refreshIntervalSeconds: 900, defaultAccountCapacity: 0,
 };
-// Eight nodes run concurrently; each checks IPv4 and IPv6 in parallel with a
-// 15-second ceiling. Keeping a request to 32 nodes leaves enough headroom for
-// the admin HTTP timeout.
+// Eight nodes run concurrently with a 15-second probe timeout. Batching
+// 32 nodes per request leaves headroom for the admin HTTP timeout.
 const egressProbeBatchSize = 32;
 const fallbackScopes: EgressScope[] = ["grok_build", "grok_web", "grok_console", "grok_web_asset", "grok_console_asset"];
 const fallbackDescriptionKeys: Record<EgressScope, string> = {
@@ -67,6 +65,7 @@ function defaultFallbacks(): Record<EgressScope, EgressFallbackConfigDTO> {
 }
 
 const defaultOperationsForm: Omit<EgressOperationsConfigDTO, "updatedAt"> = {
+  probeIPv4Only: false,
   probeProvider: "cloudflare", probeIntervalSeconds: 900, autoAssignEnabled: false, autoBalanceEnabled: false, assignmentIntervalSeconds: 300, fallbacks: defaultFallbacks(),
 };
 
@@ -76,6 +75,7 @@ function operationsFormFrom(value?: EgressOperationsConfigDTO): Omit<EgressOpera
   const defaults = defaultFallbacks();
   return {
     probeProvider: value.probeProvider,
+    probeIPv4Only: value.probeIPv4Only,
     probeIntervalSeconds: value.probeIntervalSeconds,
     autoAssignEnabled: value.autoAssignEnabled,
     autoBalanceEnabled: value.autoBalanceEnabled,
@@ -113,11 +113,13 @@ async function testAllEgressNodes() {
   return result;
 }
 
-export function EgressAutomation({ scopeLabel }: { scopeLabel: (scope: EgressScope) => string }) {
+export function EgressAutomation({ scopeLabel, operationsQuery }: {
+  scopeLabel: (scope: EgressScope) => string;
+  operationsQuery: UseQueryResult<EgressOperationsConfigDTO>;
+}) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [operationsDraft, setOperationsDraft] = useState<Omit<EgressOperationsConfigDTO, "updatedAt"> | null>(null);
-  const operationsQuery = useQuery({ queryKey: ["egress-operations"], queryFn: getEgressOperationsConfig });
   const nodesQuery = useQuery({ queryKey: ["egress-nodes", "fallback-options"], queryFn: () => listAllEgressNodes() });
   const operationsForm = operationsDraft ?? operationsFormFrom(operationsQuery.data);
 
@@ -141,7 +143,12 @@ export function EgressAutomation({ scopeLabel }: { scopeLabel: (scope: EgressSco
   });
   const saveOperations = useMutation({
     mutationFn: () => updateEgressOperationsConfig(operationsForm),
-    onSuccess: () => { setOperationsDraft(null); invalidate(); toast.success(t("settings.egress.automationSaved")); },
+    onSuccess: (saved) => {
+      queryClient.setQueryData(["egress-operations"], saved);
+      setOperationsDraft(null);
+      invalidate();
+      toast.success(t("settings.egress.automationSaved"));
+    },
     onError: showError,
   });
 
@@ -178,6 +185,9 @@ export function EgressAutomation({ scopeLabel }: { scopeLabel: (scope: EgressSco
                   <SelectItem value="cloudflare">Cloudflare</SelectItem>
                 </SelectContent>
               </Select>
+            </AutomationRow>
+            <AutomationRow controlId="egress-probe-ipv4-only" label={t("settings.egress.probeIPv4Only")} description={t("settings.egress.probeIPv4OnlyHelp")}>
+              <div className="flex h-8 items-center"><Switch id="egress-probe-ipv4-only" checked={operationsForm.probeIPv4Only} onCheckedChange={(probeIPv4Only) => setOperationsDraft({ ...operationsForm, probeIPv4Only })} /></div>
             </AutomationRow>
             <AutomationRow controlId="egress-probe-interval" label={t("settings.egress.probeInterval")} description={t("settings.egress.probeIntervalHelp")}>
               <IntervalInput id="egress-probe-interval" value={operationsForm.probeIntervalSeconds} unit={t("settings.units.seconds")} onChange={(probeIntervalSeconds) => setOperationsDraft({ ...operationsForm, probeIntervalSeconds })} />

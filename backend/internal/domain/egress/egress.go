@@ -243,6 +243,7 @@ func (value ProbeProvider) Normalized() ProbeProvider {
 // and fallback routing.
 type OperationsConfig struct {
 	ProbeProvider             ProbeProvider
+	ProbeIPv4Only             bool
 	ProbeIntervalSeconds      int
 	AutoAssignEnabled         bool
 	AutoBalanceEnabled        bool

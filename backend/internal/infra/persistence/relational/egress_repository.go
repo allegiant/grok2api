@@ -927,6 +927,7 @@ func fromEgressSubscriptionSourceDomain(value egress.SubscriptionSource) egressS
 
 func toEgressOperationsConfigDomain(row egressOperationsConfigModel) egress.OperationsConfig {
 	return egress.OperationsConfig{
+		ProbeIPv4Only:        row.ProbeIPv4Only,
 		ProbeProvider:        egress.ProbeProvider(row.ProbeProvider).Normalized(),
 		ProbeIntervalSeconds: row.ProbeIntervalSeconds, AutoAssignEnabled: row.AutoAssignEnabled, AutoBalanceEnabled: row.AutoBalanceEnabled,
 		AssignmentIntervalSeconds: row.AssignmentIntervalSeconds,
@@ -948,7 +949,8 @@ func fromEgressOperationsConfigDomain(value egress.OperationsConfig) egressOpera
 	webAssetFallback := value.FallbackFor(egress.ScopeWebAsset)
 	consoleAssetFallback := value.FallbackFor(egress.ScopeConsoleAsset)
 	return egressOperationsConfigModel{
-		ID: 1, ProbeProvider: string(value.ProbeProvider.Normalized()), ProbeIntervalSeconds: value.ProbeIntervalSeconds, AutoAssignEnabled: value.AutoAssignEnabled,
+		ID: 1, ProbeProvider: string(value.ProbeProvider.Normalized()), ProbeIPv4Only: value.ProbeIPv4Only,
+		ProbeIntervalSeconds: value.ProbeIntervalSeconds, AutoAssignEnabled: value.AutoAssignEnabled,
 		AutoBalanceEnabled: value.AutoBalanceEnabled, AssignmentIntervalSeconds: value.AssignmentIntervalSeconds,
 		BuildFallbackMode: string(buildFallback.Mode), BuildFallbackNodeID: buildFallback.NodeID,
 		WebFallbackMode: string(webFallback.Mode), WebFallbackNodeID: webFallback.NodeID,

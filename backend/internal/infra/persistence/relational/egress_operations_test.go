@@ -994,6 +994,47 @@ func TestEgressOperationsMaintenanceRetriesAssignmentAfterFailure(t *testing.T) 
 	}
 }
 
+func TestEgressOperationsConfigPersistsIPv4Only(t *testing.T) {
+	ctx := context.Background()
+	database := openTestDatabase(t)
+	nodes := NewEgressRepository(database)
+	service := egressapp.NewService(nodes, egressOperationsCipher(t), "test-browser")
+	input := egressapp.OperationsConfigInput{ProbeIntervalSeconds: 600, AssignmentIntervalSeconds: 300}
+	if _, err := service.UpdateOperationsConfig(ctx, input); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an existing installation that saved settings before the switch existed.
+	if err := database.db.Exec("ALTER TABLE egress_operations_config DROP COLUMN probe_ipv4_only").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := nodes.GetEgressOperationsConfig(ctx)
+	if err != nil || initial.ProbeIPv4Only || initial.ProbeIntervalSeconds != 600 {
+		t.Fatalf("upgraded config = %#v, err = %v", initial, err)
+	}
+	for _, step := range []struct {
+		name string
+		flag *bool
+		want bool
+	}{
+		{"enable IPv4 only", new(true), true},
+		{"legacy client omits flag", nil, true},
+		{"restore dual stack", new(false), false},
+	} {
+		input.ProbeIPv4Only = step.flag
+		saved, err := service.UpdateOperationsConfig(ctx, input)
+		if err != nil || saved.ProbeIPv4Only != step.want {
+			t.Fatalf("%s: saved config = %#v, err = %v", step.name, saved, err)
+		}
+		stored, err := nodes.GetEgressOperationsConfig(ctx)
+		if err != nil || stored.ProbeIPv4Only != step.want {
+			t.Fatalf("%s: stored config = %#v, err = %v", step.name, stored, err)
+		}
+	}
+}
+
 func TestEgressOperationsConfigPersistsFixedFallback(t *testing.T) {
 	ctx := context.Background()
 	database := openTestDatabase(t)

@@ -376,6 +376,70 @@ func TestProbeEgressNodeIsHealthyWhenOnlyIPv4Works(t *testing.T) {
 	}
 }
 
+func TestProbeEgressNodeSkipsIPv6WhenDisabled(t *testing.T) {
+	cipher, err := security.NewCipher("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encryptedProxy, err := cipher.Encrypt("http://proxy.example:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		provider  domain.ProbeProvider
+		endpoint  string
+		reachable bool
+	}{
+		{"healthy IPv4", domain.ProbeProviderCloudflare, cloudflareIPv4ProbeEndpoint, true},
+		{"unreachable IPv4", domain.ProbeProviderIPInfo, egressIPv4ProbeEndpoint, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := domain.DefaultOperationsConfig()
+			config.ProbeProvider, config.ProbeIPv4Only = tc.provider, true
+			manager := NewManager(fallbackEgressRepository{config: config}, cipher)
+			var calls atomic.Int32
+			manager.newBuildClient = func(string, time.Duration) (requestClient, error) {
+				return &scriptedRequestClient{do: func(_ int, request *http.Request) (*http.Response, error) {
+					calls.Add(1)
+					if got := request.URL.String(); got != tc.endpoint {
+						t.Errorf("requested %q, want %q", got, tc.endpoint)
+					}
+					if !tc.reachable {
+						return nil, errors.New("network is unreachable")
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ip=198.51.100.9\n"))}, nil
+				}}, nil
+			}
+			node := domain.Node{ID: 9, Scope: domain.ScopeBuild, EncryptedProxyURL: encryptedProxy}
+			result, err := manager.ProbeEgressNode(context.Background(), node)
+			wantStatus := domain.ProbeStatusUnhealthy
+			if tc.reachable {
+				wantStatus = domain.ProbeStatusHealthy
+			}
+			if calls.Load() != 1 || result.IPv4.TestedAt.IsZero() {
+				t.Fatalf("IPv4 probe = %#v, requests = %d", result.IPv4, calls.Load())
+			}
+			if result.Status != wantStatus || result.IPv4.Status != wantStatus || (err == nil) != tc.reachable {
+				t.Fatalf("probe = %#v, err = %v", result, err)
+			}
+			if result.IPv6 != (domain.ProbeFamilyResult{Status: domain.ProbeStatusUnknown}) {
+				t.Fatalf("skipped IPv6 probe = %#v", result.IPv6)
+			}
+		})
+	}
+}
+
+func TestProbeSetupFailureLeavesDisabledIPv6Untested(t *testing.T) {
+	config := domain.DefaultOperationsConfig()
+	config.ProbeIPv4Only = true
+	manager := NewManager(fallbackEgressRepository{config: config}, nil)
+	result, err := manager.ProbeEgressNode(context.Background(), domain.Node{})
+	if err == nil || result.IPv4.Status != domain.ProbeStatusUnhealthy || result.IPv6 != (domain.ProbeFamilyResult{Status: domain.ProbeStatusUnknown}) {
+		t.Fatalf("invalid node probe = %#v, err = %v", result, err)
+	}
+}
+
 func TestProbeEgressNodeUsesConfiguredCloudflareEndpoints(t *testing.T) {
 	cipher, err := security.NewCipher("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	if err != nil {
