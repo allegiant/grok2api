@@ -174,9 +174,8 @@ func (c *streamConverter) markReasoningEvidence(encrypted string) error {
 	return nil
 }
 
-// noteWebSearch records a Build web_search_call. Emission is deferred to doneMessages
-// so we always use the completed action.sources payload from the final envelope when available.
-// For progressive UI we still emit server_tool_use as soon as we see the call.
+// noteWebSearch records a Build web_search_call. doneMessages emits the results
+// after the final response has supplied any remaining sources.
 func (c *streamConverter) noteWebSearch(call webSearchCall, final bool) error {
 	filtered := dedupeWebSearchCalls([]webSearchCall{call})
 	if len(filtered) == 0 {
@@ -203,10 +202,10 @@ func (c *streamConverter) noteWebSearch(call webSearchCall, final bool) error {
 	if !c.textStarted {
 		c.deferSearchText = true
 	}
-	if c.textStarted || (c.thinkingStarted && !c.thinkingClosed) {
+	// Emitting the tool use closes its input block. The query can arrive in a later event.
+	if call.Query == "" || c.textStarted || (c.thinkingStarted && !c.thinkingClosed) {
 		return nil
 	}
-	// Emit server_tool_use promptly so Claude Code can show "Searching: …".
 	return c.emitWebSearchUse(call)
 }
 

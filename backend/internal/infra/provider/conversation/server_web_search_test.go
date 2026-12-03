@@ -716,6 +716,53 @@ func TestStreamEmitsServerWebSearchBlocks(t *testing.T) {
 	}
 }
 
+func TestStreamDefersWebSearchUseUntilQueryOrCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		finalOutput string
+		wantData    string
+	}{
+		{
+			name:        "query arrives in the final response",
+			finalOutput: `[{"id":"ws_1","type":"web_search_call","status":"completed","action":{"type":"search","query":"late query","sources":[{"url":"https://example.com/result"}]}}]`,
+			wantData:    `"partial_json":"{\"query\":\"late query\"}"`,
+		},
+		{
+			name:        "query never arrives",
+			finalOutput: `[]`,
+			wantData:    `"error_code":"unavailable"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output strings.Builder
+			converter := newStreamConverter(&output, OperationMessages, ResponseOptions{AnthropicWebSearch: true})
+			added := `{"item":{"id":"ws_1","type":"web_search_call","status":"in_progress"}}`
+			if err := converter.handle("response.output_item.added", []byte(added)); err != nil {
+				t.Fatal(err)
+			}
+			if blocks := contentBlockStartTypes(t, output.String()); len(blocks) != 0 {
+				t.Fatalf("opened blocks before receiving search input: %v", blocks)
+			}
+			if err := converter.handle("response.output_text.delta", []byte(`{"delta":"Answer."}`)); err != nil {
+				t.Fatal(err)
+			}
+			completed := `{"response":{"status":"completed","output":` + tc.finalOutput + `}}`
+			if err := converter.handle("response.completed", []byte(completed)); err != nil {
+				t.Fatal(err)
+			}
+			stream := output.String()
+			if !strings.Contains(stream, tc.wantData) {
+				t.Fatalf("missing %s in stream:\n%s", tc.wantData, stream)
+			}
+			assertSequentialContentBlocks(t, stream)
+			wantOrder := []string{"server_tool_use", "web_search_tool_result", "text"}
+			if got := contentBlockStartTypes(t, stream); !reflect.DeepEqual(got, wantOrder) {
+				t.Fatalf("block order = %v, want %v", got, wantOrder)
+			}
+		})
+	}
+}
+
 func TestStreamFiltersEmptyDistinctWebSearchCalls(t *testing.T) {
 	source := strings.Join([]string{
 		`event: response.created`,
