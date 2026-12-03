@@ -2157,6 +2157,69 @@ func verifyTestDPoPProof(t *testing.T, request *http.Request) {
 	}
 }
 
+func TestConsoleQuotaRecoversAfterCorrectingBinding(t *testing.T) {
+	stub := &dashboardStub{t: t, usageBody: `{"weeklyIncludedUsage":{"budgetCents":100,"usedCents":37}}`}
+	// The browser client sends CONNECT even for an HTTP origin. Serve the
+	// tunneled request directly from the local dashboard fixture.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "expected CONNECT", http.StatusBadRequest)
+			return
+		}
+		conn, buffered, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\n"); err != nil {
+			t.Error(err)
+			return
+		}
+		inner, err := http.ReadRequest(buffered.Reader)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer inner.Body.Close()
+		recorder := httptest.NewRecorder()
+		stub.ServeHTTP(recorder, inner)
+		response := recorder.Result()
+		defer response.Body.Close()
+		response.Close = true
+		if err := response.Write(conn); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	adapter, credential := newConsoleTestAdapter(t, server.URL)
+	adapter.UpdateConfig(Config{BaseURL: server.URL, SessionBaseURL: server.URL, TimeoutSeconds: 5})
+	proxyURL, err := adapter.cipher.Encrypt(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := egressdomain.Node{ID: 35, Scope: egressdomain.ScopeConsole, Enabled: true, Health: 1, EncryptedProxyURL: proxyURL}
+	nodes := &recordingConsoleEgressRepository{node: node}
+	adapter.egress = infraegress.NewManager(nodes, adapter.cipher)
+	credential.EgressNodeID = node.ID
+
+	if _, err := adapter.SyncQuota(t.Context(), credential); !errors.Is(err, provider.ErrQuotaBinding) {
+		t.Fatalf("incompatible binding error = %v", err)
+	}
+	if stub.logins.Load() != 0 || stub.usageCalls.Load() != 0 {
+		t.Fatal("incompatible binding reached the dashboard")
+	}
+	node.ID, node.Scope = 12, egressdomain.ScopeWeb
+	if _, err := nodes.UpdateEgressNode(t.Context(), node); err != nil {
+		t.Fatal(err)
+	}
+	credential.EgressNodeID = node.ID
+	window, err := adapter.SyncQuotaMode(t.Context(), credential, QuotaMode)
+	if err != nil || window.Remaining != 63 || window.SyncedAt == nil || stub.usageCalls.Load() != 1 {
+		t.Fatalf("corrected binding: remaining=%d synced=%v calls=%d err=%v", window.Remaining, window.SyncedAt, stub.usageCalls.Load(), err)
+	}
+}
+
 func newConsoleTestAdapter(t *testing.T, baseURL string) (*Adapter, account.Credential) {
 	return newConsoleTestAdapterWithAssets(t, baseURL, nil)
 }

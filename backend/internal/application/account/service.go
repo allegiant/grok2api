@@ -3102,11 +3102,12 @@ func (s *Service) ReconcileRateLimit(ctx context.Context, id uint64, mode string
 				if errors.Is(err, errQuotaRefreshBusy) {
 					return RateLimitReconcileRefreshing, nil
 				}
-				// Keep the last known snapshot on an inconclusive probe and let the
-				// bounded refresh worker retry. The gateway will still apply its normal
-				// account cooldown and rotate this request to another account.
-				s.QueueQuotaRefresh(id, mode)
-				s.logger.Warn("console_rate_limit_quota_probe_failed", "account_id", id, "mode", mode, "error", err)
+				// Keep the last known snapshot. The adapter reports binding conflicts
+				// at the source. The worker can retry transient failures.
+				if !errors.Is(err, provider.ErrQuotaBinding) {
+					s.QueueQuotaRefresh(id, mode)
+					s.logger.Warn("console_rate_limit_quota_probe_failed", "account_id", id, "mode", mode, "error", err)
+				}
 			}
 			return RateLimitReconcileInconclusive, err
 		}
@@ -3617,7 +3618,11 @@ func (s *Service) runQuotaRefresh(parent context.Context, request quotaRefreshRe
 			release()
 		}
 		cancel()
-		if refreshErr != nil || !acquired {
+		refreshOutcome := "success"
+		if errors.Is(refreshErr, provider.ErrQuotaBinding) {
+			// Acknowledge only this queue generation. A later refresh uses the current binding.
+			refreshOutcome = "binding_conflict"
+		} else if refreshErr != nil || !acquired {
 			if errors.Is(refreshErr, provider.ErrEgressBlocked) {
 				// The adapter already logged the egress block once; every
 				// account behind it waits for the shared cool-down.
@@ -3681,7 +3686,7 @@ func (s *Service) runQuotaRefresh(parent context.Context, request quotaRefreshRe
 				delete(s.quotaRefreshes, request.key)
 			}
 			s.quotaRefreshMu.Unlock()
-			perfmetrics.Default.Add("quota_refresh_events", perfmetrics.Labels{Subsystem: "quota", Stage: "refresh", Outcome: "success"}, 1)
+			perfmetrics.Default.Add("quota_refresh_events", perfmetrics.Labels{Subsystem: "quota", Stage: "refresh", Outcome: refreshOutcome}, 1)
 			return
 		}
 		if consoleMode && state != nil {
@@ -4045,7 +4050,7 @@ func (s *Service) syncConsoleQuotaAccounts(ctx context.Context, operation string
 			// queuing the same account locally only creates a trailing duplicate probe.
 			return nil
 		}
-		if refreshErr != nil && workCtx.Err() == nil {
+		if refreshErr != nil && !errors.Is(refreshErr, provider.ErrQuotaBinding) && workCtx.Err() == nil {
 			s.QueueQuotaRefresh(id, "console")
 		}
 		return refreshErr

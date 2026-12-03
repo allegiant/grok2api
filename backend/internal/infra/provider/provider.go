@@ -24,6 +24,8 @@ var (
 	// ErrConsoleUnlinked accompanies ErrUnauthorized for Grok Console accounts
 	// never linked to Cursor; they have no Console credit pool at all.
 	ErrConsoleUnlinked = errors.New("grok console account not linked to cursor")
+	// ErrQuotaBinding means the current binding cannot serve the quota query.
+	ErrQuotaBinding = errors.New("额度刷新需要兼容的出口绑定")
 	// ErrEgressBlocked marks a request skipped locally because its egress is
 	// in a Cloudflare block cool-down; no upstream call was made.
 	ErrEgressBlocked       = errors.New("egress blocked by cloudflare, waiting for cool-down")

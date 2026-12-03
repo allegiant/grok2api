@@ -11,6 +11,7 @@ import (
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	egressdomain "github.com/chenyme/grok2api/backend/internal/domain/egress"
+	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
 
@@ -63,6 +64,11 @@ func (a *Adapter) syncConsoleQuotas(ctx context.Context, credential account.Cred
 	// browser fingerprint and Clearance, exactly like the Session identity sync.
 	lease, err := a.egress.AcquireCredential(requestCtx, egressdomain.ScopeWeb, credential)
 	if err != nil {
+		// A wrapped mismatch also carries a separate fallback error, which may be transient.
+		if mismatch, ok := err.(*infraegress.BindingScopeError); ok {
+			a.logger().Warn("console_quota_binding_conflict", "account_id", credential.ID, "egress_node_id", mismatch.NodeID, "node_scope", mismatch.NodeScope, "required_scope", mismatch.Required)
+			return nil, time.Time{}, fmt.Errorf("%w: %w", provider.ErrQuotaBinding, mismatch)
+		}
 		return nil, time.Time{}, err
 	}
 	defer lease.Release()

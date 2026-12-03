@@ -469,6 +469,53 @@ func TestReconcileConsoleRateLimitQueuesRetryWhenUsageProbeFails(t *testing.T) {
 	}
 }
 
+func TestConsoleQuotaBindingConflictCompletesDirtyWork(t *testing.T) {
+	ctx := t.Context()
+	service, accounts := openAccountService(t)
+	credential := mustUpsert(t, accounts, accountdomain.Credential{
+		Provider: accountdomain.ProviderConsole, AuthType: accountdomain.AuthTypeSSO,
+		Name: "console", SourceKey: "console", EncryptedAccessToken: "test", Enabled: true, AuthStatus: accountdomain.AuthStatusActive,
+	})
+	adapter := &rateLimitConsoleQuotaAdapter{err: fmt.Errorf("quota: %w", provider.ErrQuotaBinding), remaining: 7}
+	service.providers = provider.NewRegistry(adapter)
+	coordinator := memory.NewQuotaRefreshCoordinator()
+	service.SetQuotaRefreshCoordinator(coordinator)
+	if _, err := service.ReconcileRateLimit(ctx, credential.ID, "console", 0); !errors.Is(err, provider.ErrQuotaBinding) {
+		t.Fatalf("reconcile error = %v", err)
+	}
+	if ok, failed, err := service.SyncIncompleteConsoleQuotas(ctx); ok != 0 || failed != 1 || err != nil {
+		t.Fatalf("catch-up: succeeded=%d failed=%d err=%v", ok, failed, err)
+	}
+	if len(service.quotaRefreshQueue) != 0 {
+		t.Fatal("configuration errors queued another background refresh")
+	}
+
+	// Recover work left by a previous instance with the incompatible binding.
+	if _, err := coordinator.MarkQuotaRefreshDirty(ctx, credential.ID, "console", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	service.recoverSharedQuotaRefreshes(ctx, time.Now().UTC())
+	if len(service.quotaRefreshQueue) != 1 {
+		t.Fatal("shared dirty refresh was not recovered")
+	}
+	request := <-service.quotaRefreshQueue
+	state := service.quotaRefreshes[request.key]
+	state.queued, state.running = false, true
+	service.runQuotaRefresh(ctx, request)
+	if _, dirty, err := coordinator.QuotaRefreshGeneration(ctx, credential.ID, "console"); err != nil || dirty || state.running || state.pending {
+		t.Fatalf("completed conflict: dirty=%t state=%+v err=%v", dirty, state, err)
+	}
+	windows, err := accounts.GetQuotaWindows(ctx, []uint64{credential.ID})
+	if err != nil || len(windows[credential.ID]) != 0 {
+		t.Fatalf("conflict persisted a quota snapshot: windows=%v err=%v", windows, err)
+	}
+	adapter.err = nil
+	window, err := service.RefreshQuotaMode(ctx, credential.ID, "console")
+	if err != nil || window.Remaining != 7 || window.SyncedAt == nil {
+		t.Fatalf("refresh after correction: window=%+v err=%v", window, err)
+	}
+}
+
 func TestReconcileConsoleRateLimitDoesNotQueueWhenAnotherReplicaIsRefreshing(t *testing.T) {
 	ctx := context.Background()
 	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "console-rate-limit-busy.db"))

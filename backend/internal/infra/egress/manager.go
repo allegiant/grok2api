@@ -810,6 +810,17 @@ func decodeProbeIP(body []byte) (string, error) {
 	return "", errors.New("probe response does not contain an IP address")
 }
 
+// BindingScopeError identifies an explicit node binding that cannot serve the requested scope.
+type BindingScopeError struct {
+	NodeID    uint64
+	NodeScope domain.Scope
+	Required  domain.Scope
+}
+
+func (e *BindingScopeError) Error() string {
+	return fmt.Sprintf("绑定出口节点 %d 与 %s 作用域不兼容（节点作用域 %s）", e.NodeID, e.Required, e.NodeScope)
+}
+
 func (m *Manager) acquire(ctx context.Context, scope domain.Scope, affinity string, allowDirect bool, encryptedCredentialCookies string, boundNodeID uint64) (*Lease, bool, error) {
 	now := time.Now().UTC()
 	clearanceMode := m.clearanceMode()
@@ -830,7 +841,7 @@ func (m *Manager) acquire(ctx context.Context, scope domain.Scope, affinity stri
 				return m.acquireUnavailableFallback(ctx, scope, affinity, allowDirect, encryptedCredentialCookies, managedClearance, primaryErr)
 			}
 			if !domain.SupportsScope(selected.Scope, scope) {
-				return m.acquireUnavailableFallback(ctx, scope, affinity, allowDirect, encryptedCredentialCookies, managedClearance, fmt.Errorf("绑定出口节点 %d 与 %s 作用域不兼容", boundNodeID, scope))
+				return m.acquireUnavailableFallback(ctx, scope, affinity, allowDirect, encryptedCredentialCookies, managedClearance, &BindingScopeError{NodeID: boundNodeID, NodeScope: selected.Scope, Required: scope})
 			}
 			if !selected.Enabled && !qualityProbe {
 				return m.acquireUnavailableFallback(ctx, scope, affinity, allowDirect, encryptedCredentialCookies, managedClearance, fmt.Errorf("绑定出口节点 %d 已禁用", boundNodeID))
