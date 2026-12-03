@@ -61,6 +61,24 @@ func TestClassifyQualityHold(t *testing.T) {
 	}
 }
 
+func TestQualityWithholdRule(t *testing.T) {
+	for _, tc := range []struct {
+		rule string
+		sig  QualityStreamSignals
+	}{
+		{"burst_dump", QualityStreamSignals{HoldExpired: true, VisibleTokens: 2, ReasoningTokens: 954}},
+		{"cipher_drool", QualityStreamSignals{Terminal: true, VisibleTokens: 40, EncryptedBytes: 20}},
+		{"fake_encrypted_dump", QualityStreamSignals{FirstVisible: true, VisibleFlushMS: defaultBurstFlushMS, VisibleTokens: 1, EncryptedBytes: 500}},
+		{"fast_reasoning_ratio_dump", QualityStreamSignals{HasReasoningDelta: true, FirstVisible: true, VisibleFlushMS: 1, ReasoningTokens: 90, OutputTokens: 100}},
+		{"missing_reasoning", QualityStreamSignals{VisibleTokens: 40}},
+	} {
+		verdict, rule := classifyQualityHold(tc.sig, 8)
+		if verdict != QualityWithhold || rule != tc.rule {
+			t.Errorf("rule %s: got %s, %q", tc.rule, verdict, rule)
+		}
+	}
+}
+
 func TestClassifyQualityHoldBurst(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -907,6 +925,19 @@ func TestPeekQualityStreamWithholdsNoThinkEnough(t *testing.T) {
 	}
 }
 
+func TestQualityObservationBeforeUsage(t *testing.T) {
+	content := strings.Repeat("private-text", 8)
+	body := io.NopCloser(strings.NewReader(sse(`data: {"type":"response.output_text.delta","delta":"` + content + `"}`)))
+	replay, verdict, observation, _, err := peekQualityStream(t.Context(), body, qualityProtocolResponses, QualityRetryRuntime{MinOutputTokens: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replay.Close()
+	if verdict != QualityWithhold || observation.rule != "missing_reasoning" || observation.signals.UsageReported || observation.OutputTokens != 0 || observation.signals.VisibleTokens < 8 {
+		t.Fatalf("unexpected observation: %s %+v", verdict, observation)
+	}
+}
+
 func TestPeekThenDecideQualityRetryBounded(t *testing.T) {
 	t.Parallel()
 	content := strings.Repeat("abcd", 40)
@@ -1644,6 +1675,8 @@ func TestAttemptLoopQualityHoldPreservesReplaySafety(t *testing.T) {
 				Enabled: true, MaxAttempts: 2, MinOutputTokens: 8,
 				OnExhausted: test.onExhausted, HoldTimeout: time.Second,
 			})
+			var diagnosticLog strings.Builder
+			service.SetLogger(slog.New(slog.NewJSONHandler(&diagnosticLog, nil)))
 
 			input := Input{
 				RequestID: "req-quality-safe", ClientKey: key, PublicModel: "grok-4.6",
@@ -1661,6 +1694,21 @@ func TestAttemptLoopQualityHoldPreservesReplaySafety(t *testing.T) {
 			}
 			if (requestErr != nil) != test.wantError {
 				t.Fatalf("request error = %v, wantError=%t", requestErr, test.wantError)
+			}
+			if test.wantError && test.wantMissing {
+				found := false
+				for line := range strings.Lines(diagnosticLog.String()) {
+					if !strings.Contains(line, `"msg":"quality_degraded_rejected"`) {
+						continue
+					}
+					found = true
+					if !strings.Contains(line, `"rule":"missing_reasoning"`) || !strings.Contains(line, `"request_id":"req-quality-safe"`) || strings.Contains(line, "bad bad") || strings.Contains(line, "resp-bad") {
+						t.Fatalf("unexpected quality rejection diagnostic: %s", line)
+					}
+				}
+				if !found {
+					t.Fatal("missing quality rejection diagnostic")
+				}
 			}
 			if !test.wantError && !strings.Contains(string(responseBody), "bad ") {
 				t.Fatalf("fail-open did not deliver the held first attempt: %s", responseBody)

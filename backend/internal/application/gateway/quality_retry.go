@@ -284,27 +284,39 @@ func qualityIsCipherDrool(sig QualityStreamSignals, minOutput int64) bool {
 // Remaining plaintext deltas still deliver. Cipher-only HasThinking waits
 // until visible text has streamed for 2s or the stream ends.
 func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdict {
+	verdict, _ := classifyQualityHold(sig, minOutput)
+	return verdict
+}
+
+func classifyQualityHold(sig QualityStreamSignals, minOutput int64) (QualityVerdict, string) {
 	if minOutput <= 0 {
 		minOutput = defaultQualityMinOutput
 	}
-	if qualityIsBurstDump(sig, minOutput) || qualityIsCipherDrool(sig, minOutput) || qualityIsFakeEncryptedDump(sig, minOutput) || qualityIsFastReasoningRatioDump(sig) {
-		return QualityWithhold
+	switch {
+	case qualityIsBurstDump(sig, minOutput):
+		return QualityWithhold, "burst_dump"
+	case qualityIsCipherDrool(sig, minOutput):
+		return QualityWithhold, "cipher_drool"
+	case qualityIsFakeEncryptedDump(sig, minOutput):
+		return QualityWithhold, "fake_encrypted_dump"
+	case qualityIsFastReasoningRatioDump(sig):
+		return QualityWithhold, "fast_reasoning_ratio_dump"
 	}
 	if sig.HasThinking {
 		if sig.HasReasoningDelta {
-			return QualityDeliver
+			return QualityDeliver, ""
 		}
 		// Cipher-only: do not release when encrypted_content first meets
 		// the floor. Fake dumps send the blob, then the whole answer in
 		// <2s; releasing early lets that dump bypass fake-enc. Wait until
 		// visible text has streamed for 2s, or the stream ends.
 		if sig.Terminal {
-			return QualityDeliver
+			return QualityDeliver, ""
 		}
 		if sig.VisibleTokens >= minOutput && sig.FirstVisible && sig.VisibleFlushMS >= defaultFakeEncFlushMS {
-			return QualityDeliver
+			return QualityDeliver, ""
 		}
-		return QualityWait
+		return QualityWait, ""
 	}
 	// Prefer observed/derived visible output. Total output includes reasoning
 	// tokens, which are deliberately not trusted as quality evidence above. If
@@ -314,32 +326,16 @@ func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdi
 	if output <= 0 {
 		output = sig.OutputTokens
 	}
-	enough := output >= minOutput
 	if sig.ReasoningStarted && !sig.Terminal && !sig.HoldExpired {
-		return QualityWait
+		return QualityWait, ""
 	}
-	if sig.Terminal {
-		if output <= 0 {
-			return QualityWait
-		}
-		if enough {
-			return QualityWithhold
-		}
-		return QualityDeliver
+	if output >= minOutput {
+		return QualityWithhold, "missing_reasoning"
 	}
-	if enough {
-		return QualityWithhold
+	if output > 0 && (sig.Terminal || sig.HoldExpired) {
+		return QualityDeliver, ""
 	}
-	if sig.HoldExpired {
-		if output <= 0 {
-			return QualityWait
-		}
-		if enough {
-			return QualityWithhold
-		}
-		return QualityDeliver
-	}
-	return QualityWait
+	return QualityWait, ""
 }
 
 // qualityPeekAbortError prefers the idle-timeout cause over a plain
