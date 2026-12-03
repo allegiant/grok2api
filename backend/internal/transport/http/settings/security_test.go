@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	settingsapp "github.com/chenyme/grok2api/backend/internal/application/settings"
+	"github.com/chenyme/grok2api/backend/internal/infra/config"
 )
 
 func TestSettingsDTOExcludesBrowserIdentityFields(t *testing.T) {
@@ -46,10 +47,11 @@ func TestSettingsResponseIncludesBuildTokenAuth(t *testing.T) {
 }
 
 func TestSettingsResponseIncludesRecommendedBuildBaseline(t *testing.T) {
-	response := newSettingsResponse(settingsapp.Snapshot{RecommendedProviderBuild: settingsapp.ProviderBuildRecommendation{
-		ClientVersion: "1.0.60", UserAgent: "grok-shell/1.0.60 (linux; x86_64)",
-	}})
-	if response.RecommendedProviderBuild.ClientVersion != "1.0.60" || response.RecommendedProviderBuild.UserAgent == "" {
+	recommended := settingsapp.ProviderBuildRecommendation{
+		ClientVersion: config.RecommendedBuildClientVersion, UserAgent: config.RecommendedBuildUserAgent,
+	}
+	response := newSettingsResponse(settingsapp.Snapshot{RecommendedProviderBuild: recommended})
+	if response.RecommendedProviderBuild.ClientVersion != recommended.ClientVersion || response.RecommendedProviderBuild.UserAgent != recommended.UserAgent {
 		t.Fatalf("recommended build = %#v", response.RecommendedProviderBuild)
 	}
 }
