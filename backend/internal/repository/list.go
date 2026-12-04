@@ -134,11 +134,12 @@ type ClientKeyListQuery struct {
 }
 
 type AuditListFilter struct {
-	Model   string
-	Status  string
-	Mode    string
-	Key     string
-	Account string
+	Model          string
+	Status         string
+	Mode           string
+	Key            string
+	Account        string
+	LocalQuotaWait string // "hide" excludes local quota waits, "only" selects them, empty includes all.
 }
 
 type AuditCursorQuery struct {

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
+	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	clientkeydomain "github.com/chenyme/grok2api/backend/internal/domain/clientkey"
 	"github.com/chenyme/grok2api/backend/internal/pkg/resultcache"
 	"github.com/chenyme/grok2api/backend/internal/repository"
@@ -219,7 +220,7 @@ const (
 	SelectionUnsupportedModel  SelectionUnavailableReason = "unsupported_model"
 	SelectionCooling           SelectionUnavailableReason = "cooling"
 	SelectionModelCooling      SelectionUnavailableReason = "model_cooling"
-	SelectionQuotaExhausted    SelectionUnavailableReason = "quota_exhausted"
+	SelectionQuotaExhausted    SelectionUnavailableReason = audit.StageQuotaExhausted
 	SelectionSaturated         SelectionUnavailableReason = "saturated"
 	SelectionPinnedUnavailable SelectionUnavailableReason = "pinned_unavailable"
 )
@@ -300,7 +301,7 @@ func (e *SelectionUnavailableError) Code() string {
 		case SelectionModelCooling:
 			return "upstream_model_cooling"
 		case SelectionQuotaExhausted:
-			return "upstream_quota_exhausted"
+			return audit.ErrorQuotaExhausted
 		case SelectionSaturated:
 			return "upstream_saturated"
 		case SelectionUnsupportedModel:

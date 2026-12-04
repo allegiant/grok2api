@@ -34,6 +34,12 @@ const (
 	AttemptSourceCredential   AttemptSource = "credential"
 )
 
+// 选号阶段发现可用账号正在等待额度恢复时写入的审计标记。
+const (
+	ErrorQuotaExhausted = "upstream_quota_exhausted"
+	StageQuotaExhausted = "quota_exhausted"
+)
+
 type ErrorFrame struct {
 	Type    string
 	Message string

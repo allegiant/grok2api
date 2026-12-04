@@ -7,7 +7,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +81,99 @@ func TestAuditDetailReturnsCompleteTextAndBinaryBodies(t *testing.T) {
 	router.ServeHTTP(missing, httptest.NewRequest(http.MethodGet, "/api/admin/v1/request-audits/999", nil))
 	if missing.Code != http.StatusNotFound {
 		t.Fatalf("missing status = %d, body = %s", missing.Code, missing.Body.String())
+	}
+}
+
+func TestRequestAuditLocalQuotaWaitViews(t *testing.T) {
+	ctx := context.Background()
+	db, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "quota-wait.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	repo := relational.NewAuditRepository(db)
+	now := time.Now().UTC().Add(-time.Minute)
+	status := http.StatusTooManyRequests
+	const quotaCode = "upstream_quota_exhausted"
+	local := auditdomain.Attempt{Number: 1, Source: auditdomain.AttemptSourceCredential, Stage: "quota_exhausted", StartedAt: now}
+	upstream := auditdomain.Attempt{Number: 1, Source: auditdomain.AttemptSourceUpstreamHTTP, Stage: "upstream_response", UpstreamStatusCode: &status, StartedAt: now}
+	afterUpstream := local
+	afterUpstream.Number = 2
+	records := []auditdomain.Record{
+		{RequestID: "local", StatusCode: status, ErrorCode: quotaCode, Attempts: []auditdomain.Attempt{local}},
+		{RequestID: "rate-limited", StatusCode: status, ErrorCode: "upstream_rate_limited", Attempts: []auditdomain.Attempt{upstream}},
+		{RequestID: "retried", StatusCode: status, ErrorCode: quotaCode, Attempts: []auditdomain.Attempt{upstream, afterUpstream}},
+		{RequestID: "legacy-local", StatusCode: status, ErrorCode: quotaCode},
+		{RequestID: "cooling", StatusCode: status, ErrorCode: "upstream_cooling"},
+		{RequestID: "healthy", StatusCode: http.StatusOK},
+	}
+	for i := range records {
+		records[i].ClientKeyID, records[i].ModelRouteID = 1, 1
+		records[i].CreatedAt = now.Add(-time.Duration(i) * time.Second)
+	}
+	if err := repo.CreateBatch(ctx, records); err != nil {
+		t.Fatal(err)
+	}
+	router := gin.New()
+	NewHandler(auditapp.NewService(repo, slog.Default(), 8, 4, time.Second)).Register(router.Group(""))
+	get := func(path string, data any) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		envelope := struct{ Data any }{Data: data}
+		if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		query string
+		want  []string
+	}{
+		{"&localQuotaWait=hide", []string{"rate-limited", "retried", "cooling", "healthy"}},
+		{"&localQuotaWait=only", []string{"local", "legacy-local"}},
+		{"", []string{"local", "rate-limited", "retried", "legacy-local", "cooling", "healthy"}},
+		{"&status=4xx&localQuotaWait=hide", []string{"rate-limited", "retried", "cooling"}},
+	} {
+		var ids []string
+		path := "/request-audits?pagination=cursor&pageSize=2" + tt.query
+		cursor := ""
+		for {
+			var page struct {
+				Items      []auditResponse
+				HasMore    bool
+				NextCursor string
+			}
+			get(path+"&cursor="+url.QueryEscape(cursor), &page)
+			for _, item := range page.Items {
+				ids = append(ids, item.RequestID)
+			}
+			if !page.HasMore {
+				break
+			}
+			if len(page.Items) != 2 || page.NextCursor == "" || page.NextCursor == cursor || len(ids) >= len(records) {
+				t.Fatalf("invalid page for %q: %+v", tt.query, page)
+			}
+			cursor = page.NextCursor
+		}
+		if !slices.Equal(ids, tt.want) {
+			t.Fatalf("list %q = %v, want %v", tt.query, ids, tt.want)
+		}
+		var summary summaryResponse
+		get("/request-audits/summary?period=24h"+tt.query, &summary)
+		var successes int64
+		if slices.Contains(tt.want, "healthy") {
+			successes = 1
+		}
+		total := int64(len(tt.want))
+		if summary.Usage.Requests != total || summary.Usage.SuccessfulRequests != successes || summary.Usage.FailedRequests != total-successes {
+			t.Fatalf("summary %q = %+v, want %d requests and %d successes", tt.query, summary.Usage, total, successes)
+		}
 	}
 }
 

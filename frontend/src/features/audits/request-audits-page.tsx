@@ -230,6 +230,7 @@ export function RequestAuditsPage() {
                   { value: "4xx", label: `4xx · ${t("audits.statusClientError")}` },
                   { value: "5xx", label: `5xx · ${t("audits.statusServerError")}` },
                   { value: "other", label: t("audits.statusOtherError") },
+                  { value: "localQuotaWait", label: t("audits.localQuotaWait") },
                 ] },
                 { id: "mode", label: t("audits.mode"), value: modeFilter, onChange: setModeFilter, options: [
                   { value: "stream", label: t("audits.stream") },

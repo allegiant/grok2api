@@ -31,6 +31,12 @@ const (
 	auditPurgeBatchSize    = 1000
 	auditSuccessPredicate  = "status_code >= 200 AND status_code < 300 AND (error_code IS NULL OR error_code = '')"
 	auditSuccessAggregate  = "COALESCE(SUM(CASE WHEN " + auditSuccessPredicate + " THEN 1 ELSE 0 END), 0)"
+	// 旧记录可能没有尝试明细。保留含上游尝试或其它凭据错误的重试链。
+	auditLocalQuotaWaitPredicate = `status_code = 429 AND COALESCE(error_code, '') = ? AND NOT EXISTS (
+		SELECT 1 FROM request_audit_attempts AS a
+		WHERE a.audit_id = request_audits.id AND
+			(a.source <> ? OR a.stage <> ? OR a.upstream_status_code IS NOT NULL OR a.upstream_url <> '')
+	)`
 	// quality_degraded 是被丢弃的内部重试，用量不完整且缓存恒为 0。
 	// 请求次数仍计入，用量合计排除这些行。
 	auditCountedUsagePredicate = "COALESCE(error_code, '') <> '" + audit.ErrorQualityDegraded + "'"
@@ -1071,6 +1077,13 @@ func applyAuditQuery(query *gorm.DB, search string, start, end time.Time, filter
 	if value := strings.TrimSpace(filter.Account); value != "" {
 		pattern := "%" + strings.ToLower(value) + "%"
 		query = query.Where("LOWER(account_name) LIKE ? OR CAST(account_id AS TEXT) LIKE ?", pattern, pattern)
+	}
+	if filter.LocalQuotaWait == "hide" || filter.LocalQuotaWait == "only" {
+		predicate := auditLocalQuotaWaitPredicate
+		if filter.LocalQuotaWait == "hide" {
+			predicate = "NOT (" + predicate + ")"
+		}
+		query = query.Where(predicate, audit.ErrorQuotaExhausted, audit.AttemptSourceCredential, audit.StageQuotaExhausted)
 	}
 	switch filter.Status {
 	case "success", "2xx":

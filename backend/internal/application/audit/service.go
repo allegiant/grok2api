@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"sort"
 	"strconv"
@@ -495,12 +494,25 @@ type CursorResult struct {
 }
 
 type ListFilter struct {
-	Model   string
-	Status  string
-	Mode    string
-	Key     string
-	Account string
-	Sort    repository.SortQuery
+	Model          string
+	Status         string
+	Mode           string
+	Key            string
+	Account        string
+	LocalQuotaWait string
+	Sort           repository.SortQuery
+}
+
+func (f ListFilter) valid() bool {
+	return validAuditFilter(f.Status, "", "success", "clientError", "serverError", "2xx", "4xx", "5xx", "other") &&
+		validAuditFilter(f.Mode, "", "stream", "nonStream") &&
+		validAuditFilter(f.LocalQuotaWait, "", "hide", "only")
+}
+
+func (f ListFilter) repositoryFilter() repository.AuditListFilter {
+	return repository.AuditListFilter{
+		Model: f.Model, Status: f.Status, Mode: f.Mode, Key: f.Key, Account: f.Account, LocalQuotaWait: f.LocalQuotaWait,
+	}
 }
 
 type auditCursorPayload struct {
@@ -517,7 +529,7 @@ func (s *Service) ListCursor(ctx context.Context, rawCursor string, pageSize int
 	if filter.Sort.Field == "" && filter.Sort.Direction == "" {
 		filter.Sort = repository.SortQuery{Field: "createdAt", Direction: repository.SortDescending}
 	}
-	if !validAuditFilter(filter.Status, "", "success", "clientError", "serverError", "2xx", "4xx", "5xx", "other") || !validAuditFilter(filter.Mode, "", "stream", "nonStream") || !repository.IsValidSort(filter.Sort, "request", "model", "billing", "tokens", "status", "mode", "duration", "createdAt") {
+	if !filter.valid() || !repository.IsValidSort(filter.Sort, "request", "model", "billing", "tokens", "status", "mode", "duration", "createdAt") {
 		return CursorResult{}, ErrInvalidFilter
 	}
 	cursor, err := decodeAuditCursor(rawCursor, filter.Sort)
@@ -528,9 +540,9 @@ func (s *Service) ListCursor(ctx context.Context, rawCursor string, pageSize int
 	if err != nil {
 		return CursorResult{}, err
 	}
-	items, hasMore, err := s.audits.ListCursor(ctx, repository.AuditCursorQuery{Cursor: cursor, Limit: pageSize, Search: search, Start: start, End: end, Sort: filter.Sort, Filter: repository.AuditListFilter{
-		Model: filter.Model, Status: filter.Status, Mode: filter.Mode, Key: filter.Key, Account: filter.Account,
-	}})
+	items, hasMore, err := s.audits.ListCursor(ctx, repository.AuditCursorQuery{
+		Cursor: cursor, Limit: pageSize, Search: search, Start: start, End: end, Sort: filter.Sort, Filter: filter.repositoryFilter(),
+	})
 	if err != nil {
 		return CursorResult{}, err
 	}
@@ -649,7 +661,7 @@ func (s *Service) SummaryFresh(ctx context.Context, search, rawPeriod string, fi
 }
 
 func (s *Service) summary(ctx context.Context, search, rawPeriod string, filter ListFilter, useCache bool) (SummaryResult, error) {
-	if !validAuditFilter(filter.Status, "", "success", "clientError", "serverError", "2xx", "4xx", "5xx", "other") || !validAuditFilter(filter.Mode, "", "stream", "nonStream") {
+	if !filter.valid() {
 		return SummaryResult{}, ErrInvalidFilter
 	}
 	period, start, end, err := s.resolvePeriod(rawPeriod)
@@ -659,16 +671,16 @@ func (s *Service) summary(ctx context.Context, search, rawPeriod string, filter 
 	if !useCache {
 		return s.loadSummary(ctx, search, filter, period, start, end)
 	}
-	cacheKey := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s", period, search, filter.Model, filter.Status, filter.Mode, filter.Key, filter.Account)
+	cacheKey := strings.Join([]string{
+		string(period), search, filter.Model, filter.Status, filter.Mode, filter.Key, filter.Account, filter.LocalQuotaWait,
+	}, "\x00")
 	return s.summaryCache.Load(ctx, cacheKey, end, func() (SummaryResult, error) {
 		return s.loadSummary(ctx, search, filter, period, start, end)
 	})
 }
 
 func (s *Service) loadSummary(ctx context.Context, search string, filter ListFilter, period Period, start, end time.Time) (SummaryResult, error) {
-	aggregate, err := s.audits.Summarize(ctx, repository.AuditSummaryQuery{Search: search, Start: start, End: end, Filter: repository.AuditListFilter{
-		Model: filter.Model, Status: filter.Status, Mode: filter.Mode, Key: filter.Key, Account: filter.Account,
-	}})
+	aggregate, err := s.audits.Summarize(ctx, repository.AuditSummaryQuery{Search: search, Start: start, End: end, Filter: filter.repositoryFilter()})
 	if err != nil {
 		return SummaryResult{}, err
 	}
