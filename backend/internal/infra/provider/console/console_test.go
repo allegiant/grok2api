@@ -725,6 +725,9 @@ func TestNormalizeRequestReasoningMetadataTracksOnlyExplicitCanonicalValues(t *t
 			if metadata.ReasoningEffort != test.want {
 				t.Fatalf("metadata effort = %q, want %q", metadata.ReasoningEffort, test.want)
 			}
+			if metadata.DefaultReasoningEffort != "medium" {
+				t.Fatalf("quality guard default = %q, want medium", metadata.DefaultReasoningEffort)
+			}
 		})
 	}
 }
@@ -860,6 +863,13 @@ func TestGrok420FixedReasoningStripsEffortAfterProtocolConversion(t *testing.T) 
 	spec, ok := Resolve("grok-4.20-0309-reasoning")
 	if !ok {
 		t.Fatal("grok-4.20-0309-reasoning missing")
+	}
+	metadata := &provider.NormalizedRequestMetadata{}
+	if _, err := normalizeRequestWithMetadata([]byte(`{"input":"hello"}`), spec, metadata); err != nil {
+		t.Fatal(err)
+	}
+	if metadata.ReasoningEffort != "" || metadata.DefaultReasoningEffort != "fixed" {
+		t.Fatalf("implicit fixed reasoning metadata = %+v", metadata)
 	}
 	tests := []struct {
 		name      string

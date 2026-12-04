@@ -112,6 +112,33 @@ func TestNormalizeBuildReasoningMetadataRejectsArbitraryValuesAndDefaults(t *tes
 	}
 }
 
+func TestNormalizeBuildQualityUsesOnlyDeclaredReasoningDefault(t *testing.T) {
+	const model = "grok-quality-default-test"
+	modeldomain.RegisterUpstreamModelProfile(model, modeldomain.UpstreamModelProfile{
+		ReasoningEfforts: []string{"none", "low", "high"}, DefaultReasoningEffort: "low",
+	})
+	t.Cleanup(modeldomain.ResetUpstreamProfiles)
+	for _, tc := range []struct {
+		model, effortField, wantExplicit, wantDefault string
+	}{
+		{model, "", "", "low"},
+		{model, `,"reasoning":{"effort":"auto"}`, "auto", "low"},
+		{model, `,"reasoning":{"effort":"none"}`, "none", ""},
+		{model, `,"reasoning":{"effort":"high"}`, "high", ""},
+		{model, `,"reasoning":{"effort":"unknown"}`, "", ""},
+		{model, `,"reasoning":{"effort":123}`, "", ""},
+		{"model-without-catalog-default", "", "", ""},
+	} {
+		t.Run(tc.model+tc.effortField, func(t *testing.T) {
+			metadata := &provider.NormalizedRequestMetadata{}
+			_, err := normalizeBuildRequestWithMetadata([]byte(`{"input":"hello"`+tc.effortField+`}`), tc.model, conversation.OperationResponses, metadata)
+			if err != nil || metadata.ReasoningEffort != tc.wantExplicit || metadata.DefaultReasoningEffort != tc.wantDefault {
+				t.Fatalf("metadata = %+v, err=%v; want effort %q, default %q", metadata, err, tc.wantExplicit, tc.wantDefault)
+			}
+		})
+	}
+}
+
 func TestNormalizeBuildChatRequestsVisibleReasoningSummary(t *testing.T) {
 	tests := []struct {
 		name        string

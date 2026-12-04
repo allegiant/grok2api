@@ -88,11 +88,19 @@ func updateConsoleReasoningMetadata(payload map[string]any, spec ModelSpec, requ
 	}
 	previous := auditdomain.NormalizeReasoningEffort(metadata.ReasoningEffort)
 	metadata.ReasoningEffort = ""
-	if !requested || !spec.SupportsReasoning {
+	metadata.DefaultReasoningEffort = ""
+	if !spec.SupportsReasoning {
 		return
 	}
 	if !spec.SupportsReasoningEffort {
-		metadata.ReasoningEffort = "fixed"
+		metadata.DefaultReasoningEffort = "fixed"
+		if requested {
+			metadata.ReasoningEffort = "fixed"
+		}
+		return
+	}
+	metadata.DefaultReasoningEffort = spec.DefaultReasoningEffort
+	if !requested {
 		return
 	}
 	reasoning, _ := payload["reasoning"].(map[string]any)

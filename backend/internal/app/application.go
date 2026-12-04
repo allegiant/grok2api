@@ -506,6 +506,7 @@ func qualityRetryRuntime(value config.QualityGuardConfig) gateway.QualityRetryRu
 		MaxAttempts:                     retry.MaxAttempts,
 		HoldTimeout:                     retry.HoldTimeout.Value(),
 		MinOutputTokens:                 int64(retry.MinOutputTokens),
+		LateTextMinOutputTokens:         int64(retry.LateTextMinOutputTokens),
 		ZeroReasoningToolEfforts:        retry.ZeroReasoningToolEfforts,
 		OnExhausted:                     retry.OnExhausted,
 		AutoDisable:                     retry.AutoDisable,

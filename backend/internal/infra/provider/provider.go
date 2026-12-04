@@ -386,6 +386,9 @@ type ResponseResourceRequest struct {
 // in audit records. It must never contain request content or credentials.
 type NormalizedRequestMetadata struct {
 	ReasoningEffort string
+	// DefaultReasoningEffort is the provider-declared effort for an automatic
+	// request. Only the explicit ReasoningEffort is written to request audits.
+	DefaultReasoningEffort string
 }
 
 // Response represents an upstream response that has not yet been written downstream.

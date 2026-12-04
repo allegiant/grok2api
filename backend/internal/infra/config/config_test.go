@@ -207,6 +207,7 @@ qualityGuard:
   requestRetry:
     enabled: true
     autoDisable: true
+    lateTextMinOutputTokens: 6
     zeroReasoningToolEfforts: [low, high, xhigh]
 `)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
@@ -220,6 +221,9 @@ qualityGuard:
 		t.Fatalf("qualityGuard = %#v", value.QualityGuard)
 	}
 	retry := value.QualityGuard.RequestRetry
+	if retry.LateTextMinOutputTokens != 6 {
+		t.Fatalf("loaded late text threshold = %d, want 6", retry.LateTextMinOutputTokens)
+	}
 	if !slices.Equal(retry.ZeroReasoningToolEfforts, []string{"low", "high", "xhigh"}) {
 		t.Fatalf("loaded tool reasoning efforts = %v", retry.ZeroReasoningToolEfforts)
 	}
@@ -231,6 +235,9 @@ qualityGuard:
 func TestDefaultQualityGuardRequestRetryContract(t *testing.T) {
 	t.Parallel()
 	got := defaultConfig().QualityGuard.RequestRetry
+	if got.LateTextMinOutputTokens != 4 {
+		t.Fatalf("default late text threshold = %d, want 4", got.LateTextMinOutputTokens)
+	}
 	if !slices.Equal(got.ZeroReasoningToolEfforts, []string{"xhigh"}) {
 		t.Fatalf("default tool reasoning efforts = %v", got.ZeroReasoningToolEfforts)
 	}
@@ -253,6 +260,8 @@ func TestAutoDisableValidatesRequestPolicyWithoutSidecar(t *testing.T) {
 		{"retry limit", func(c *QualityGuardConfig) { c.RequestRetry.MaxAttempts = 7 }},
 		{"hold timeout", func(c *QualityGuardConfig) { c.RequestRetry.HoldTimeout = Duration(time.Minute) }},
 		{"output floor", func(c *QualityGuardConfig) { c.RequestRetry.MinOutputTokens = 1 }},
+		{"negative late text floor", func(c *QualityGuardConfig) { c.RequestRetry.LateTextMinOutputTokens = -1 }},
+		{"excessive late text floor", func(c *QualityGuardConfig) { c.RequestRetry.LateTextMinOutputTokens = 257 }},
 		{"invalid tool reasoning effort", func(c *QualityGuardConfig) { c.RequestRetry.ZeroReasoningToolEfforts = []string{"typo"} }},
 		{"no reasoning", func(c *QualityGuardConfig) { c.RequestRetry.ZeroReasoningToolEfforts = []string{"none"} }},
 		{"soft TPS", func(c *QualityGuardConfig) { c.SoftTPS = 0 }},

@@ -1039,6 +1039,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	// Count accounts that actually reached the upstream. Credential-only skips
 	// do not consume the quality retry budget; refreshes stay on the same account.
 	qualityAccountAttempts := 0
+	seenLateShortText := false
 	quotaMode := s.providers.QuotaMode(route.Provider, route.UpstreamModel)
 	quotaProbeAttempted := false
 	selection := preselectedSession
@@ -1604,10 +1605,12 @@ attemptLoop:
 			s.selector.markSuccess(ctx, credential, lease.QuotaProbe)
 			if qualityHoldEnabled {
 				scan := qualityScanState{
-					protocol: qualityProtocolForOperation(operation), reasoningEffort: normalizedMetadata.ReasoningEffort,
-					localShell: requestTools.localShell && !requestTools.hostedShell,
+					protocol:               qualityProtocolForOperation(operation),
+					reasoningEffort:        normalizedMetadata.ReasoningEffort,
+					defaultReasoningEffort: normalizedMetadata.DefaultReasoningEffort,
+					localShell:             requestTools.localShell && !requestTools.hostedShell,
 				}
-				replay, verdict, observation, _, peekErr := scan.peekQualityStream(ctx, response.Body, holdCfg)
+				replay, verdict, observation, _, peekErr := scan.peekQualityStream(ctx, response.Body, holdCfg, responseStartedAt)
 				if peekErr != nil {
 					if replay != nil {
 						_ = replay.Close()
@@ -1645,6 +1648,10 @@ attemptLoop:
 				response.Body = replay
 				heldObservation = observation
 				hasNextAccount := qualityCrossAccountReplay && attemptPolicy.hasNext(attempt) && qualityAccountAttempts < holdCfg.MaxAttempts
+				if observation.rule == qualityLateShortTextRule {
+					hasNextAccount = hasNextAccount && !seenLateShortText
+					seenLateShortText = true
+				}
 				if hasNextAccount {
 					hasNextAccount = selection != nil && selection.hasAvailableCandidate(excluded, !quotaProbeAttempted)
 				}

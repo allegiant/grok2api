@@ -31,6 +31,7 @@ func TestDegradedAccountSwitchAppliesAndRestoresRequestRetryPolicy(t *testing.T)
 				t.Fatal(err)
 			}
 			cfg.QualityGuard.RequestRetry.Enabled = retryEnabled
+			cfg.QualityGuard.RequestRetry.LateTextMinOutputTokens = 5
 			db, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "settings.db"))
 			if err != nil {
 				t.Fatal(err)
@@ -60,7 +61,7 @@ func TestDegradedAccountSwitchAppliesAndRestoresRequestRetryPolicy(t *testing.T)
 					t.Fatal(err)
 				}
 				wantEnabled := retryEnabled || autoDisable
-				if applied.Enabled != wantEnabled || applied.AutoDisable != autoDisable {
+				if applied.Enabled != wantEnabled || applied.AutoDisable != autoDisable || applied.LateTextMinOutputTokens != 5 {
 					t.Fatalf("hot reload: autoDisable=%t runtime=%#v", autoDisable, applied)
 				}
 				reloaded, _, _, err := settingsapp.LoadPersisted(ctx, cfg, repo)
@@ -68,7 +69,7 @@ func TestDegradedAccountSwitchAppliesAndRestoresRequestRetryPolicy(t *testing.T)
 					t.Fatal(err)
 				}
 				runtime := qualityRetryRuntime(reloaded.QualityGuard)
-				if runtime.Enabled != wantEnabled || runtime.AutoDisable != autoDisable || reloaded.QualityGuard.RequestRetry.Enabled != retryEnabled {
+				if runtime.Enabled != wantEnabled || runtime.AutoDisable != autoDisable || runtime.LateTextMinOutputTokens != 5 || reloaded.QualityGuard.RequestRetry.Enabled != retryEnabled {
 					t.Fatalf("restart: autoDisable=%t runtime=%#v", autoDisable, runtime)
 				}
 			}

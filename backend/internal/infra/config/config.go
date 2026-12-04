@@ -299,6 +299,7 @@ type QualityGuardRequestRetryConfig struct {
 	MaxAttempts              int      `yaml:"maxAttempts"`
 	HoldTimeout              Duration `yaml:"holdTimeout"`
 	MinOutputTokens          int      `yaml:"minOutputTokens"`
+	LateTextMinOutputTokens  int      `yaml:"lateTextMinOutputTokens"`
 	ZeroReasoningToolEfforts []string `yaml:"zeroReasoningToolEfforts"`
 	OnExhausted              string   `yaml:"onExhausted"`
 	// AutoDisable also enables request-path detection without changing Enabled.
@@ -816,6 +817,9 @@ func validateQualityGuardRequestRetry(value QualityGuardRequestRetryConfig) erro
 	if value.MinOutputTokens != 0 && (value.MinOutputTokens < 8 || value.MinOutputTokens > 256) {
 		return errors.New("qualityGuard.requestRetry.minOutputTokens 必须在 8 到 256 之间")
 	}
+	if value.LateTextMinOutputTokens < 0 || value.LateTextMinOutputTokens > 256 {
+		return errors.New("qualityGuard.requestRetry.lateTextMinOutputTokens 必须在 1 到 256 之间，0 使用默认值")
+	}
 	for _, effort := range value.ZeroReasoningToolEfforts {
 		if !modeldomain.IsKnownReasoningEffort(effort) || strings.EqualFold(strings.TrimSpace(effort), modeldomain.ReasoningEffortNone) {
 			return fmt.Errorf("qualityGuard.requestRetry.zeroReasoningToolEfforts 包含无效的推理档位 %q", effort)
@@ -971,7 +975,7 @@ func defaultConfig() Config {
 			MinimumHealthyNodes: 3, MaxOutputTokens: 384,
 			MinimumGenerationWindow: Duration(time.Second), RotationTimeout: Duration(45 * time.Second),
 			RequestRetry: QualityGuardRequestRetryConfig{
-				MaxAttempts: 6, HoldTimeout: Duration(30 * time.Second), MinOutputTokens: 8, OnExhausted: "fail_closed",
+				MaxAttempts: 6, HoldTimeout: Duration(30 * time.Second), MinOutputTokens: 8, LateTextMinOutputTokens: 4, OnExhausted: "fail_closed",
 				ZeroReasoningToolEfforts: []string{modeldomain.ReasoningEffortXHigh},
 				AccountCooldown:          Duration(12 * time.Hour), IdleAccountCooldown: Duration(15 * time.Minute),
 				MinEncryptedBytes: 256, EncryptedBytesPerReasoningToken: 4,

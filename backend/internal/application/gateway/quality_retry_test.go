@@ -29,7 +29,7 @@ import (
 )
 
 func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol, effort string, cfg QualityRetryRuntime) (io.ReadCloser, QualityVerdict, qualityObservation, string, error) {
-	return (qualityScanState{protocol: protocol, reasoningEffort: effort}).peekQualityStream(ctx, body, cfg)
+	return (qualityScanState{protocol: protocol, reasoningEffort: effort}).peekQualityStream(ctx, body, cfg, time.Now())
 }
 
 func TestClassifyQualityHold(t *testing.T) {
@@ -77,7 +77,7 @@ func TestQualityWithholdRule(t *testing.T) {
 		{"cipher_drool", QualityStreamSignals{Terminal: true, VisibleTokens: 40, EncryptedBytes: 20}},
 		{"missing_reasoning", QualityStreamSignals{Terminal: true, VisibleTokens: 40}},
 	} {
-		verdict, rule := classifyQualityHold(tc.sig, 8)
+		verdict, rule := classifyQualityHold(tc.sig, 8, defaultLateTextMinOutput)
 		if verdict != QualityWithhold || rule != tc.rule {
 			t.Errorf("rule %s: got %s, %q", tc.rule, verdict, rule)
 		}
@@ -1381,7 +1381,7 @@ func TestQualityHoldReportedShortResponsesText(t *testing.T) {
 		{"configured threshold inclusive", xhigh, textDelta, completion(usage16), 16, QualityWithhold, "missing_reasoning"},
 		{"configured threshold above count", xhigh, textDelta, completion(usage16), 17, QualityDeliver, "short_output"},
 		{"seven reported tokens", xhigh, textDelta, completion(`"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}`), 8, QualityDeliver, "short_output"},
-		{"high effort", "high", textDelta, completion(usage16), 8, QualityDeliver, "short_output"},
+		{"high effort", "high", textDelta, completion(usage16), 8, QualityWithhold, "missing_reasoning"},
 		{"effort unspecified", "", textDelta, completion(usage16), 8, QualityDeliver, "short_output"},
 		{"missing details", xhigh, textDelta, completion(`"usage":{"output_tokens":16}`), 8, QualityDeliver, "short_output"},
 		{"unknown reasoning", xhigh, textDelta, completion(`"usage":{"output_tokens":16,"output_tokens_details":{"reasoning_tokens":null}}`), 8, QualityDeliver, "short_output"},
@@ -1434,6 +1434,123 @@ func TestQualityHoldReportedShortResponsesText(t *testing.T) {
 			if verdict != test.want || observation.rule != test.rule {
 				t.Fatalf("verdict %s, observation %+v; want %s with rule %s", verdict, observation, test.want, test.rule)
 			}
+		})
+	}
+}
+
+func TestLateShortResponsesText(t *testing.T) {
+	t.Parallel()
+	const text = `data: {"type":"response.output_text.delta","delta":"OK"}`
+	const usage = `"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}`
+	complete := func(fields string) string {
+		return `data: {"type":"response.completed","response":{` + fields + `}}`
+	}
+	check := func(t *testing.T, effort, modelDefault, wire string, headerDelay time.Duration, floor int64, want QualityVerdict) {
+		t.Helper()
+		scan := qualityScanState{protocol: qualityProtocolResponses, reasoningEffort: effort, defaultReasoningEffort: modelDefault}
+		replay, verdict, observation, _, err := scan.peekQualityStream(t.Context(), io.NopCloser(strings.NewReader(wire)), QualityRetryRuntime{LateTextMinOutputTokens: floor}, time.Now().Add(-headerDelay))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer replay.Close()
+		if verdict != want {
+			t.Fatalf("verdict = %s, rule = %s, want %s", verdict, observation.rule, want)
+		}
+		if want == QualityWithhold && (observation.rule != qualityLateShortTextRule || observation.hasTextForPenalty()) {
+			t.Fatalf("unexpected account penalty or rule: %+v", observation)
+		}
+	}
+	const late = 32*time.Second + 200*time.Millisecond
+	wire := sse(text, complete(usage))
+	for _, effort := range []string{"minimal", "low", "medium", "high", "xhigh", "max", "fixed"} {
+		t.Run(effort, func(t *testing.T) { check(t, effort, "", wire, late, 0, QualityWithhold) })
+	}
+	for _, tc := range []struct {
+		name, effort, modelDefault string
+		want                       QualityVerdict
+	}{
+		{"catalog default", "", "low", QualityWithhold},
+		{"automatic with default", "auto", "medium", QualityWithhold},
+		{"fixed by provider", "", "fixed", QualityWithhold},
+		{"explicit none overrides default", "none", "high", QualityDeliver},
+		{"default is none", "auto", "none", QualityDeliver},
+		{"undeclared default", "", "", QualityDeliver},
+		{"automatic without default", "auto", "", QualityDeliver},
+	} {
+		t.Run(tc.name, func(t *testing.T) { check(t, tc.effort, tc.modelDefault, wire, late, 0, tc.want) })
+	}
+	for _, tc := range []struct {
+		name, prefix, terminal string
+		delay                  time.Duration
+		floor                  int64
+		want                   QualityVerdict
+	}{
+		{"early first text", text, complete(usage), time.Second, 0, QualityDeliver},
+		{"configured floor inclusive", text, complete(usage), late, 7, QualityWithhold},
+		{"configured floor above count", text, complete(usage), late, 8, QualityDeliver},
+		{"below default floor", text, complete(`"usage":{"output_tokens":3,"output_tokens_details":{"reasoning_tokens":0}}`), late, 0, QualityDeliver},
+		{"missing reasoning count", text, complete(`"usage":{"output_tokens":7}`), late, 0, QualityDeliver},
+		{"null reasoning count", text, complete(`"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":null}}`), late, 0, QualityDeliver},
+		{"real encrypted reasoning", text, complete(usage + `,"output":[{"type":"reasoning","encrypted_content":"` + strings.Repeat("e", 256) + `"}]`), late, 0, QualityDeliver},
+		{"reported reasoning", text, complete(`"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":3}}`), late, 0, QualityDeliver},
+		{"refusal", `data: {"type":"response.refusal.done","refusal":"No"}`, complete(usage), late, 0, QualityDeliver},
+		{"mixed tool and text", text, complete(usage + `,"output":[{"type":"function_call","name":"lookup","arguments":"{}","status":"completed"}]`), late, 0, QualityDeliver},
+		{"incomplete", text, `data: {"type":"response.incomplete","response":{` + usage + `}}`, late, 0, QualityDeliver},
+		{"completed snapshot only", "", complete(usage + `,"output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]`), late, 0, QualityWithhold},
+	} {
+		t.Run(tc.name, func(t *testing.T) { check(t, "low", "", sse(tc.prefix, tc.terminal), tc.delay, tc.floor, tc.want) })
+	}
+}
+
+func TestLateShortTextWaitsForSplitCompletion(t *testing.T) {
+	const terminal = `data: {"type":"response.completed","response":{"usage":{"input_tokens":114482,"input_tokens_details":{"cached_tokens":114432},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}}`
+	for _, tc := range []struct {
+		name, finalFrames string
+		want              QualityVerdict
+	}{
+		{"explicit zero", sse(terminal), QualityWithhold},
+		{"reasoning arrives after text", sse(`data: {"type":"response.reasoning_summary_text.delta","delta":"plan"}`, terminal), QualityDeliver},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				defer reader.Close()
+				done := make(chan qualityOpenPeekResult, 1)
+				start := time.Now()
+				go func() {
+					scan := qualityScanState{protocol: qualityProtocolResponses, reasoningEffort: "medium"}
+					replay, verdict, _, _, err := scan.peekQualityStream(t.Context(), reader, QualityRetryRuntime{}, start)
+					done <- qualityOpenPeekResult{replay, verdict, err}
+				}()
+				write := func(frames string) {
+					t.Helper()
+					if _, err := io.WriteString(writer, frames); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+				}
+				preamble := sse(`data: {"type":"response.output_text.delta","delta":" "}`)
+				write(preamble)
+				time.Sleep(32200 * time.Millisecond)
+				firstText := sse(`data: {"type":"response.output_text.delta","delta":"OK"}`)
+				write(firstText)
+				select {
+				case got := <-done:
+					got.replay.Close()
+					t.Fatalf("released first visible text before final evidence: %s, %v", got.verdict, got.err)
+				default:
+				}
+				time.Sleep(4 * time.Millisecond)
+				write(tc.finalFrames)
+				writer.Close()
+				got := <-done
+				defer got.replay.Close()
+				wire, err := io.ReadAll(got.replay)
+				if got.verdict != tc.want || got.err != nil || err != nil || string(wire) != preamble+firstText+tc.finalFrames {
+					t.Fatalf("verdict=%s err=%v, replay=%q err=%v", got.verdict, got.err, wire, err)
+				}
+			})
 		})
 	}
 }
@@ -1858,6 +1975,66 @@ func newQualityAttemptFixture(t *testing.T, responses ...scriptedBuildResponse) 
 	selector := NewSelector(accountRepo, memory.NewConcurrencyLimiter(), sticky, registry, time.Hour, time.Second, time.Minute)
 	service := NewService(modelRepo, auditRepo, accountService, clientkeyapp.NewService(nil, nil, nil, 60, 4, nil), registry, selector, responseRepo, len(responses))
 	return qualityAttemptFixture{service: service, adapter: adapter, accounts: accountRepo, audits: auditRepo, credentials: credentials, key: clientKey}
+}
+
+func TestLateShortTextOnlyRetriesOnceWithoutAccountPenalty(t *testing.T) {
+	const request = `{"model":"grok-4.6","input":"hello","reasoning":{"effort":"low"},"stream":true}`
+	const hosted = `{"model":"grok-4.6","input":"hello","reasoning":{"effort":"low"},"stream":true,"tools":[{"type":"web_search"}]}`
+	short := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "low", headerDelay: 12 * time.Millisecond, body: sse(
+		`data: {"type":"response.output_text.delta","delta":"OK"}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)}
+	good := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "low", body: sse(
+		`data: {"type":"response.output_text.delta","delta":"Hello"}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":3}}}}`,
+	)}
+	for _, tc := range []struct {
+		name, body, policy string
+		second             scriptedBuildResponse
+		wantAttempts       int
+		wantResponse       string
+	}{
+		{"healthy retry", request, qualityRetryFailClosed, good, 2, good.body},
+		{"strict after second short reply", request, qualityRetryFailClosed, short, 2, ""},
+		{"fail open after second short reply", request, qualityRetryFailOpen, short, 2, short.body},
+		{"hosted tools cannot be replayed", hosted, qualityRetryFailClosed, good, 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQualityAttemptFixture(t, short, tc.second, good)
+			f.service.UpdateQualityRetry(QualityRetryRuntime{
+				Enabled: true, AutoDisable: true, MaxAttempts: 6, HoldTimeout: time.Millisecond, OnExhausted: tc.policy,
+			})
+			result, err := f.service.CreateResponse(t.Context(), Input{
+				RequestID: "late-short", ClientKey: f.key, PublicModel: "grok-4.6", Streaming: true, Body: []byte(tc.body),
+			})
+			if tc.wantResponse == "" {
+				var failure *UpstreamFailure
+				if result != nil || !errors.As(err, &failure) || failure.HTTPStatus != http.StatusServiceUnavailable || failure.Code != ErrorQualityDegraded {
+					t.Fatalf("expected quality rejection, result=%v err=%v", result, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer result.Body.Close()
+				wire, err := io.ReadAll(result.Body)
+				result.Finalize(Usage{Reported: true, OutputTokens: 7}, "", "")
+				if err != nil || result.StatusCode != http.StatusOK || string(wire) != tc.wantResponse {
+					t.Fatalf("unexpected delivered stream: %q, err=%v", wire, err)
+				}
+			}
+			attempts := f.adapter.Attempts()
+			if len(attempts) != tc.wantAttempts {
+				t.Fatalf("attempts=%v, want %d", attempts, tc.wantAttempts)
+			}
+			for i, id := range attempts {
+				credential, err := f.accounts.Get(t.Context(), id)
+				if err != nil || id != f.credentials[i].ID || !credential.Enabled || credential.CooldownUntil != nil || credential.LastError == lastErrorMissingThinking {
+					t.Fatalf("unexpected account after attempt %d: id=%d, enabled=%t, cooldown=%v, last error=%q, err=%v", i+1, id, credential.Enabled, credential.CooldownUntil, credential.LastError, err)
+				}
+			}
+		})
+	}
 }
 
 func TestXHighShortTextQualityRequest(t *testing.T) {

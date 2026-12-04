@@ -393,6 +393,7 @@ qualityGuard:
     maxAttempts: 6
     holdTimeout: 30s
     minOutputTokens: 8
+    lateTextMinOutputTokens: 4
     onExhausted: fail_closed # fail_open | fail_closed
     # Disable on the first confirmed missing-thinking or degraded-speed hit.
     autoDisable: true
@@ -401,6 +402,8 @@ qualityGuard:
 ```
 
 `requestRetry` runs on the gateway request path independently of the sidecar. Either `enabled` or `autoDisable` turns it on. Both default to off. When text reaches `minOutputTokens` without reasoning evidence, the gateway retries on another account if the request can be replayed safely. If all attempts fail, `onExhausted` selects a `503 quality_degraded` error or a held response with content. A completed usage-only response cannot serve as a fallback.
+
+For native Responses streams at any requested or provider-default reasoning level, the gateway measures `holdTimeout` from the start of each upstream attempt. If the first visible text arrives after that window, the gateway waits for reasoning evidence or completion. A plain text reply below the regular threshold triggers at most one safe retry when the provider explicitly reports zero reasoning, reports at least `lateTextMinOutputTokens` output tokens, and supplies no reasoning evidence. This short reply leaves the account eligible for other requests.
 
 The Account Maintenance switch controls `autoDisable`. When enabled, it disables an account on the first confirmed missing-thinking or degraded-speed hit. Replies with reasoning evidence are exempt from speed penalties. Context compaction is exempt from both penalties. Image and video operations and forced egress probes bypass the request guard. Account-bound follow-ups and requests with hosted tools cannot switch accounts for a quality retry. Grok TUI tool turns are checked according to `zeroReasoningToolEfforts`.
 

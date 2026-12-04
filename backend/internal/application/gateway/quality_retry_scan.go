@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
+	modeldomain "github.com/chenyme/grok2api/backend/internal/domain/model"
 )
 
 const (
@@ -26,11 +27,14 @@ const (
 	qualityBufferLimitRule             = "observation_buffer_limit"
 	qualityEmptyOutputRule             = "empty_output"
 	qualityZeroReasoningToolRule       = "tool_call_zero_reasoning"
+	qualityLateShortTextRule           = "late_short_text_zero_reasoning"
 )
 
 type qualityScanState struct {
 	protocol                        string
 	reasoningEffort                 string
+	defaultReasoningEffort          string
+	textDeadline                    time.Time // Set only for native Responses with a known reasoning effort.
 	finalZeroReasoningOutput        *int64
 	nonTextOutput                   bool // Non-text evidence other than a client tool call or its arguments.
 	clientToolOutput                bool
@@ -73,7 +77,7 @@ func (o qualityObservation) hasCompletedText() bool {
 }
 
 func (o qualityObservation) hasTextForPenalty() bool {
-	return o.hasCompletedText() && o.rule != qualityZeroReasoningToolRule
+	return o.hasCompletedText() && o.rule != qualityZeroReasoningToolRule && o.rule != qualityLateShortTextRule
 }
 
 func (o qualityObservation) LogValue() slog.Value {
@@ -87,6 +91,7 @@ func (o qualityObservation) LogValue() slog.Value {
 		slog.Int64("output_tokens", o.signals.OutputTokens),
 		slog.Int64("reasoning_tokens", o.signals.ReasoningTokens),
 		slog.Bool("explicit_zero_reasoning", o.signals.ExplicitZeroReasoning),
+		slog.Bool("late_plain_text", o.signals.LatePlainText),
 		slog.Int64("estimated_visible_tokens", o.signals.VisibleTokens),
 		slog.Int64("reported_text_tokens", o.signals.ReportedTextTokens),
 		slog.String("reasoning_effort", o.signals.ReasoningEffort),
@@ -100,8 +105,12 @@ func (o qualityObservation) LogValue() slog.Value {
 	)
 }
 
-func (s *qualityScanState) classify(sig QualityStreamSignals, minOutput int64) (QualityVerdict, qualityObservation) {
-	verdict, rule := classifyQualityHold(sig, minOutput)
+func (s *qualityScanState) classify(sig QualityStreamSignals, cfg QualityRetryRuntime) (QualityVerdict, qualityObservation) {
+	verdict, rule := classifyQualityHold(sig, cfg.MinOutputTokens, cfg.LateTextMinOutputTokens)
+	minOutput := cfg.MinOutputTokens
+	if rule == qualityLateShortTextRule {
+		minOutput = cfg.LateTextMinOutputTokens
+	}
 	return verdict, qualityObservation{Usage: s.usage, rule: rule, minOutputTokens: minOutput, signals: sig}
 }
 
@@ -214,8 +223,9 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 	reasoningTokens := s.reasoningTokens
 	floor := encryptedThinkingFloor(s.minEncryptedBytes, s.encryptedBytesPerReasoningToken, reasoningTokens)
 	hasThinking := s.hasReasoningDelta || s.hasReasoningSnapshot || int64(s.encryptedBytes) >= floor
+	checkPlainText := !s.textDeadline.IsZero() && !s.nonTextOutput && !s.clientToolOutput && !s.otherOutput
 	var reportedText int64
-	if s.finalZeroReasoningOutput != nil && visible > 0 && !s.nonTextOutput && !s.clientToolOutput && !hasThinking {
+	if checkPlainText && s.finalZeroReasoningOutput != nil && visible > 0 && !hasThinking {
 		reportedText = *s.finalZeroReasoningOutput
 	}
 	var flushMS int64
@@ -229,6 +239,7 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		ReasoningStarted:       s.reasoningStarted || hasThinking,
 		VisibleTokens:          visible,
 		ReportedTextTokens:     reportedText,
+		LatePlainText:          checkPlainText && s.hasVisibleText && !s.firstVisibleAt.Before(s.textDeadline),
 		ExplicitZeroReasoning:  s.finalZeroReasoningOutput != nil,
 		CheckZeroReasoningTool: s.checkZeroReasoningTool && s.clientToolOutput && !s.nonTextOutput && (!s.completed || s.completedClientTool),
 		ReasoningEffort:        s.reasoningEffort,
@@ -747,16 +758,17 @@ func noteVisibleContent(state *qualityScanState, text string) {
 	if text == "" {
 		return
 	}
-	state.lastVisibleAt = time.Now()
-	if state.firstVisibleAt.IsZero() {
-		state.firstVisibleAt = state.lastVisibleAt
-	}
 	state.visibleRunes += state.textRunes(text)
+	if state.hasVisibleText {
+		state.lastVisibleAt = time.Now()
+	}
 }
 
 func (s *qualityScanState) textRunes(text string) int {
 	if !s.hasVisibleText && strings.TrimSpace(text) != "" {
 		s.hasVisibleText = true
+		s.firstVisibleAt = time.Now()
+		s.lastVisibleAt = s.firstVisibleAt
 	}
 	return utf8.RuneCountInString(text)
 }
@@ -770,7 +782,7 @@ func (s *qualityScanState) noteAggregateRunes(total int) {
 	s.aggregateRunes = max(s.aggregateRunes, total)
 }
 
-func (state qualityScanState) peekQualityStream(ctx context.Context, body io.ReadCloser, cfg QualityRetryRuntime) (io.ReadCloser, QualityVerdict, qualityObservation, string, error) {
+func (state qualityScanState) peekQualityStream(ctx context.Context, body io.ReadCloser, cfg QualityRetryRuntime, upstreamStartedAt time.Time) (io.ReadCloser, QualityVerdict, qualityObservation, string, error) {
 	cfg = normalizeQualityRetry(cfg)
 	if body == nil {
 		return io.NopCloser(bytes.NewReader(nil)), QualityWait, qualityObservation{}, "", errQualityEmptyStream
@@ -779,14 +791,23 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 	state.checkZeroReasoningTool = slices.ContainsFunc(cfg.ZeroReasoningToolEfforts, func(effort string) bool {
 		return strings.EqualFold(strings.TrimSpace(effort), state.reasoningEffort)
 	})
+	if state.reasoningEffort == "" || state.reasoningEffort == "auto" {
+		state.reasoningEffort = state.defaultReasoningEffort
+	}
+	holdTimeout := cfg.HoldTimeout
+	expectsReasoning := state.reasoningEffort == "fixed" || (state.reasoningEffort != modeldomain.ReasoningEffortNone && modeldomain.IsKnownReasoningEffort(state.reasoningEffort))
+	if state.protocol == qualityProtocolResponses && expectsReasoning {
+		state.textDeadline = upstreamStartedAt.Add(cfg.HoldTimeout)
+		holdTimeout = time.Until(state.textDeadline)
+	}
 	state.minEncryptedBytes = cfg.MinEncryptedBytes
 	state.encryptedBytesPerReasoningToken = cfg.EncryptedBytesPerReasoningToken
 	var held bytes.Buffer
-	holdTimer := time.NewTimer(cfg.HoldTimeout)
+	holdTimer := time.NewTimer(holdTimeout)
 	defer holdTimer.Stop()
 	for {
 		sig := state.signals()
-		verdict, observation := state.classify(sig, cfg.MinOutputTokens)
+		verdict, observation := state.classify(sig, cfg)
 		if verdict != QualityWait {
 			return newPrefixReplay(&held, pump), verdict, observation, state.responseID, nil
 		}
@@ -812,7 +833,7 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 		case <-holdTimer.C:
 			state.holdExpired = true
 			sig.HoldExpired = true
-			if verdict, observation := state.classify(sig, cfg.MinOutputTokens); verdict != QualityWait {
+			if verdict, observation := state.classify(sig, cfg); verdict != QualityWait {
 				return newPrefixReplay(&held, pump), verdict, observation, state.responseID, nil
 			}
 		case result, ok := <-pump.results:
@@ -845,7 +866,7 @@ func finishQualityPeek(held *bytes.Buffer, pump *qualityReadPump, state *quality
 	}
 	state.terminal = true
 	signals := state.signals()
-	verdict, observation := state.classify(signals, cfg.MinOutputTokens)
+	verdict, observation := state.classify(signals, cfg)
 	if verdict == QualityWait {
 		return newPrefixReplay(held, pump), verdict, observation, state.responseID, errQualityEmptyStream
 	}

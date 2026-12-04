@@ -135,12 +135,7 @@ func hasRecognizedBuildReasoningEffort(payload map[string]json.RawMessage) bool 
 	if !ok {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max":
-		return true
-	default:
-		return false
-	}
+	return modeldomain.IsKnownReasoningEffort(effort) || strings.EqualFold(strings.TrimSpace(effort), "auto")
 }
 
 func updateBuildReasoningMetadata(payload map[string]json.RawMessage, model string, requested bool, metadata *provider.NormalizedRequestMetadata) {
@@ -149,6 +144,12 @@ func updateBuildReasoningMetadata(payload map[string]json.RawMessage, model stri
 	}
 	previous := auditdomain.NormalizeReasoningEffort(metadata.ReasoningEffort)
 	metadata.ReasoningEffort = ""
+	metadata.DefaultReasoningEffort = ""
+	effort, specified := buildReasoningEffort(payload)
+	if !specified || strings.EqualFold(strings.TrimSpace(effort), "auto") {
+		profile, _ := modeldomain.UpstreamProfile(model)
+		metadata.DefaultReasoningEffort = profile.DefaultReasoningEffort
+	}
 	if !requested {
 		return
 	}
@@ -156,7 +157,7 @@ func updateBuildReasoningMetadata(payload map[string]json.RawMessage, model stri
 		metadata.ReasoningEffort = "fixed"
 		return
 	}
-	if effort, ok := buildReasoningEffort(payload); ok {
+	if effort != "" {
 		metadata.ReasoningEffort = auditdomain.NormalizeReasoningEffort(effort)
 		return
 	}
@@ -171,10 +172,12 @@ func buildReasoningEffort(payload map[string]json.RawMessage) (string, bool) {
 	var reasoning struct {
 		Effort string `json:"effort"`
 	}
-	if json.Unmarshal(raw, &reasoning) != nil || strings.TrimSpace(reasoning.Effort) == "" {
-		return "", false
+	if json.Unmarshal(raw, &reasoning) != nil {
+		// A malformed wire value cannot establish the provider default.
+		return "", true
 	}
-	return reasoning.Effort, true
+	effort := strings.TrimSpace(reasoning.Effort)
+	return effort, effort != ""
 }
 
 // applyBuildResponseDefaults mirrors the official Grok Build client boundary.

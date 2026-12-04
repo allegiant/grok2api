@@ -25,6 +25,7 @@ const (
 	defaultQualityMaxAttempts              = 6
 	defaultQualityHoldTimeout              = 30 * time.Second
 	defaultQualityMinOutput                = int64(8)
+	defaultLateTextMinOutput               = int64(4)
 	defaultMinEncryptedBytes               = 256
 	defaultEncryptedBytesPerReasoningToken = 4
 	defaultMissingThinkingCooldown         = 12 * time.Hour
@@ -47,6 +48,7 @@ type QualityRetryRuntime struct {
 	MaxAttempts              int
 	HoldTimeout              time.Duration
 	MinOutputTokens          int64
+	LateTextMinOutputTokens  int64
 	ZeroReasoningToolEfforts []string
 	OnExhausted              string
 	AutoDisable              bool
@@ -73,7 +75,8 @@ type QualityStreamSignals struct {
 	// still emits the stub, then dumps visible tokens with usage 0.
 	ReasoningStarted       bool
 	VisibleTokens          int64
-	ReportedTextTokens     int64 // Terminal Responses usage attributable to ordinary text with explicit zero reasoning.
+	ReportedTextTokens     int64 // Final, explicitly zero-reasoning usage attributable to text on a reasoning request.
+	LatePlainText          bool  // The first text arrived after the upstream attempt's observation window.
 	ExplicitZeroReasoning  bool  // The completed Responses usage included reasoning_tokens: 0.
 	CheckZeroReasoningTool bool  // The selected effort requires reasoning evidence on this client tool turn.
 	ReasoningEffort        string
@@ -118,6 +121,9 @@ func normalizeQualityRetry(cfg QualityRetryRuntime) QualityRetryRuntime {
 	}
 	if cfg.MinOutputTokens <= 0 {
 		cfg.MinOutputTokens = defaultQualityMinOutput
+	}
+	if cfg.LateTextMinOutputTokens <= 0 {
+		cfg.LateTextMinOutputTokens = defaultLateTextMinOutput
 	}
 	if cfg.ZeroReasoningToolEfforts == nil {
 		cfg.ZeroReasoningToolEfforts = []string{modeldomain.ReasoningEffortXHigh}
@@ -187,11 +193,11 @@ func encryptedThinkingFloor(minBytes, bytesPerToken int, reasoningTokens int64) 
 
 // ClassifyQualityHold decides whether a held stream may be forwarded.
 func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdict {
-	verdict, _ := classifyQualityHold(sig, minOutput)
+	verdict, _ := classifyQualityHold(sig, minOutput, defaultLateTextMinOutput)
 	return verdict
 }
 
-func classifyQualityHold(sig QualityStreamSignals, minOutput int64) (QualityVerdict, string) {
+func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput int64) (QualityVerdict, string) {
 	if minOutput <= 0 {
 		minOutput = defaultQualityMinOutput
 	}
@@ -231,16 +237,21 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput int64) (QualityVerd
 		}
 		return QualityWait, ""
 	}
-	// Completed xhigh text-only Responses can report a more accurate count
-	// than the visible estimate. Tool arguments and reasoning are excluded.
+	// A late first delta may precede either real reasoning or final usage.
+	if sig.LatePlainText && !sig.Terminal {
+		return QualityWait, ""
+	}
 	output := sig.VisibleTokens
-	if sig.Completed && sig.ReasoningEffort == modeldomain.ReasoningEffortXHigh {
+	if sig.Completed {
 		output = max(output, sig.ReportedTextTokens)
 	}
 	if !sig.Terminal && !sig.HoldExpired {
 		return QualityWait, ""
 	}
 	if output < minOutput {
+		if sig.LatePlainText && sig.Completed && sig.ExplicitZeroReasoning && sig.ReportedTextTokens >= lateTextMinOutput {
+			return QualityWithhold, qualityLateShortTextRule
+		}
 		return QualityDeliver, "short_output"
 	}
 	if !sig.Terminal {

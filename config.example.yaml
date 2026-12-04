@@ -168,9 +168,13 @@ qualityGuard:
     enabled: false
     maxAttempts: 6
     holdTimeout: 30s
-    # For completed xhigh Responses text, an explicit zero reasoning count
-    # also lets the guard use the reported output count for this threshold.
+    # For native Responses with a requested or model-default reasoning effort,
+    # a completed text reply with explicitly zero reasoning uses its reported output count.
     minOutputTokens: 8
+    # When first text arrives after holdTimeout (including upstream header latency),
+    # wait for reasoning evidence or completion. Short text below the regular floor
+    # can trigger one safe retry, without an account penalty. Valid range is 1-256.
+    lateTextMinOutputTokens: 4
     # For completed Responses client tool calls, require reasoning evidence at these efforts
     # when upstream explicitly reports zero and output reaches minOutputTokens.
     # Example for Grok 4.7: [low, medium, high, xhigh]. An empty list disables this tool rule.

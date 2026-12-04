@@ -360,6 +360,7 @@ qualityGuard:
     maxAttempts: 6
     holdTimeout: 30s
     minOutputTokens: 8
+    lateTextMinOutputTokens: 4
     onExhausted: fail_closed # fail_open | fail_closed
     # 首次确认缺 thinking 或吞吐降智（soft/hard/burst）时立即禁用账号。
     autoDisable: true
@@ -368,6 +369,8 @@ qualityGuard:
 ```
 
 `requestRetry` 在网关处理请求时生效，独立于 sidecar 的探测和隔离。开启 `enabled` 或 `autoDisable` 都会启用请求内质量检测，两项默认关闭。当正文达到 `minOutputTokens` 且缺少推理证据时，网关会在可安全重试的情况下换账号。尝试耗尽时，`onExhausted` 决定返回 `503 quality_degraded` 或交付暂存的有效内容。只有用量的空回复不能作为回退结果。
+
+对于原生 Responses 流，只要请求选择的档位或模型声明的默认档位启用了推理，网关就从本次上游请求发出时开始计时。首段正文在 `holdTimeout` 后才到达时，网关会等待推理证据或完成事件。纯文本回复低于常规门槛时，只有上游明确报告推理为 0、报告的输出达到 `lateTextMinOutputTokens` 且全程没有推理证据，才会触发这条短回复规则。它最多触发一次安全换号，账号免于此次命中的冷却或停用。
 
 管理页面的“自动停用降智账号”控制 `autoDisable`。开启后，首次确认缺少推理或命中异常速度规则就会禁用账号。有推理证据的回复豁免速度惩罚。上下文压缩豁免两类惩罚，图像和视频请求、指定出口的探测会跳过请求内质量检测。绑定账号的后续请求和声明服务端工具的请求不能跨账号重试。Grok TUI 客户端工具调用按 `zeroReasoningToolEfforts` 配置的档位检测。
 

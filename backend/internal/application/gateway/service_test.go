@@ -4412,6 +4412,7 @@ type scriptedBuildResponse struct {
 	body            string
 	stream          io.ReadCloser
 	header          http.Header
+	headerDelay     time.Duration
 	reasoningEffort string
 }
 
@@ -4510,6 +4511,7 @@ func (a *scriptedBuildAdapter) ForwardResponse(_ context.Context, request provid
 	}
 	next := queue[0]
 	a.responses[request.Credential.ID] = queue[1:]
+	time.Sleep(next.headerDelay)
 	if request.NormalizedMetadata != nil {
 		request.NormalizedMetadata.ReasoningEffort = next.reasoningEffort
 	}
