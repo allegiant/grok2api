@@ -1203,7 +1203,7 @@ func TestCopyStreamWritesTerminalOnIncompleteEOF(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(recorder)
 	_, err := copyStreamWithFallbackModel(context.Writer, strings.NewReader(""), streamProtocolResponses, nil, "grok-test")
-	if !errors.Is(err, errUpstreamStreamIncomplete) {
+	if !errors.Is(err, neterror.ErrUpstreamStreamIncomplete) {
 		t.Fatalf("copy error = %v", err)
 	}
 	got := recorder.Body.String()
@@ -1522,7 +1522,7 @@ func TestCopyStreamRequiresProtocolTerminalEvent(t *testing.T) {
 		{
 			name: "responses eof before completed", protocol: streamProtocolResponses,
 			body:    `data: {"type":"response.created","response":{"id":"resp_cut"}}` + "\n\n",
-			wantErr: errUpstreamStreamIncomplete,
+			wantErr: neterror.ErrUpstreamStreamIncomplete,
 		},
 		{
 			name: "responses failed", protocol: streamProtocolResponses,

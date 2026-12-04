@@ -52,10 +52,9 @@ const (
 )
 
 var (
-	errResponseTransferLimit    = errors.New("响应超过代理安全上限")
-	errUpstreamStreamIncomplete = errors.New("上游流在终止事件前结束")
-	errUpstreamStreamFailed     = errors.New("上游流返回失败终止事件")
-	errUpstreamStreamRead       = errors.New("读取上游流失败")
+	errResponseTransferLimit = errors.New("响应超过代理安全上限")
+	errUpstreamStreamFailed  = errors.New("上游流返回失败终止事件")
+	errUpstreamStreamRead    = errors.New("读取上游流失败")
 )
 
 type streamProtocol uint8
@@ -1318,7 +1317,12 @@ func (h *Handler) writeProtocolResult(c *gin.Context, result *gateway.Result, st
 	c.Status(result.StatusCode)
 	var err error
 	if stream {
-		metadata, copyErr := copyStreamWithFallbackModel(c.Writer, result.Body, protocol, result.MarkFirstToken, fallbackModel)
+		// Long high-reasoning turns can stay silent well past Cloudflare's
+		// origin read timeout, so the downstream connection gets SSE comment
+		// heartbeats while the upstream is thinking.
+		keepalive := newStreamKeepalive(c.Writer, streamKeepaliveInterval)
+		defer keepalive.stop()
+		metadata, copyErr := copyStreamWithFallbackModel(keepalive, result.Body, protocol, result.MarkFirstToken, fallbackModel)
 		usage, responseID, err = metadata.Usage, metadata.ResponseID, copyErr
 		if metadata.StreamFailure != nil && result.RecordStreamFailure != nil {
 			result.RecordStreamFailure(*metadata.StreamFailure)
@@ -1359,14 +1363,14 @@ func classifyCopyError(ctx context.Context, err error) string {
 		return "response_too_large"
 	case errors.Is(err, errUpstreamStreamFailed):
 		return "upstream_stream_error"
-	case errors.Is(err, errUpstreamStreamIncomplete):
-		return "upstream_stream_incomplete"
 	case errors.Is(err, neterror.ErrUpstreamStreamIdleTimeout):
 		return "upstream_stream_idle_timeout"
 	case errors.Is(err, neterror.ErrUpstreamResponseEmpty):
 		return "upstream_response_empty"
 	case errors.Is(err, neterror.ErrUpstreamOutputLoop):
 		return "upstream_output_loop"
+	case errors.Is(err, neterror.ErrUpstreamStreamIncomplete):
+		return "upstream_stream_incomplete"
 	case errors.Is(err, errUpstreamStreamRead):
 		return "upstream_stream_interrupted"
 	default:
@@ -1514,7 +1518,7 @@ func streamAbortTrailer(protocol streamProtocol, cause error, meta responseMetad
 		code, message = "upstream_stream_idle_timeout", "上游流式响应长时间无数据"
 	case errors.Is(cause, neterror.ErrUpstreamOutputLoop):
 		code, message = "upstream_output_loop", "上游输出陷入循环"
-	case errors.Is(cause, errUpstreamStreamIncomplete):
+	case errors.Is(cause, neterror.ErrUpstreamStreamIncomplete):
 		code, message = "upstream_stream_incomplete", "上游流式响应未完整结束"
 	}
 	switch protocol {
@@ -1909,7 +1913,7 @@ func (i *responseInspector) TerminalError() error {
 		return errUpstreamStreamFailed
 	}
 	if !i.terminalSuccess {
-		return errUpstreamStreamIncomplete
+		return neterror.ErrUpstreamStreamIncomplete
 	}
 	return nil
 }

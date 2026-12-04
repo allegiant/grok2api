@@ -44,8 +44,10 @@ func ConvertResponseStreamWithOptions(source io.ReadCloser, operation string, op
 		defer stream.closeSource()
 		converter := newStreamConverter(writer, operation, options)
 		err := consumeSSE(source, converter.handle)
-		if err == nil {
-			err = converter.finish()
+		if err == nil && !converter.finished {
+			// consumeSSE returns nil at EOF, even if the upstream never
+			// sent a terminal event.
+			err = neterror.ErrUpstreamStreamIncomplete
 		}
 		_ = writer.CloseWithError(err)
 	}()
@@ -83,9 +85,7 @@ type streamConverter struct {
 	reasoningOrder         []string
 	activeReasoningID      string
 	repeatTracker          streamRepeatTracker
-	// terminalEvent distinguishes a normal Responses terminal frame from a
-	// transport EOF. EOF is still converted to the legacy downstream terminator
-	// for compatibility, but it must not make a truncated tool turn replayable.
+	// Only a normal Responses terminal frame can commit reasoning replay.
 	terminalEvent bool
 	outputItems   []responseItem
 	outputItemIDs map[string]struct{}
