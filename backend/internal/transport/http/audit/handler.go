@@ -191,7 +191,11 @@ func (h *Handler) list(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "20"))
 	page, pageSize = repository.NormalizePage(page, pageSize, repository.DefaultPageSize)
-	values, total, err := h.service.List(c.Request.Context(), page, pageSize)
+	values, total, err := h.service.List(c.Request.Context(), page, pageSize, newListFilter(c))
+	if errors.Is(err, auditapp.ErrInvalidFilter) {
+		response.Error(c, http.StatusBadRequest, "invalidFilter", err.Error())
+		return
+	}
 	if err != nil {
 		response.Error(c, http.StatusInternalServerError, "auditListFailed", "读取审计记录失败")
 		return
@@ -473,7 +477,8 @@ func newListFilter(c *gin.Context) auditapp.ListFilter {
 	return auditapp.ListFilter{
 		Model: c.Query("model"), Status: c.Query("status"), Mode: c.Query("mode"),
 		Key: c.Query("key"), Account: c.Query("account"), LocalQuotaWait: c.Query("localQuotaWait"),
-		Sort: repository.SortQuery{Field: c.Query("sortBy"), Direction: repository.SortDirection(c.Query("sortOrder"))},
+		QualityProbe: c.Query("qualityProbe"),
+		Sort:         repository.SortQuery{Field: c.Query("sortBy"), Direction: repository.SortDirection(c.Query("sortOrder"))},
 	}
 }
 

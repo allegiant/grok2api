@@ -16,6 +16,7 @@ import (
 
 	auditapp "github.com/chenyme/grok2api/backend/internal/application/audit"
 	auditdomain "github.com/chenyme/grok2api/backend/internal/domain/audit"
+	"github.com/chenyme/grok2api/backend/internal/domain/clientkey"
 	"github.com/chenyme/grok2api/backend/internal/infra/persistence/relational"
 	"github.com/gin-gonic/gin"
 )
@@ -84,7 +85,7 @@ func TestAuditDetailReturnsCompleteTextAndBinaryBodies(t *testing.T) {
 	}
 }
 
-func TestRequestAuditLocalQuotaWaitViews(t *testing.T) {
+func TestRequestAuditQuotaWaitAndSystemProbeViews(t *testing.T) {
 	ctx := context.Background()
 	db, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "quota-wait.db"))
 	if err != nil {
@@ -95,6 +96,22 @@ func TestRequestAuditLocalQuotaWaitViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo := relational.NewAuditRepository(db)
+	keys := relational.NewClientKeyRepository(db)
+	// A customer can choose the same display name as the guard. Only the reserved identity identifies it.
+	const name = "[system] Egress Quality Guard"
+	createKey := func(prefix, kind string) uint64 {
+		t.Helper()
+		key, err := keys.Create(ctx, clientkey.Key{
+			Name: name, Prefix: prefix, InternalKind: kind, SecretHash: strings.Repeat(prefix[:1], 64), EncryptedSecret: "fixture",
+			ProviderScope: clientkey.ProviderScopeBuild, TierScope: clientkey.TierScopeAll, Enabled: kind == "",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key.ID
+	}
+	clientID := createKey("client-test", "")
+	guardID := createKey("guard-test", clientkey.InternalKindQualityGuard)
 	now := time.Now().UTC().Add(-time.Minute)
 	status := http.StatusTooManyRequests
 	const quotaCode = "upstream_quota_exhausted"
@@ -104,14 +121,20 @@ func TestRequestAuditLocalQuotaWaitViews(t *testing.T) {
 	afterUpstream.Number = 2
 	records := []auditdomain.Record{
 		{RequestID: "local", StatusCode: status, ErrorCode: quotaCode, Attempts: []auditdomain.Attempt{local}},
-		{RequestID: "rate-limited", StatusCode: status, ErrorCode: "upstream_rate_limited", Attempts: []auditdomain.Attempt{upstream}},
+		{RequestID: "quality_probe_deferred", ClientKeyID: guardID, StatusCode: status, ErrorCode: "upstream_cooling"},
+		{RequestID: "quality_customer", StatusCode: status, ErrorCode: "upstream_rate_limited", Attempts: []auditdomain.Attempt{upstream}},
 		{RequestID: "retried", StatusCode: status, ErrorCode: quotaCode, Attempts: []auditdomain.Attempt{upstream, afterUpstream}},
 		{RequestID: "legacy-local", StatusCode: status, ErrorCode: quotaCode},
+		{RequestID: "quality_probe_wait", ClientKeyID: guardID, StatusCode: status, ErrorCode: quotaCode},
 		{RequestID: "cooling", StatusCode: status, ErrorCode: "upstream_cooling"},
-		{RequestID: "healthy", StatusCode: http.StatusOK},
+		{RequestID: "healthy", ClientKeyID: 999, StatusCode: http.StatusOK, OutputTokens: 5},
+		{RequestID: "probe-ok", ClientKeyID: guardID, StatusCode: http.StatusOK, OutputTokens: 12},
 	}
 	for i := range records {
-		records[i].ClientKeyID, records[i].ModelRouteID = 1, 1
+		if records[i].ClientKeyID == 0 {
+			records[i].ClientKeyID = clientID
+		}
+		records[i].ClientKeyName, records[i].ModelRouteID = name, 1
 		records[i].CreatedAt = now.Add(-time.Duration(i) * time.Second)
 	}
 	if err := repo.CreateBatch(ctx, records); err != nil {
@@ -135,10 +158,15 @@ func TestRequestAuditLocalQuotaWaitViews(t *testing.T) {
 		query string
 		want  []string
 	}{
-		{"&localQuotaWait=hide", []string{"rate-limited", "retried", "cooling", "healthy"}},
-		{"&localQuotaWait=only", []string{"local", "legacy-local"}},
-		{"", []string{"local", "rate-limited", "retried", "legacy-local", "cooling", "healthy"}},
-		{"&status=4xx&localQuotaWait=hide", []string{"rate-limited", "retried", "cooling"}},
+		{"&localQuotaWait=hide", []string{"quality_probe_deferred", "quality_customer", "retried", "cooling", "healthy", "probe-ok"}},
+		{"&localQuotaWait=only", []string{"local", "legacy-local", "quality_probe_wait"}},
+		{"", []string{"local", "quality_probe_deferred", "quality_customer", "retried", "legacy-local", "quality_probe_wait", "cooling", "healthy", "probe-ok"}},
+		{"&qualityProbe=hide&localQuotaWait=hide", []string{"quality_customer", "retried", "cooling", "healthy"}},
+		{"&qualityProbe=hide&status=4xx&localQuotaWait=hide", []string{"quality_customer", "retried", "cooling"}},
+		{"&qualityProbe=hide&localQuotaWait=only", []string{"local", "legacy-local"}},
+		{"&qualityProbe=only", []string{"quality_probe_deferred", "quality_probe_wait", "probe-ok"}},
+		{"&qualityProbe=only&status=4xx", []string{"quality_probe_deferred", "quality_probe_wait"}},
+		{"&qualityProbe=only&localQuotaWait=only", []string{"quality_probe_wait"}},
 	} {
 		var ids []string
 		path := "/request-audits?pagination=cursor&pageSize=2" + tt.query
@@ -164,15 +192,30 @@ func TestRequestAuditLocalQuotaWaitViews(t *testing.T) {
 		if !slices.Equal(ids, tt.want) {
 			t.Fatalf("list %q = %v, want %v", tt.query, ids, tt.want)
 		}
+		var page struct {
+			Items []auditResponse
+			Total int
+		}
+		get("/request-audits?page=1&pageSize=2"+tt.query, &page)
+		var firstPage []string
+		for _, item := range page.Items {
+			firstPage = append(firstPage, item.RequestID)
+		}
+		if page.Total != len(tt.want) || !slices.Equal(firstPage, tt.want[:min(len(tt.want), 2)]) {
+			t.Fatalf("offset list %q = %v of %d, want %v", tt.query, firstPage, page.Total, tt.want)
+		}
 		var summary summaryResponse
 		get("/request-audits/summary?period=24h"+tt.query, &summary)
-		var successes int64
-		if slices.Contains(tt.want, "healthy") {
-			successes = 1
+		var successes, outputTokens int64
+		for _, record := range records {
+			if record.StatusCode == http.StatusOK && slices.Contains(tt.want, record.RequestID) {
+				successes++
+				outputTokens += record.OutputTokens
+			}
 		}
 		total := int64(len(tt.want))
-		if summary.Usage.Requests != total || summary.Usage.SuccessfulRequests != successes || summary.Usage.FailedRequests != total-successes {
-			t.Fatalf("summary %q = %+v, want %d requests and %d successes", tt.query, summary.Usage, total, successes)
+		if summary.Usage.Requests != total || summary.Usage.SuccessfulRequests != successes || summary.Usage.FailedRequests != total-successes || summary.Usage.OutputTokens != outputTokens {
+			t.Fatalf("summary %q = %+v, want %d requests, %d successes, %d output tokens", tt.query, summary.Usage, total, successes, outputTokens)
 		}
 	}
 }

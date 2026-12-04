@@ -238,7 +238,8 @@ export function RequestAuditsPage() {
                 ] },
                 {
                   id: "key", label: t("audits.key"), value: keyFilter,
-                  onChange: setKeyFilter, options: [
+                  onChange: (value) => setKeyFilter(value === "any" ? "" : value), options: [
+                    { value: "qualityProbe", label: t("audits.systemQualityProbes") },
                     {
                       value: "any", label: t("audits.key"), groups: keyFilterGroups,
                       onGroupsOpenChange: setKeyFilterOptionsOpen,

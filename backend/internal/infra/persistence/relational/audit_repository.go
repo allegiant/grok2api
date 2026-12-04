@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
+	"github.com/chenyme/grok2api/backend/internal/domain/clientkey"
 	"github.com/chenyme/grok2api/backend/internal/repository"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -602,9 +603,12 @@ func (r *AuditRepository) SumTokensByAccountsSince(ctx context.Context, accountI
 	return result, nil
 }
 
-func (r *AuditRepository) List(ctx context.Context, offset, limit int) ([]audit.Record, int64, error) {
+func (r *AuditRepository) List(ctx context.Context, offset, limit int, filters ...repository.AuditListFilter) ([]audit.Record, int64, error) {
 	var total int64
 	query := r.db.db.WithContext(ctx).Model(&requestAuditModel{})
+	for _, filter := range filters {
+		query = applyAuditQuery(query, "", time.Time{}, time.Time{}, filter)
+	}
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
@@ -1077,6 +1081,14 @@ func applyAuditQuery(query *gorm.DB, search string, start, end time.Time, filter
 	if value := strings.TrimSpace(filter.Account); value != "" {
 		pattern := "%" + strings.ToLower(value) + "%"
 		query = query.Where("LOWER(account_name) LIKE ? OR CAST(account_id AS TEXT) LIKE ?", pattern, pattern)
+	}
+	// The guard owns a reserved key. Display names and request IDs can also appear on client traffic.
+	const probeKeyIDs = "(SELECT id FROM client_keys WHERE internal_kind = ?)"
+	switch filter.QualityProbe {
+	case "hide":
+		query = query.Where("client_key_id NOT IN "+probeKeyIDs, clientkey.InternalKindQualityGuard)
+	case "only":
+		query = query.Where("client_key_id IN "+probeKeyIDs, clientkey.InternalKindQualityGuard)
 	}
 	if filter.LocalQuotaWait == "hide" || filter.LocalQuotaWait == "only" {
 		predicate := auditLocalQuotaWaitPredicate

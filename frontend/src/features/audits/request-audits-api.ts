@@ -201,13 +201,16 @@ type AuditQuery = {
 };
 
 function auditFilterParams(input: AuditQuery): URLSearchParams {
+  const probeOnly = input.key === "qualityProbe";
   const quotaWaitOnly = input.status === "localQuotaWait";
-  const query = new URLSearchParams({ period: input.period, localQuotaWait: quotaWaitOnly ? "only" : "hide" });
+  const query = new URLSearchParams({ period: input.period, qualityProbe: probeOnly ? "only" : "hide" });
+  if (quotaWaitOnly) query.set("localQuotaWait", "only");
+  else if (!probeOnly) query.set("localQuotaWait", "hide");
   if (input.search) query.set("search", input.search);
   if (input.model) query.set("model", input.model);
   if (input.status && !quotaWaitOnly) query.set("status", input.status);
   if (input.mode) query.set("mode", input.mode);
-  if (input.key) query.set("key", input.key);
+  if (input.key && !probeOnly) query.set("key", input.key);
   if (input.account) query.set("account", input.account);
   return query;
 }

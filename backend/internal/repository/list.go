@@ -140,6 +140,7 @@ type AuditListFilter struct {
 	Key            string
 	Account        string
 	LocalQuotaWait string // "hide" excludes local quota waits, "only" selects them, empty includes all.
+	QualityProbe   string // "hide" excludes the system probe identity, "only" selects it, empty includes all.
 }
 
 type AuditCursorQuery struct {

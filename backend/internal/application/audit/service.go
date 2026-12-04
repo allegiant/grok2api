@@ -468,9 +468,12 @@ func (s *Service) Close(ctx context.Context) error {
 	}
 }
 
-func (s *Service) List(ctx context.Context, page, pageSize int) ([]auditdomain.Record, int64, error) {
+func (s *Service) List(ctx context.Context, page, pageSize int, filter ListFilter) ([]auditdomain.Record, int64, error) {
+	if !filter.valid() {
+		return nil, 0, ErrInvalidFilter
+	}
 	page, pageSize = repository.NormalizePage(page, pageSize, repository.DefaultPageSize)
-	return s.audits.List(ctx, (page-1)*pageSize, pageSize)
+	return s.audits.List(ctx, (page-1)*pageSize, pageSize, filter.repositoryFilter())
 }
 
 func (s *Service) Get(ctx context.Context, id uint64) (auditdomain.Record, error) {
@@ -500,18 +503,21 @@ type ListFilter struct {
 	Key            string
 	Account        string
 	LocalQuotaWait string
+	QualityProbe   string
 	Sort           repository.SortQuery
 }
 
 func (f ListFilter) valid() bool {
 	return validAuditFilter(f.Status, "", "success", "clientError", "serverError", "2xx", "4xx", "5xx", "other") &&
 		validAuditFilter(f.Mode, "", "stream", "nonStream") &&
-		validAuditFilter(f.LocalQuotaWait, "", "hide", "only")
+		validAuditFilter(f.LocalQuotaWait, "", "hide", "only") &&
+		validAuditFilter(f.QualityProbe, "", "hide", "only")
 }
 
 func (f ListFilter) repositoryFilter() repository.AuditListFilter {
 	return repository.AuditListFilter{
 		Model: f.Model, Status: f.Status, Mode: f.Mode, Key: f.Key, Account: f.Account, LocalQuotaWait: f.LocalQuotaWait,
+		QualityProbe: f.QualityProbe,
 	}
 }
 
@@ -672,7 +678,7 @@ func (s *Service) summary(ctx context.Context, search, rawPeriod string, filter 
 		return s.loadSummary(ctx, search, filter, period, start, end)
 	}
 	cacheKey := strings.Join([]string{
-		string(period), search, filter.Model, filter.Status, filter.Mode, filter.Key, filter.Account, filter.LocalQuotaWait,
+		string(period), search, filter.Model, filter.Status, filter.Mode, filter.Key, filter.Account, filter.LocalQuotaWait, filter.QualityProbe,
 	}, "\x00")
 	return s.summaryCache.Load(ctx, cacheKey, end, func() (SummaryResult, error) {
 		return s.loadSummary(ctx, search, filter, period, start, end)
