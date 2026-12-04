@@ -516,6 +516,62 @@ func TestConsoleQuotaBindingConflictCompletesDirtyWork(t *testing.T) {
 	}
 }
 
+func TestQuotaRefreshSkipsInactiveAccountsAndPreservesManualSync(t *testing.T) {
+	ctx := t.Context()
+	service, accounts := openAccountService(t)
+	credential := mustUpsert(t, accounts, accountdomain.Credential{
+		Provider: accountdomain.ProviderConsole, AuthType: accountdomain.AuthTypeSSO,
+		Name: "console", SourceKey: "console", EncryptedAccessToken: "test", Enabled: true, AuthStatus: accountdomain.AuthStatusActive,
+	})
+	adapter := &rateLimitConsoleQuotaAdapter{remaining: 7}
+	service.providers = provider.NewRegistry(adapter)
+	coordinator := memory.NewQuotaRefreshCoordinator()
+	service.SetQuotaRefreshCoordinator(coordinator)
+	now := time.Now().UTC()
+	past := now.Add(-time.Hour)
+	if err := accounts.SaveQuotaWindows(ctx, credential.ID, credential.WebTier, past, []accountdomain.QuotaWindow{
+		{Mode: "console", Total: 7, Remaining: 0, Source: accountdomain.QuotaSourceUpstream, ResetAt: &past, SyncedAt: &past},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []struct {
+		enabled bool
+		auth    accountdomain.AuthStatus
+		want    int
+	}{
+		{true, accountdomain.AuthStatusActive, 1},
+		{false, accountdomain.AuthStatusActive, 0},
+		{true, accountdomain.AuthStatusReauthRequired, 0},
+	} {
+		credential.Enabled, credential.AuthStatus = state.enabled, state.auth
+		if _, err := accounts.Update(ctx, credential); err != nil {
+			t.Fatal(err)
+		}
+		due, err := accounts.ListDueQuotaWindows(ctx, now, 10)
+		if err != nil || len(due) != state.want {
+			t.Fatalf("due windows for %+v: %v, %v", state, due, err)
+		}
+		startup, err := accounts.ListQuotaRecoveryWindows(ctx, 10)
+		if err != nil || len(startup) != state.want {
+			t.Fatalf("startup windows for %+v: %v, %v", state, startup, err)
+		}
+	}
+	if _, err := service.ProbeQuotaMode(ctx, credential.ID, "console"); !IsQuotaAccountUnavailable(err) {
+		t.Fatalf("recovery probe returned %v", err)
+	}
+	service.QueueQuotaRefresh(credential.ID, "console")
+	request := <-service.quotaRefreshQueue
+	state := service.quotaRefreshes[request.key]
+	state.queued, state.running = false, true
+	service.runQuotaRefresh(ctx, request)
+	if _, dirty, err := coordinator.QuotaRefreshGeneration(ctx, credential.ID, "console"); err != nil || dirty || state.pending || state.running || adapter.calls.Load() != 0 {
+		t.Fatalf("inactive account refresh: dirty=%t calls=%d state=%+v err=%v", dirty, adapter.calls.Load(), state, err)
+	}
+	if _, err := service.RefreshQuota(ctx, credential.ID); err != nil || adapter.calls.Load() != 1 {
+		t.Fatalf("manual quota refresh: calls=%d err=%v", adapter.calls.Load(), err)
+	}
+}
+
 func TestReconcileConsoleRateLimitDoesNotQueueWhenAnotherReplicaIsRefreshing(t *testing.T) {
 	ctx := context.Background()
 	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "console-rate-limit-busy.db"))

@@ -46,6 +46,7 @@ var (
 
 var ErrCredentialRefreshPermanent = errors.New("OAuth refresh token 已永久失效")
 var errQuotaRefreshBusy = errors.New("额度同步已由其他实例执行")
+var errQuotaAccountInactive = errors.New("账号当前不参与自动额度刷新")
 
 type RateLimitReconcileState string
 
@@ -3127,7 +3128,7 @@ func (s *Service) ReconcileRateLimit(ctx context.Context, id uint64, mode string
 				}
 				// Keep the last known snapshot. The adapter reports binding conflicts
 				// at the source. The worker can retry transient failures.
-				if !errors.Is(err, provider.ErrQuotaBinding) {
+				if !errors.Is(err, provider.ErrQuotaBinding) && !IsQuotaAccountUnavailable(err) {
 					s.QueueQuotaRefresh(id, mode)
 					s.logger.Warn("console_rate_limit_quota_probe_failed", "account_id", id, "mode", mode, "error", err)
 				}
@@ -3243,10 +3244,28 @@ func (s *Service) resolveRefreshedQuotaWindow(ctx context.Context, id uint64, mo
 	return accountdomain.QuotaWindow{}, fmt.Errorf("Provider usage 响应缺少 %s 额度", mode)
 }
 
-func (s *Service) refreshQuotaGroup(ctx context.Context, id uint64, group string) (quotaRefreshResult, error) {
+// IsQuotaAccountUnavailable reports when new credentials or an operator action
+// are required before a background quota probe can succeed.
+func IsQuotaAccountUnavailable(err error) bool {
+	return errors.Is(err, errQuotaAccountInactive) || errors.Is(err, ErrNotFound) ||
+		errors.Is(err, repository.ErrNotFound) || errors.Is(err, provider.ErrUnauthorized)
+}
+
+func (s *Service) quotaProbeAccount(ctx context.Context, id uint64) (accountdomain.Credential, error) {
 	value, err := s.accounts.Get(ctx, id)
 	if err != nil {
-		return quotaRefreshResult{}, mapRepositoryError(err)
+		return accountdomain.Credential{}, mapRepositoryError(err)
+	}
+	if !value.Enabled || value.AuthStatus != accountdomain.AuthStatusActive {
+		return accountdomain.Credential{}, errQuotaAccountInactive
+	}
+	return value, nil
+}
+
+func (s *Service) refreshQuotaGroup(ctx context.Context, id uint64, group string) (quotaRefreshResult, error) {
+	value, err := s.quotaProbeAccount(ctx, id)
+	if err != nil {
+		return quotaRefreshResult{}, err
 	}
 	adapter, ok := s.providers.QuotaGroup(value.Provider)
 	if !ok {
@@ -3272,9 +3291,9 @@ func (s *Service) refreshQuotaGroup(ctx context.Context, id uint64, group string
 }
 
 func (s *Service) refreshQuotaMode(ctx context.Context, id uint64, mode string) (quotaRefreshResult, error) {
-	value, err := s.accounts.Get(ctx, id)
+	value, err := s.quotaProbeAccount(ctx, id)
 	if err != nil {
-		return quotaRefreshResult{}, mapRepositoryError(err)
+		return quotaRefreshResult{}, err
 	}
 	adapter, ok := s.providers.Quota(value.Provider)
 	if !ok {
@@ -3645,6 +3664,8 @@ func (s *Service) runQuotaRefresh(parent context.Context, request quotaRefreshRe
 		if errors.Is(refreshErr, provider.ErrQuotaBinding) {
 			// Acknowledge only this queue generation. A later refresh uses the current binding.
 			refreshOutcome = "binding_conflict"
+		} else if IsQuotaAccountUnavailable(refreshErr) {
+			refreshOutcome = "account_unavailable"
 		} else if refreshErr != nil || !acquired {
 			if errors.Is(refreshErr, provider.ErrEgressBlocked) {
 				// The adapter already logged the egress block once; every
@@ -4073,7 +4094,7 @@ func (s *Service) syncConsoleQuotaAccounts(ctx context.Context, operation string
 			// queuing the same account locally only creates a trailing duplicate probe.
 			return nil
 		}
-		if refreshErr != nil && !errors.Is(refreshErr, provider.ErrQuotaBinding) && workCtx.Err() == nil {
+		if refreshErr != nil && !errors.Is(refreshErr, provider.ErrQuotaBinding) && !IsQuotaAccountUnavailable(refreshErr) && workCtx.Err() == nil {
 			s.QueueQuotaRefresh(id, "console")
 		}
 		return refreshErr

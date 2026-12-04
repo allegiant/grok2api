@@ -2861,23 +2861,26 @@ func (r *AccountRepository) ListDueQuotaWindows(ctx context.Context, now time.Ti
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	var rows []quotaWindowModel
-	if err := r.db.db.WithContext(ctx).Where("remaining = 0 AND reset_at IS NOT NULL AND reset_at <= ?", now).Order("reset_at ASC, account_id ASC").Limit(limit).Find(&rows).Error; err != nil {
-		return nil, err
-	}
-	values := make([]account.QuotaWindow, 0, len(rows))
-	for _, row := range rows {
-		values = append(values, toQuotaWindowDomain(row))
-	}
-	return values, nil
+	return r.listQuotaRecoveryWindows(ctx, limit, &now)
 }
 
 func (r *AccountRepository) ListQuotaRecoveryWindows(ctx context.Context, limit int) ([]account.QuotaWindow, error) {
 	if limit <= 0 || limit > 100000 {
 		limit = 100000
 	}
+	return r.listQuotaRecoveryWindows(ctx, limit, nil)
+}
+
+func (r *AccountRepository) listQuotaRecoveryWindows(ctx context.Context, limit int, dueBy *time.Time) ([]account.QuotaWindow, error) {
+	query := r.db.db.WithContext(ctx).Model(&quotaWindowModel{}).Select("account_quota_windows.*").
+		Joins("JOIN provider_accounts AS account ON account.id = account_quota_windows.account_id").
+		Where("account.enabled = ? AND account.auth_status = ?", true, account.AuthStatusActive).
+		Where("account_quota_windows.remaining = 0 AND account_quota_windows.reset_at IS NOT NULL")
+	if dueBy != nil {
+		query = query.Where("account_quota_windows.reset_at <= ?", *dueBy)
+	}
 	var rows []quotaWindowModel
-	if err := r.db.db.WithContext(ctx).Where("remaining = 0 AND reset_at IS NOT NULL").Order("reset_at ASC, account_id ASC").Limit(limit).Find(&rows).Error; err != nil {
+	if err := query.Order("account_quota_windows.reset_at ASC, account_quota_windows.account_id ASC").Limit(limit).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	values := make([]account.QuotaWindow, 0, len(rows))
