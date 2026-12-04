@@ -1067,7 +1067,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, observation qualityObservation) *Result {
 		accountID := credential.ID
 		// Tool arguments and partial held streams have no complete text generation window.
-		skipSpeedPenalty := input.ForcedEgressNodeID != 0 || (observation.rule != "" || observation.signals.Terminal || observation.signals.HoldExpired) && !observation.hasCompletedText()
+		skipSpeedPenalty := input.ForcedEgressNodeID != 0 || (observation.rule == qualityBufferLimitRule || observation.signals.Terminal || observation.signals.HoldExpired) && !observation.hasCompletedText()
 		var once sync.Once
 		finalize := func(usage Usage, responseID, errorCode string) {
 			once.Do(func() {
@@ -1601,7 +1601,7 @@ attemptLoop:
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			s.selector.markSuccess(ctx, credential, lease.QuotaProbe)
 			if qualityHoldEnabled {
-				replay, verdict, observation, _, peekErr := peekQualityStream(ctx, response.Body, qualityProtocolForOperation(operation), holdCfg)
+				replay, verdict, observation, _, peekErr := peekQualityStream(ctx, response.Body, qualityProtocolForOperation(operation), normalizedMetadata.ReasoningEffort, holdCfg)
 				if peekErr != nil {
 					if replay != nil {
 						_ = replay.Close()
@@ -1686,6 +1686,9 @@ attemptLoop:
 					s.logger.Info("quality_degraded_deliver_last", "request_id", input.RequestID, "account_id", credential.ID, "quality_attempt", qualityAccountAttempts, "output_tokens", observation.OutputTokens, "quality", observation)
 				case QualityActionDeliver:
 					discardFallback(true)
+					if qualityAccountAttempts > 1 {
+						s.logger.Info("quality_retry_delivered", "request_id", input.RequestID, "account_id", credential.ID, "quality_attempt", qualityAccountAttempts, "verdict", verdict, "quality", observation)
+					}
 				}
 				if !commit.KeepBody {
 					_ = response.Body.Close()
@@ -1709,7 +1712,7 @@ attemptLoop:
 			lease.Release()
 			selected := fallback
 			fallback = nil
-			s.logger.Info("quality_degraded_fallback", "request_id", input.RequestID, "account_id", selected.credential.ID, "quality_attempts", qualityAccountAttempts)
+			s.logger.Info("quality_degraded_fallback", "request_id", input.RequestID, "account_id", selected.credential.ID, "quality_attempts", qualityAccountAttempts, "quality", selected.observation)
 			return handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt, selected.observation), nil
 		}
 		return handoffResponse(response, lease, credential, responseStartedAt, heldObservation), nil
@@ -1718,7 +1721,7 @@ attemptLoop:
 		if ctx.Err() == nil && holdCfg.OnExhausted == qualityRetryFailOpen {
 			selected := fallback
 			fallback = nil
-			s.logger.Info("quality_degraded_fallback", "request_id", input.RequestID, "account_id", selected.credential.ID, "quality_attempts", qualityAccountAttempts)
+			s.logger.Info("quality_degraded_fallback", "request_id", input.RequestID, "account_id", selected.credential.ID, "quality_attempts", qualityAccountAttempts, "quality", selected.observation)
 			return handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt, selected.observation), nil
 		}
 		discardFallback(true)

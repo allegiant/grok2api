@@ -22,10 +22,14 @@ const (
 	qualityReasoningSSEComment         = ": grok2api-reasoning-start"
 	qualityReasoningEvidenceSSEComment = ": grok2api-reasoning-evidence"
 	qualityHoldMaxBufferBytes          = 4 << 20
+	qualityBufferLimitRule             = "observation_buffer_limit"
 )
 
 type qualityScanState struct {
 	protocol                        string
+	reasoningEffort                 string
+	finalZeroReasoningOutput        *int64
+	nonTextOutput                   bool
 	pending                         []byte
 	hasThinking                     bool
 	reasoningStarted                bool
@@ -68,7 +72,10 @@ func (o qualityObservation) LogValue() slog.Value {
 		slog.Int64("min_output_tokens", o.minOutputTokens),
 		slog.Int64("output_tokens", o.signals.OutputTokens),
 		slog.Int64("reasoning_tokens", o.signals.ReasoningTokens),
+		slog.Bool("explicit_zero_reasoning", o.signals.ExplicitZeroReasoning),
 		slog.Int64("estimated_visible_tokens", o.signals.VisibleTokens),
+		slog.Int64("reported_text_tokens", o.signals.ReportedTextTokens),
+		slog.String("reasoning_effort", o.signals.ReasoningEffort),
 		slog.Int("encrypted_bytes", o.signals.EncryptedBytes),
 		slog.Int64("encrypted_floor", o.signals.EncryptedFloor),
 		slog.Int64("visible_flush_ms", o.signals.VisibleFlushMS),
@@ -194,27 +201,34 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 	reasoningTokens := max(s.reasoningTokens, s.usage.ReasoningTokens)
 	floor := encryptedThinkingFloor(s.minEncryptedBytes, s.encryptedBytesPerReasoningToken, reasoningTokens)
 	hasThinking := s.hasThinking || int64(s.encryptedBytes) >= floor
+	var reportedText int64
+	if s.finalZeroReasoningOutput != nil && visible > 0 && !s.nonTextOutput && !hasThinking {
+		reportedText = *s.finalZeroReasoningOutput
+	}
 	firstVisible := !s.firstVisibleAt.IsZero()
 	var flushMS int64
 	if firstVisible {
 		flushMS = s.lastVisibleAt.Sub(s.firstVisibleAt).Milliseconds()
 	}
 	return QualityStreamSignals{
-		HasThinking:       hasThinking,
-		HasReasoningDelta: s.hasThinking,
-		ReasoningStarted:  s.reasoningStarted || hasThinking,
-		VisibleTokens:     visible,
-		ReasoningTokens:   reasoningTokens,
-		OutputTokens:      output,
-		EncryptedBytes:    s.encryptedBytes,
-		EncryptedFloor:    floor,
-		UsageReported:     s.usage.Reported,
-		FirstVisible:      firstVisible,
-		VisibleFlushMS:    flushMS,
-		Terminal:          s.terminal,
-		Completed:         s.completed,
-		ToolCall:          s.toolCall,
-		HoldExpired:       s.holdExpired,
+		HasThinking:           hasThinking,
+		HasReasoningDelta:     s.hasThinking,
+		ReasoningStarted:      s.reasoningStarted || hasThinking,
+		VisibleTokens:         visible,
+		ReportedTextTokens:    reportedText,
+		ExplicitZeroReasoning: s.finalZeroReasoningOutput != nil,
+		ReasoningEffort:       s.reasoningEffort,
+		ReasoningTokens:       reasoningTokens,
+		OutputTokens:          output,
+		EncryptedBytes:        s.encryptedBytes,
+		EncryptedFloor:        floor,
+		UsageReported:         s.usage.Reported,
+		FirstVisible:          firstVisible,
+		VisibleFlushMS:        flushMS,
+		Terminal:              s.terminal,
+		Completed:             s.completed,
+		ToolCall:              s.toolCall,
+		HoldExpired:           s.holdExpired,
 	}
 }
 
@@ -229,6 +243,7 @@ func ObserveQualityChunk(state *qualityScanState, chunk []byte) {
 		index := bytes.IndexByte(state.pending, '\n')
 		if index < 0 {
 			if len(state.pending) > 1<<20 {
+				state.nonTextOutput = true
 				state.pending = nil
 			}
 			return
@@ -350,20 +365,23 @@ func observeQualityChat(state *qualityScanState, payload []byte) {
 	}
 }
 
+type qualityResponsesContent struct {
+	Type    string `json:"type"`
+	Text    string `json:"text"`
+	Refusal string `json:"refusal"`
+}
+
 type qualityResponsesOutputItem struct {
-	ID               string           `json:"id"`
-	CallID           string           `json:"call_id"`
-	Name             string           `json:"name"`
-	Status           string           `json:"status"`
-	Arguments        *json.RawMessage `json:"arguments"`
-	Input            *json.RawMessage `json:"input"`
-	Type             string           `json:"type"`
-	EncryptedContent string           `json:"encrypted_content"`
-	Content          []struct {
-		Type    string `json:"type"`
-		Text    string `json:"text"`
-		Refusal string `json:"refusal"`
-	} `json:"content"`
+	ID               string                    `json:"id"`
+	CallID           string                    `json:"call_id"`
+	Name             string                    `json:"name"`
+	Status           string                    `json:"status"`
+	Arguments        *json.RawMessage          `json:"arguments"`
+	Input            *json.RawMessage          `json:"input"`
+	Type             string                    `json:"type"`
+	EncryptedContent string                    `json:"encrypted_content"`
+	Summary          json.RawMessage           `json:"summary"`
+	Content          []qualityResponsesContent `json:"content"`
 }
 
 func noteEncryptedBytes(state *qualityScanState, blob string) {
@@ -380,6 +398,23 @@ func noteResponsesReasoningItem(state *qualityScanState, item qualityResponsesOu
 		state.reasoningStarted = true
 	}
 	noteEncryptedBytes(state, item.EncryptedContent)
+	// Summary has a different shape on other item types, e.g. compaction.
+	if len(item.Summary) != 0 {
+		var summary []qualityResponsesContent
+		if json.Unmarshal(item.Summary, &summary) != nil {
+			state.nonTextOutput = true
+		}
+		for _, part := range summary {
+			if strings.TrimSpace(part.Text) != "" {
+				state.nonTextOutput = true
+			}
+		}
+	}
+	for _, content := range item.Content {
+		if strings.TrimSpace(content.Text) != "" {
+			state.nonTextOutput = true
+		}
+	}
 }
 
 func observeQualityResponses(state *qualityScanState, payload []byte) {
@@ -390,46 +425,77 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		ItemID    string                     `json:"item_id"`
 		Arguments *json.RawMessage           `json:"arguments"`
 		Input     *json.RawMessage           `json:"input"`
+		Part      qualityResponsesContent    `json:"part"`
 		Item      qualityResponsesOutputItem `json:"item"`
 		Response  *struct {
 			ID     string                       `json:"id"`
 			Model  string                       `json:"model"`
 			Output []qualityResponsesOutputItem `json:"output"`
 			Usage  *struct {
-				OutputTokens        int64 `json:"output_tokens"`
-				InputTokens         int64 `json:"input_tokens"`
-				TotalTokens         int64 `json:"total_tokens"`
-				OutputTokensDetails struct {
-					ReasoningTokens int64 `json:"reasoning_tokens"`
+				OutputTokens           int64 `json:"output_tokens"`
+				NumSourcesUsed         int64 `json:"num_sources_used"`
+				NumServerSideToolsUsed int64 `json:"num_server_side_tools_used"`
+				InputTokens            int64 `json:"input_tokens"`
+				TotalTokens            int64 `json:"total_tokens"`
+				OutputTokensDetails    struct {
+					ReasoningTokens *int64 `json:"reasoning_tokens"`
+					ThinkingTokens  int64  `json:"thinking_tokens"`
+					AudioTokens     int64  `json:"audio_tokens"`
 				} `json:"output_tokens_details"`
+				CompletionTokensDetails struct {
+					ReasoningTokens int64 `json:"reasoning_tokens"`
+				} `json:"completion_tokens_details"`
 			} `json:"usage"`
 		} `json:"response"`
 	}
 	if json.Unmarshal(payload, &event) != nil {
+		state.nonTextOutput = true
 		return
 	}
 	switch event.Type {
+	case "response.created", "response.queued", "response.in_progress", "ping":
 	case "response.completed", "response.incomplete", "response.failed":
 		state.terminal = true
 		state.completed = event.Type == "response.completed"
+		state.finalZeroReasoningOutput = nil
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 		if strings.TrimSpace(event.Delta) != "" {
 			state.hasThinking = true
+		}
+	case "response.reasoning_text.done", "response.reasoning_summary_text.done":
+		if strings.TrimSpace(event.Text) != "" {
+			state.nonTextOutput = true
+		}
+	case "response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
+		if strings.TrimSpace(event.Part.Text) != "" {
+			state.nonTextOutput = true
+		}
+	case "response.content_part.added", "response.content_part.done":
+		if event.Part.Type != "" && event.Part.Type != "output_text" {
+			state.nonTextOutput = true
 		}
 	case "response.output_item.added", "response.output_item.done":
 		noteResponsesReasoningItem(state, event.Item)
 		emitted := event.Type == "response.output_item.done" || event.Item.Arguments != nil || event.Item.Input != nil
 		state.noteAggregateRunes(observeQualityResponsesOutputItem(state, event.Item, emitted))
 	case "response.output_text.delta", "response.refusal.delta":
+		if event.Type == "response.refusal.delta" {
+			state.nonTextOutput = true
+		}
 		if event.Delta != "" {
 			noteVisibleContent(state, event.Delta)
 		}
 	case "response.output_text.done":
 		state.noteAggregateRunes(utf8.RuneCountInString(event.Text))
 	case "response.function_call_arguments.done", "response.custom_tool_call_input.done", "response.mcp_call_arguments.done":
+		state.nonTextOutput = true
 		if event.ItemID != "" && (event.Arguments != nil || event.Input != nil) {
 			state.toolCall = true
 		}
+	default:
+		// An unrecognized event may carry tool arguments, media or other
+		// non-text output included in the same usage total.
+		state.nonTextOutput = true
 	}
 	if event.Response != nil {
 		if state.responseID == "" {
@@ -439,14 +505,28 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 			noteResponsesReasoningItem(state, item)
 		}
 		if event.Response.Usage != nil {
+			usage := event.Response.Usage
 			state.usage.Reported = true
-			state.usage.InputTokens = event.Response.Usage.InputTokens
-			state.usage.OutputTokens = event.Response.Usage.OutputTokens
-			state.usage.ReasoningTokens = event.Response.Usage.OutputTokensDetails.ReasoningTokens
-			state.usage.TotalTokens = event.Response.Usage.TotalTokens
+			state.usage.InputTokens = usage.InputTokens
+			state.usage.OutputTokens = usage.OutputTokens
+			state.usage.ReasoningTokens = 0
+			if usage.NumServerSideToolsUsed > 0 || usage.NumSourcesUsed > 0 || usage.OutputTokensDetails.AudioTokens > 0 ||
+				usage.OutputTokensDetails.ThinkingTokens > 0 || usage.CompletionTokensDetails.ReasoningTokens > 0 {
+				state.nonTextOutput = true
+			}
+			if reasoning := usage.OutputTokensDetails.ReasoningTokens; reasoning != nil {
+				state.usage.ReasoningTokens = *reasoning
+				if *reasoning > 0 {
+					state.nonTextOutput = true
+				}
+				if event.Type == "response.completed" && *reasoning == 0 {
+					state.finalZeroReasoningOutput = &usage.OutputTokens
+				}
+			}
+			state.usage.TotalTokens = usage.TotalTokens
 			state.usage.ResponseModel = event.Response.Model
-			state.outputTokens = event.Response.Usage.OutputTokens
-			state.reasoningTokens = event.Response.Usage.OutputTokensDetails.ReasoningTokens
+			state.outputTokens = usage.OutputTokens
+			state.reasoningTokens = state.usage.ReasoningTokens
 		}
 		aggregateRunes := 0
 		for _, item := range event.Response.Output {
@@ -466,6 +546,9 @@ func observeQualityResponsesOutputItem(state *qualityScanState, item qualityResp
 		return 0
 	case "message":
 		for _, content := range item.Content {
+			if content.Refusal != "" || (content.Type != "" && content.Type != "output_text" && content.Type != "text") {
+				state.nonTextOutput = true
+			}
 			text := content.Text
 			if text == "" {
 				text = content.Refusal
@@ -480,6 +563,7 @@ func observeQualityResponsesOutputItem(state *qualityScanState, item qualityResp
 			}
 		}
 	default:
+		state.nonTextOutput = true
 		if strings.HasSuffix(item.Type, "_call") {
 			named := item.Type == "function_call" || item.Type == "custom_tool_call" || item.Type == "mcp_call"
 			identified := item.ID != "" || item.CallID != ""
@@ -591,7 +675,7 @@ func (s *qualityScanState) noteAggregateRunes(total int) {
 	s.aggregateRunes = max(s.aggregateRunes, total)
 }
 
-func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol string, cfg QualityRetryRuntime) (io.ReadCloser, QualityVerdict, qualityObservation, string, error) {
+func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol, reasoningEffort string, cfg QualityRetryRuntime) (io.ReadCloser, QualityVerdict, qualityObservation, string, error) {
 	cfg = normalizeQualityRetry(cfg)
 	if body == nil {
 		return io.NopCloser(bytes.NewReader(nil)), QualityWait, qualityObservation{}, "", errQualityEmptyStream
@@ -599,6 +683,7 @@ func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol string,
 	pump := newQualityReadPump(body)
 	state := qualityScanState{
 		protocol:                        protocol,
+		reasoningEffort:                 reasoningEffort,
 		minEncryptedBytes:               cfg.MinEncryptedBytes,
 		encryptedBytesPerReasoningToken: cfg.EncryptedBytesPerReasoningToken,
 	}
@@ -618,7 +703,7 @@ func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol string,
 			return finishQualityPeek(&held, pump, &state, cfg)
 		}
 		if held.Len() > qualityHoldMaxBufferBytes {
-			observation.rule = "observation_buffer_limit"
+			observation.rule = qualityBufferLimitRule
 			verdict = QualityDeliver
 			if cfg.OnExhausted == qualityRetryFailClosed {
 				verdict = QualityWithhold
@@ -672,6 +757,7 @@ func finishQualityPeek(held *bytes.Buffer, pump *qualityReadPump, state *quality
 			return newPrefixReplay(held, pump), verdict, observation, state.responseID, errQualityEmptyStream
 		}
 		verdict = QualityDeliver
+		observation.rule = "semantic_output"
 	}
 	return newPrefixReplay(held, pump), verdict, observation, state.responseID, nil
 }

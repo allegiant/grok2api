@@ -80,19 +80,22 @@ type QualityStreamSignals struct {
 	// ReasoningStarted is an empty reasoning item or the Chat SSE stub
 	// `: grok2api-reasoning-start`. That is not proof of thinking: 降智
 	// still emits the stub, then dumps visible tokens with usage 0.
-	ReasoningStarted bool
-	VisibleTokens    int64
-	ReasoningTokens  int64
-	OutputTokens     int64
-	EncryptedBytes   int
-	EncryptedFloor   int64
-	UsageReported    bool
-	FirstVisible     bool
-	VisibleFlushMS   int64
-	Terminal         bool
-	Completed        bool // Explicit successful protocol completion, unlike a cutoff or bare EOF.
-	ToolCall         bool // A tool invocation observed in the response.
-	HoldExpired      bool
+	ReasoningStarted      bool
+	VisibleTokens         int64
+	ReportedTextTokens    int64 // Terminal Responses usage attributable to ordinary text with explicit zero reasoning.
+	ExplicitZeroReasoning bool  // The completed Responses usage included reasoning_tokens: 0.
+	ReasoningEffort       string
+	ReasoningTokens       int64
+	OutputTokens          int64
+	EncryptedBytes        int
+	EncryptedFloor        int64
+	UsageReported         bool
+	FirstVisible          bool
+	VisibleFlushMS        int64
+	Terminal              bool
+	Completed             bool // Explicit successful protocol completion, unlike a cutoff or bare EOF.
+	ToolCall              bool // A tool invocation observed in the response.
+	HoldExpired           bool
 }
 
 // QualityVerdict is the hold decision for one upstream stream.
@@ -295,11 +298,15 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput int64) (QualityVerd
 		minOutput = defaultQualityMinOutput
 	}
 	if sig.Completed && sig.ToolCall && sig.VisibleTokens == 0 {
-		return QualityDeliver, ""
+		return QualityDeliver, "tool_call"
 	}
-	// Usage can include tool arguments or reasoning. Prefer measured text when
-	// available, and use the total only as a fallback for usage-only responses.
+	// The visible estimate can undercount short non-Latin text. At xhigh, a
+	// completed text-only response can also use its explicit upstream count.
+	// Generic output totals can include tool arguments or reasoning.
 	output := sig.VisibleTokens
+	if sig.Completed && sig.ReasoningEffort == modeldomain.ReasoningEffortXHigh {
+		output = max(output, sig.ReportedTextTokens)
+	}
 	if output <= 0 {
 		output = sig.OutputTokens
 	}
@@ -327,22 +334,22 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput int64) (QualityVerd
 	}
 	if sig.HasThinking {
 		if sig.HasReasoningDelta {
-			return QualityDeliver, ""
+			return QualityDeliver, "reasoning_delta"
 		}
 		// Cipher-only: do not release when encrypted_content first meets
 		// the floor. Fake dumps send the blob, then the whole answer in
 		// <2s; releasing early lets that dump bypass fake-enc. Wait until
 		// visible text has streamed for 2s, or the stream ends.
 		if sig.Terminal {
-			return QualityDeliver, ""
+			return QualityDeliver, "encrypted_reasoning"
 		}
 		if sig.VisibleTokens >= minOutput && sig.FirstVisible && sig.VisibleFlushMS >= defaultFakeEncFlushMS {
-			return QualityDeliver, ""
+			return QualityDeliver, "encrypted_reasoning"
 		}
 		return QualityWait, ""
 	}
 	if output > 0 && (sig.Terminal || sig.HoldExpired) {
-		return QualityDeliver, ""
+		return QualityDeliver, "short_output"
 	}
 	return QualityWait, ""
 }

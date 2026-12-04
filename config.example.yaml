@@ -168,6 +168,8 @@ qualityGuard:
     enabled: false
     maxAttempts: 6
     holdTimeout: 30s
+    # For completed xhigh Responses text, an explicit zero reasoning count
+    # also lets the guard use the reported output count for this threshold.
     minOutputTokens: 8
     onExhausted: fail_closed # fail_open | fail_closed
     # Immediately disable an account on its first confirmed missing-thinking

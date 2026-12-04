@@ -4322,10 +4322,11 @@ func TestGatewayPinnedResponseReturnsCachedTeamRateLimitWithoutSpinning(t *testi
 }
 
 type scriptedBuildResponse struct {
-	status int
-	body   string
-	stream io.ReadCloser
-	header http.Header
+	status          int
+	body            string
+	stream          io.ReadCloser
+	header          http.Header
+	reasoningEffort string
 }
 
 type forcedQualityProbeAdapter struct {
@@ -4423,6 +4424,9 @@ func (a *scriptedBuildAdapter) ForwardResponse(_ context.Context, request provid
 	}
 	next := queue[0]
 	a.responses[request.Credential.ID] = queue[1:]
+	if request.NormalizedMetadata != nil {
+		request.NormalizedMetadata.ReasoningEffort = next.reasoningEffort
+	}
 	header := next.header.Clone()
 	if header == nil {
 		header = make(http.Header)
