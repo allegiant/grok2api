@@ -60,10 +60,12 @@ Webhook，确认出口发生变化，再执行一次真实模型质量检测；�
 粘性会话。它应与 Mihomo 控制器运行在同一受信任主机，仅监听回环地址，并只挂载需要
 更新的凭据列表和 Mihomo 配置文件。
 
-主动探测连续失败达到 `qualityGuard.consecutiveErrors` 后才会隔离并换 IP。如果失败发生在
-账号调度阶段，例如整个 Grok Build 账号池当前都不可调度，后端会返回独立错误码；守护程序按
-`qualityGuard.noAccountBackoff` 延后复测并抑制重复日志，不累计代理故障，也不执行
-无意义的换 IP。节点仍保持隔离，直到真实模型质量检测通过。
+主动探测连续失败达到 `qualityGuard.consecutiveErrors` 后才会隔离并换 IP。探测所需的账号
+暂不可用时，后端返回 `egressQualityProbeNoAccount`。守护程序会等待至少
+`qualityGuard.noAccountBackoff`，调度器给出更晚的恢复时间时会通过 `Retry-After` 延后复测。
+按账号复测时，如果连续收到该错误且恢复时间未知，默认间隔依次为 5、10、20、30 分钟，
+此后每 30 分钟复测一次。起始间隔若配为 30 分钟以上，后续复测也使用该间隔。
+等待时间按账号和节点保存，重启后继续生效。守护程序保留原隔离原因，故障次数不会增加。
 
 ## 管理界面
 

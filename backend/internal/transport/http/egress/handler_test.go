@@ -357,11 +357,19 @@ func TestWriteQualityProbeErrorUsesSpecificSafeMessage(t *testing.T) {
 }
 
 func TestWriteQualityProbeErrorIdentifiesMissingProbeAccount(t *testing.T) {
-	recorder := httptest.NewRecorder()
-	context, _ := gin.CreateTestContext(recorder)
-	NewHandler(nil).writeQualityProbeError(context, egressapp.ErrQualityProbeNoAccount)
-	if recorder.Code != 503 || !strings.Contains(recorder.Body.String(), `"code":"egressQualityProbeNoAccount"`) || !strings.Contains(recorder.Body.String(), "暂无可调度账号") {
-		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	for _, tc := range []struct {
+		err        error
+		retryAfter string
+	}{
+		{egressapp.ErrQualityProbeNoAccount, ""},
+		{&egressapp.QualityProbeNoAccountError{RetryAfter: 1500 * time.Millisecond}, "2"},
+	} {
+		recorder := httptest.NewRecorder()
+		context, _ := gin.CreateTestContext(recorder)
+		NewHandler(nil).writeQualityProbeError(context, tc.err)
+		if recorder.Code != 503 || !strings.Contains(recorder.Body.String(), `"code":"egressQualityProbeNoAccount"`) || !strings.Contains(recorder.Body.String(), "暂无可调度账号") || recorder.Header().Get("Retry-After") != tc.retryAfter {
+			t.Fatalf("status=%d retry-after=%q body=%s", recorder.Code, recorder.Header().Get("Retry-After"), recorder.Body.String())
+		}
 	}
 }
 

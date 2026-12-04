@@ -97,11 +97,14 @@ pass before restoration. The optional `session_rotator.py` implements this
 contract for 1024Proxy-style usernames containing `sid-...-t-...`.
 
 Probe failures require `qualityGuard.consecutiveErrors` consecutive attempts
-before quarantine. Account-selection failures are reported separately: if the
-entire Grok Build pool has no schedulable account, the guard backs off for
-`qualityGuard.noAccountBackoff` and suppresses duplicate logs without
-counting a proxy failure or rotating the IP. The node remains isolated until a
-real model-quality probe can pass.
+before quarantine. When the account needed for a probe is unavailable, the
+gateway returns `egressQualityProbeNoAccount`. The guard waits at least
+`qualityGuard.noAccountBackoff` and honors a longer `Retry-After` from the scheduler.
+For recovery pinned to one account and node, consecutive replies with no retry
+time double the delay. With the defaults the guard waits 5, 10, 20, then 30
+minutes between attempts. The ceiling is 30 minutes or the configured starting
+delay, whichever is longer. The deadline survives a guard restart. Waiting
+preserves the original isolation reason and leaves the proxy failure count unchanged.
 
 ## Admin UI
 

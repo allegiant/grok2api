@@ -206,6 +206,10 @@ func qualityProbeBuildPublicModel(value string) (string, bool) {
 
 func normalizeQualityProbeRequestError(err error) error {
 	if errors.Is(err, ErrNoAvailableAccount) {
+		var selection *SelectionUnavailableError
+		if errors.As(err, &selection) && selection.RetryAfter > 0 {
+			return &egressapp.QualityProbeNoAccountError{RetryAfter: selection.RetryAfter}
+		}
 		return egressapp.ErrQualityProbeNoAccount
 	}
 	return err

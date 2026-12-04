@@ -13,6 +13,7 @@ import argparse
 import dataclasses
 import fcntl
 import json
+import math
 import os
 import random
 import signal
@@ -52,6 +53,7 @@ LEASE_SCAN_MAX_PAGES = 1000
 LEASE_RECOVERY_MAX_PER_CYCLE = 8
 LEASE_RECOVERY_BACKOFF_BASE_SECONDS = 30
 LEASE_RECOVERY_BACKOFF_MAX_SECONDS = 1800
+LEASE_QUARANTINE_MAX_SECONDS = 86400
 
 
 class GuardDisabled(RuntimeError):
@@ -180,7 +182,7 @@ class Config:
             raise ValueError("quality guard Token/s thresholds must not exceed 10000")
         if self.consecutive_soft > 20 or self.consecutive_errors > 20:
             raise ValueError("quality guard consecutive strike limits must not exceed 20")
-        if self.quarantine_seconds > 86400:
+        if self.quarantine_seconds > LEASE_QUARANTINE_MAX_SECONDS:
             raise ValueError("qualityGuard.quarantineDuration must not exceed 24 hours")
         if self.no_account_backoff_seconds > 86400:
             raise ValueError("qualityGuard.noAccountBackoff must not exceed 24 hours")
@@ -259,10 +261,11 @@ class RuntimeConfigReloader:
 
 
 class ApiError(RuntimeError):
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str, retry_after_seconds: int = 0):
         super().__init__(f"HTTP {status} {code}: {message}")
         self.status = status
         self.code = code
+        self.retry_after_seconds = retry_after_seconds
 
 
 class ApiClient:
@@ -285,8 +288,16 @@ class ApiClient:
                 payload = json.loads(exc.read().decode("utf-8", "replace"))
             except (ValueError, OSError):
                 payload = {}
+            finally:
+                exc.close()
             error = payload.get("error") or {}
-            raise ApiError(exc.code, str(error.get("code", "request_failed")), str(error.get("message", "request failed"))) from exc
+            # The internal gateway sends whole seconds derived from a Go time.Duration.
+            value = (exc.headers.get("Retry-After", "") if exc.headers else "").strip()
+            retry_after = int(value) if len(value) <= 10 and value.isascii() and value.isdigit() else 0
+            raise ApiError(
+                exc.code, str(error.get("code", "request_failed")),
+                str(error.get("message", "request failed")), retry_after,
+            ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise RuntimeError(f"request failed: {type(exc).__name__}") from exc
         return payload.get("data", payload)
@@ -369,12 +380,12 @@ class ApiClient:
             cursor = next_cursor
         raise RuntimeError("lease pagination exceeded the safety limit")
 
-    def quarantine_lease(self, node_id: str, account_id: str, reason: str) -> dict[str, Any]:
+    def quarantine_lease(self, node_id: str, account_id: str, reason: str, quarantine_seconds: int | None = None) -> dict[str, Any]:
         return self._request("POST", f"{INTERNAL_API_PREFIX}/egress-leases/quarantine", {
             "nodeId": node_id,
             "accountId": account_id,
             "reason": reason,
-            "quarantineSeconds": self.config.quarantine_seconds,
+            "quarantineSeconds": self.config.quarantine_seconds if quarantine_seconds is None else quarantine_seconds,
         })
 
     def restore_lease(self, node_id: str, account_id: str, version: str) -> bool:
@@ -731,12 +742,13 @@ class Guard:
         """Return whether one logical node expands to account-specific sticky leases."""
         return bool(node.get("accountBoundProxy"))
 
-    def _defer_no_account(self, state: dict[str, Any], node: dict[str, Any], now: float, event: str, **fields: Any) -> None:
+    def _defer_no_account(self, state: dict[str, Any], node: dict[str, Any], now: float, event: str, retry_after: int, **fields: Any) -> None:
+        now = max(now, time.time())
         state["last_probe_at"] = now
         state["last_reason"] = "probe_no_account"
         state["quarantined_until"] = max(
             float(state.get("quarantined_until", 0.0)),
-            now + self.config.no_account_backoff_seconds,
+            now + max(self.config.no_account_backoff_seconds, retry_after),
         )
         last_logged = float(state.get("last_no_account_log_at", 0.0))
         if last_logged <= 0 or now - last_logged >= self.config.no_account_backoff_seconds:
@@ -832,11 +844,11 @@ class Guard:
         self._save()
         log_event(event, node_id=node_id, node_name=node.get("name"), reason=reason, account_id=account_id, cooldown_until=lease.get("cooldownUntil"))
 
-    def _extend_lease(self, node: dict[str, Any], lease: dict[str, Any], reason: str) -> bool:
+    def _extend_lease(self, node: dict[str, Any], lease: dict[str, Any], reason: str, quarantine_seconds: int | None = None) -> bool:
         node_id = str(lease.get("nodeId") or node.get("id") or "")
         account_id = str(lease.get("accountId") or "")
         try:
-            replacement = self.api.quarantine_lease(node_id, account_id, reason)
+            replacement = self.api.quarantine_lease(node_id, account_id, reason, quarantine_seconds)
         except Exception as exc:
             log_event("lease_quarantine_extension_failed", node_id=node_id, node_name=node.get("name"), reason=reason, error_type=type(exc).__name__)
             return False
@@ -847,19 +859,50 @@ class Guard:
         log_event("lease_quarantine_extended", node_id=node_id, node_name=node.get("name"), reason=reason, account_id=account_id)
         return True
 
-    def _recover_lease(self, node: dict[str, Any], lease: dict[str, Any], now: float) -> None:
+    def _hold_deferred_lease(self, node: dict[str, Any], lease: dict[str, Any], key: str, now: float, retry_at: float) -> None:
+        # The backend accepts 30s to 24h per lease write. For a longer wait,
+        # renew the original isolation at expiry without issuing a model probe.
+        seconds = min(LEASE_QUARANTINE_MAX_SECONDS, max(30, math.ceil(retry_at - now)))
+        if not self._extend_lease(node, lease, lease["reason"], seconds):
+            self._defer_lease_recovery(key, now)
+
+    def _defer_unavailable_lease(self, node: dict[str, Any], lease: dict[str, Any], key: str, previous_backoff: int, retry_after: int) -> None:
+        now = time.time()
+        base = self.config.no_account_backoff_seconds
+        backoff = 0
+        if not retry_after:
+            ceiling = max(base, LEASE_RECOVERY_BACKOFF_MAX_SECONDS)
+            backoff = min(ceiling, max(base, 2 * previous_backoff))
+        delay = max(base, retry_after, backoff)
+        retry_at = now + delay
+        self.state["lease_probe_deferrals"][key] = {"retry_at": retry_at, "backoff_seconds": backoff}
+        self._save()
+        self._hold_deferred_lease(node, lease, key, now, retry_at)
+        log_event("lease_recovery_probe_deferred", node_id=lease["nodeId"], account_id=lease["accountId"], reason="probe_no_account", retry_in_seconds=delay)
+
+    def _recover_lease(self, node: dict[str, Any], lease: dict[str, Any]) -> None:
         node_id = str(lease.get("nodeId") or "")
         account_id = str(lease.get("accountId") or "")
         version = str(lease.get("version") or "")
         if not node_id or not account_id or not version:
             return
         key = self._lease_key(node_id, account_id)
+        now = time.time()
+        deferrals = self.state.setdefault("lease_probe_deferrals", {})
+        previous = deferrals.get(key, {})
+        if now < previous.get("retry_at", 0):
+            self._hold_deferred_lease(node, lease, key, now, previous["retry_at"])
+            return
+        deferrals.pop(key, None)
         profile_id, profile = resolve_probe_profile(self.config.profiles_file, QUALITY_MARKER_PROFILE_ID)
         self._bump_statistic("active", "total")
         try:
             result = self.api.quality_test(node_id, profile_id, account_id)
             classification, reason = classify_result(result, self.config, profile)
         except Exception as exc:
+            if self._probe_account_unavailable(exc):
+                self._defer_unavailable_lease(node, lease, key, previous.get("backoff_seconds", 0), exc.retry_after_seconds)
+                return
             self._bump_statistic("active", "errors")
             if not self._extend_lease(node, lease, "recovery_probe_error"):
                 self._defer_lease_recovery(key, now)
@@ -928,15 +971,11 @@ class Guard:
                 retry = recovery_state.get(key) or {}
                 if now >= float(retry.get("next_attempt_at") or 0):
                     due.append((node, lease))
-        for key in list(state_leases):
-            if key not in backend_keys:
-                state_leases.pop(key, None)
-                recovery_state.pop(key, None)
-        for key in list(recovery_state):
-            if key not in backend_keys:
-                recovery_state.pop(key, None)
+        for pending in (state_leases, recovery_state, self.state.setdefault("lease_probe_deferrals", {})):
+            for key in pending.keys() - backend_keys:
+                pending.pop(key)
         for node, lease in due[:LEASE_RECOVERY_MAX_PER_CYCLE]:
-            self._recover_lease(node, lease, now)
+            self._recover_lease(node, lease)
         deferred = max(0, len(due) - LEASE_RECOVERY_MAX_PER_CYCLE)
         if deferred:
             log_event("lease_recovery_budget_exhausted", due=len(due), deferred=deferred, limit=LEASE_RECOVERY_MAX_PER_CYCLE)
@@ -961,6 +1000,7 @@ class Guard:
             if not restored:
                 continue
             state_leases.pop(key, None)
+            self.state.setdefault("lease_probe_deferrals", {}).pop(key, None)
             node = node_by_id.get(node_id) or {}
             state = self._state_for(node_id)
             state["quarantined_lease_count"] = max(0, int(state.get("quarantined_lease_count", 0)) - 1)
@@ -1120,7 +1160,7 @@ class Guard:
             result = self.api.quality_test(node_id, profile_id)
         except Exception as exc:
             if self._probe_account_unavailable(exc):
-                self._defer_no_account(state, node, now, "quality_probe_deferred", trigger=trigger)
+                self._defer_no_account(state, node, now, "quality_probe_deferred", exc.retry_after_seconds, trigger=trigger)
                 return
             self._bump_statistic("active", "errors")
             state["error_strikes"] = int(state.get("error_strikes", 0)) + 1
@@ -1181,7 +1221,7 @@ class Guard:
             self._record_probe(node, result, classification, reason, now)
         except Exception as exc:
             if self._probe_account_unavailable(exc):
-                self._defer_no_account(state, node, now, "recovery_probe_deferred")
+                self._defer_no_account(state, node, now, "recovery_probe_deferred", exc.retry_after_seconds)
                 return
             self._bump_statistic("active", "errors")
             state["quarantined_until"] = now + self.config.quarantine_seconds

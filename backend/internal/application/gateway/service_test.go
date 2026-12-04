@@ -512,10 +512,23 @@ func TestQualityProbeForcesObservedNodeForUnboundAccountAndRejectsConflictingBin
 	if err != nil {
 		t.Fatal(err)
 	}
+	exhausted, _, err := accountRepo.UpsertByIdentity(ctx, account.Credential{
+		Provider: account.ProviderBuild, Name: "awaiting quota", SourceKey: "quality-exhausted", EncryptedAccessToken: "encrypted",
+		ExpiresAt: time.Now().Add(time.Hour), Enabled: true, AuthStatus: account.AuthStatusActive, MaxConcurrent: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextProbe := time.Now().UTC().Add(time.Hour)
+	if err := accountRepo.SaveQuotaRecovery(ctx, account.QuotaRecovery{
+		AccountID: exhausted.ID, Kind: account.QuotaRecoveryKindFree, Status: account.QuotaRecoveryStatusExhausted, NextProbeAt: &nextProbe,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := modelRepo.UpsertDiscovered(ctx, account.ProviderBuild, []string{"grok-test"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, accountID := range []uint64{unbound.ID, boundElsewhere.ID} {
+	for _, accountID := range []uint64{unbound.ID, boundElsewhere.ID, exhausted.ID} {
 		if err := modelRepo.ReplaceAccountCapabilities(ctx, accountID, []string{"grok-test"}, time.Now().UTC()); err != nil {
 			t.Fatal(err)
 		}
@@ -553,6 +566,23 @@ func TestQualityProbeForcesObservedNodeForUnboundAccountAndRejectsConflictingBin
 	if adapter.Attempts() != 1 {
 		t.Fatalf("conflicting binding reached upstream; attempts=%d", adapter.Attempts())
 	}
+
+	t.Run("pinned account waiting for quota", func(t *testing.T) {
+		_, err := service.ProbeEgressQuality(ctx, observedNode.ID, egressapp.QualityProbeInput{
+			AccountID: exhausted.ID, ClientKeyID: key.ID, Model: "grok-test", Prompt: "probe", MaxOutputTokens: 16,
+		})
+		var unavailable *egressapp.QualityProbeNoAccountError
+		if !errors.As(err, &unavailable) || unavailable.RetryAfter < time.Until(nextProbe)-time.Second || unavailable.RetryAfter > time.Hour {
+			t.Fatalf("expected quota recovery deadline, got %#v, err=%v", unavailable, err)
+		}
+		if adapter.Attempts() != 1 {
+			t.Fatalf("quota-blocked probe reached upstream; total attempts=%d", adapter.Attempts())
+		}
+		logs, _, err := auditRepo.List(ctx, 0, 1)
+		if err != nil || len(logs) != 1 || logs[0].StatusCode != http.StatusTooManyRequests || logs[0].ErrorCode != "upstream_quota_exhausted" {
+			t.Fatalf("expected quota audit, got %#v, err=%v", logs, err)
+		}
+	})
 }
 
 func TestGatewayBuildResponseHeaderTimeoutDoesNotSwitchAccounts(t *testing.T) {

@@ -1563,6 +1563,11 @@ func (h *Handler) writeError(c *gin.Context, err error) {
 func (h *Handler) writeQualityProbeError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, egressapp.ErrQualityProbeNoAccount):
+		var unavailable *egressapp.QualityProbeNoAccountError
+		if errors.As(err, &unavailable) && unavailable.RetryAfter > 0 {
+			seconds := 1 + int64((unavailable.RetryAfter-1)/time.Second)
+			c.Header("Retry-After", strconv.FormatInt(seconds, 10))
+		}
 		response.Error(c, http.StatusServiceUnavailable, "egressQualityProbeNoAccount", "质量检测暂无可调度账号，请稍后重试")
 	case errors.Is(err, egressapp.ErrInvalidInput),
 		errors.Is(err, egressapp.ErrNotFound),

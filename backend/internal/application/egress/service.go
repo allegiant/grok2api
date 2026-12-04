@@ -55,6 +55,14 @@ type QualityProbeInput struct {
 	MaxOutputTokens int
 }
 
+// QualityProbeNoAccountError carries the earliest retry reported by the scheduler.
+type QualityProbeNoAccountError struct {
+	RetryAfter time.Duration
+}
+
+func (e *QualityProbeNoAccountError) Error() string { return ErrQualityProbeNoAccount.Error() }
+func (e *QualityProbeNoAccountError) Unwrap() error { return ErrQualityProbeNoAccount }
+
 type QualityProbeResult struct {
 	RequestID             string
 	NodeID                uint64

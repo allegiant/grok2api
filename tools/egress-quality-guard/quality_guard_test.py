@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -309,6 +310,18 @@ class ConfigTests(unittest.TestCase):
 
 
 class ApiClientTests(unittest.TestCase):
+    def test_quality_test_reads_optional_retry_after(self):
+        client = quality_guard.ApiClient(config())
+        for header, delay in [({}, 0), ({"Retry-After": "900"}, 900), ({"Retry-After": "invalid"}, 0)]:
+            with self.subTest(header=header):
+                body = io.BytesIO(b'{"error":{"code":"egressQualityProbeNoAccount"}}')
+                error = quality_guard.urllib.error.HTTPError("http://localhost/", 503, "unavailable", header, body)
+                with mock.patch.object(quality_guard.urllib.request, "urlopen", side_effect=error):
+                    with self.assertRaises(quality_guard.ApiError) as caught:
+                        client.quality_test("1", account_id="101")
+                self.assertEqual(caught.exception.code, "egressQualityProbeNoAccount")
+                self.assertEqual(caught.exception.retry_after_seconds, delay)
+
     def test_list_nodes_reads_every_page(self):
         client = quality_guard.ApiClient(config())
         requested_pages = []
@@ -416,11 +429,12 @@ class FakeApi:
     def list_leases(self):
         return list(self.leases.values())
 
-    def quarantine_lease(self, node_id, account_id, reason):
+    def quarantine_lease(self, node_id, account_id, reason, quarantine_seconds=None):
         key = f"{node_id}:{account_id}"
         value = {
             "nodeId": node_id, "accountId": account_id, "reason": reason,
-            "version": f"version-{len(self.leases) + 1:09d}", "cooldownUntil": time.time() + 300,
+            "version": f"version-{len(self.leases) + 1:09d}",
+            "cooldownUntil": time.time() + (300 if quarantine_seconds is None else quarantine_seconds),
         }
         self.leases[key] = value
         return value
@@ -615,6 +629,65 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(api.quality_account_calls, ["101"])
             retry = guard.state["lease_recovery"]["1:101"]
             self.assertGreater(retry["next_attempt_at"], time.time())
+
+    def test_unavailable_pinned_account_backs_off_across_cycles_and_restart(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(time, "time", return_value=1000) as clock:
+            cfg = config(state_file=Path(directory) / "state.json", node_ids=("1",))
+            nodes = self.nodes(1)
+            nodes[0]["accountBoundProxy"] = True
+            unavailable = quality_guard.ApiError(503, "egressQualityProbeNoAccount", "unavailable")
+            healthy = {"expectedMatched": True, "outputTokens": 100, "reasoningTokens": 40, "outputTokensPerSecond": 100}
+            api = FakeApi(nodes, [unavailable, healthy] + [unavailable] * 4 + [healthy])
+            for account_id in ("101", "102"):
+                api.quarantine_lease("1", account_id, "hard_tps")["cooldownUntil"] = clock.return_value
+            guard = quality_guard.Guard(cfg, api)
+
+            for delay in (300, 600, 1200, 1800, 1800):
+                guard.run_passive_cycle()
+                deadline = clock.return_value + delay
+                self.assertEqual(api.leases["1:101"]["cooldownUntil"], deadline)
+                self.assertEqual(api.leases["1:101"]["reason"], "hard_tps")
+                self.assertNotIn("1:102", api.leases)
+                self.assertEqual(guard.state["statistics"]["active"]["errors"], 0)
+                calls = list(api.quality_account_calls)
+                guard = quality_guard.Guard(cfg, api)
+                clock.return_value = deadline - 1
+                guard.run_active_cycle()
+                self.assertEqual(api.quality_account_calls, calls)
+                clock.return_value = deadline
+            guard.run_passive_cycle()
+            self.assertEqual(api.quality_account_calls, ["101", "102"] + ["101"] * 5)
+            self.assertEqual(api.leases, {})
+            self.assertEqual(guard.state["lease_probe_deferrals"], {})
+            self.assertEqual(api.enabled_calls, [])
+
+    def test_pinned_account_honors_long_retry_after_even_if_renewal_fails(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(time, "time", return_value=1000) as clock:
+            cfg = config(state_file=Path(directory) / "state.json", node_ids=("1",))
+            nodes = self.nodes(1)
+            nodes[0]["accountBoundProxy"] = True
+            day = 86400
+            delay = day + 3600
+            unavailable = quality_guard.ApiError(503, "egressQualityProbeNoAccount", "unavailable", delay)
+            healthy = {"expectedMatched": True, "outputTokens": 100, "reasoningTokens": 40, "outputTokensPerSecond": 100}
+            api = FakeApi(nodes, [unavailable, healthy])
+            api.quarantine_lease("1", "101", "hard_tps")["cooldownUntil"] = clock.return_value
+            guard = quality_guard.Guard(cfg, api)
+            deadline = clock.return_value + delay
+            with mock.patch.object(api, "quarantine_lease", side_effect=RuntimeError("write unavailable")):
+                guard.run_passive_cycle()
+            guard = quality_guard.Guard(cfg, api)
+            clock.return_value += quality_guard.LEASE_RECOVERY_BACKOFF_BASE_SECONDS
+            guard.run_passive_cycle()
+            self.assertEqual(api.leases["1:101"]["cooldownUntil"], clock.return_value + day)
+            clock.return_value += day
+            guard.run_active_cycle()
+            self.assertEqual(api.quality_account_calls, ["101"])
+            self.assertEqual(api.leases["1:101"]["cooldownUntil"], deadline)
+            clock.return_value = deadline
+            guard.run_passive_cycle()
+            self.assertEqual(api.quality_account_calls, ["101", "101"])
+            self.assertEqual(api.leases, {})
 
     def test_account_bound_proxy_releases_only_guard_owned_legacy_quarantine(self):
         with tempfile.TemporaryDirectory() as directory:
