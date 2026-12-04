@@ -306,7 +306,7 @@ func (r *failureAttemptRecorder) ensureStreamFailureAttempt(credential accountdo
 	})
 }
 
-func (r *failureAttemptRecorder) captureQualityDegraded(credential accountdomain.Credential, startedAt time.Time) {
+func (r *failureAttemptRecorder) captureQualityDegraded(credential accountdomain.Credential, startedAt time.Time, rule string) {
 	status := http.StatusOK
 	r.append(audit.Attempt{
 		Source:             audit.AttemptSourceUpstreamHTTP,
@@ -320,6 +320,7 @@ func (r *failureAttemptRecorder) captureQualityDegraded(credential accountdomain
 		UpstreamStatusCode: &status,
 		UpstreamStatus:     "200 OK",
 		TransportError:     ErrorQualityDegraded,
+		ErrorChain:         []audit.ErrorFrame{{Type: "quality_rule", Message: rule}},
 	})
 }
 

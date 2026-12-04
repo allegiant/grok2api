@@ -173,7 +173,8 @@ qualityGuard:
     # Immediately disable an account on its first confirmed missing-thinking
     # or degraded output-speed hit (soft-TPS, hard-TPS, or buffered-burst).
     # Also enables request-path detection independently of enabled above.
-    # When false, enabled controls the historical cooldown/second-hit policy.
+    # With autoDisable off, confirmed degraded text applies accountCooldown
+    # on each hit after expiry. An unfinished observation cannot trigger it.
     # Context compaction and forced egress probes remain exempt.
     autoDisable: false
     accountCooldown: 12h

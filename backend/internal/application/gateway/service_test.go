@@ -4324,6 +4324,7 @@ func TestGatewayPinnedResponseReturnsCachedTeamRateLimitWithoutSpinning(t *testi
 type scriptedBuildResponse struct {
 	status int
 	body   string
+	stream io.ReadCloser
 	header http.Header
 }
 
@@ -4431,9 +4432,13 @@ func (a *scriptedBuildAdapter) ForwardResponse(_ context.Context, request provid
 		rateLimit = provider.ParseRateLimitMetadata([]byte(next.body))
 		a.lastRateLimit = rateLimit
 	}
+	body := next.stream
+	if body == nil {
+		body = io.NopCloser(strings.NewReader(next.body))
+	}
 	return &provider.Response{
 		StatusCode: next.status, Status: http.StatusText(next.status), Header: header,
-		Body: io.NopCloser(strings.NewReader(next.body)), RateLimit: rateLimit,
+		Body: body, RateLimit: rateLimit,
 	}, nil
 }
 func (a *scriptedBuildAdapter) RefreshCredential(context.Context, account.Credential) (provider.RefreshedCredential, error) {

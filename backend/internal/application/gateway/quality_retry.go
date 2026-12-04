@@ -90,6 +90,8 @@ type QualityStreamSignals struct {
 	FirstVisible     bool
 	VisibleFlushMS   int64
 	Terminal         bool
+	Completed        bool // Explicit successful protocol completion, unlike a cutoff or bare EOF.
+	ToolCall         bool // A tool invocation observed in the response.
 	HoldExpired      bool
 }
 
@@ -292,15 +294,36 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput int64) (QualityVerd
 	if minOutput <= 0 {
 		minOutput = defaultQualityMinOutput
 	}
+	if sig.Completed && sig.ToolCall && sig.VisibleTokens == 0 {
+		return QualityDeliver, ""
+	}
+	// Usage can include tool arguments or reasoning. Prefer measured text when
+	// available, and use the total only as a fallback for usage-only responses.
+	output := sig.VisibleTokens
+	if output <= 0 {
+		output = sig.OutputTokens
+	}
+	var rule string
 	switch {
 	case qualityIsBurstDump(sig, minOutput):
-		return QualityWithhold, "burst_dump"
+		rule = "burst_dump"
 	case qualityIsCipherDrool(sig, minOutput):
-		return QualityWithhold, "cipher_drool"
+		rule = "cipher_drool"
 	case qualityIsFakeEncryptedDump(sig, minOutput):
-		return QualityWithhold, "fake_encrypted_dump"
+		rule = "fake_encrypted_dump"
 	case qualityIsFastReasoningRatioDump(sig):
-		return QualityWithhold, "fast_reasoning_ratio_dump"
+		rule = "fast_reasoning_ratio_dump"
+	case !sig.HasThinking && output >= minOutput:
+		rule = "missing_reasoning"
+	}
+	if rule != "" {
+		if sig.Terminal {
+			return QualityWithhold, rule
+		}
+		if sig.HoldExpired {
+			return QualityWithhold, "observation_timeout"
+		}
+		return QualityWait, ""
 	}
 	if sig.HasThinking {
 		if sig.HasReasoningDelta {
@@ -317,20 +340,6 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput int64) (QualityVerd
 			return QualityDeliver, ""
 		}
 		return QualityWait, ""
-	}
-	// Prefer observed/derived visible output. Total output includes reasoning
-	// tokens, which are deliberately not trusted as quality evidence above. If
-	// the stream exposed no visible count at all, retain OutputTokens as a
-	// compatibility fallback for terminal usage-only responses.
-	output := sig.VisibleTokens
-	if output <= 0 {
-		output = sig.OutputTokens
-	}
-	if sig.ReasoningStarted && !sig.Terminal && !sig.HoldExpired {
-		return QualityWait, ""
-	}
-	if output >= minOutput {
-		return QualityWithhold, "missing_reasoning"
 	}
 	if output > 0 && (sig.Terminal || sig.HoldExpired) {
 		return QualityDeliver, ""
@@ -591,13 +600,13 @@ func (s *Service) applyMissingThinkingPenalty(ctx context.Context, requestID str
 	}
 }
 
-func (s *Service) applyOutputSpeedPenalty(ctx context.Context, record audit.Record, credential accountdomain.Credential, cfg QualityRetryRuntime, forcedEgress bool) error {
+func (s *Service) applyOutputSpeedPenalty(ctx context.Context, record audit.Record, credential accountdomain.Credential, cfg QualityRetryRuntime, exempt bool) error {
 	// Both explicit and TUI compaction are classified in the audit record.
 	// System summaries stay exempt from account quality penalties.
 	if record.Operation == audit.OperationCompaction {
 		return nil
 	}
-	if !cfg.Enabled || !cfg.AutoDisable || forcedEgress || credential.Provider != accountdomain.ProviderBuild || !record.Streaming || record.FirstTokenMS == nil || record.OutputTokens < cfg.MinOutputTokens || !auditRequestSucceeded(record.StatusCode, record.ErrorCode) {
+	if !cfg.Enabled || !cfg.AutoDisable || exempt || credential.Provider != accountdomain.ProviderBuild || !record.Streaming || record.FirstTokenMS == nil || record.OutputTokens < cfg.MinOutputTokens || !auditRequestSucceeded(record.StatusCode, record.ErrorCode) {
 		return nil
 	}
 	class, tps, _ := audit.ClassifyOutputSpeed(record.OutputTokens, record.ReasoningTokens, *record.FirstTokenMS, record.DurationMS, cfg.SoftTPS, cfg.HardTPS, cfg.MinGenerationMS, cfg.FailClosed)

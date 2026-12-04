@@ -1232,15 +1232,14 @@ func (s *Selector) clearQuotaConsumptionAccount(provider account.Provider, accou
 	s.quotaMu.Unlock()
 }
 
-// markMissingThinking disables immediately when configured; otherwise it
-// cools the first no-thinking hit and disables a later hit after the cooldown.
+// markMissingThinking cools confirmed failures while automatic disabling is off.
 func (s *Selector) markMissingThinking(ctx context.Context, credential account.Credential, cooldown time.Duration, autoDisable bool) (missingThinkingPenaltyResult, error) {
 	if cooldown <= 0 {
 		cooldown = defaultMissingThinkingCooldown
 	}
 	now := time.Now().UTC()
 	inCooldown := credential.CooldownUntil != nil && now.Before(*credential.CooldownUntil)
-	if autoDisable || (isMissingThinkingStrike(credential.LastError) && !inCooldown) {
+	if autoDisable {
 		if err := s.disableAccount(ctx, credential); err != nil {
 			return missingThinkingPenaltyUnchanged, err
 		}

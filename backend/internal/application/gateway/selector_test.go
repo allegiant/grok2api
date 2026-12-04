@@ -1591,7 +1591,7 @@ func (s *recordingStickyStore) Expiries() []time.Time {
 	return append([]time.Time(nil), s.expiries...)
 }
 
-func TestMarkMissingThinkingCoolsThenDisables(t *testing.T) {
+func TestMarkMissingThinkingOnlyDisablesWhenConfigured(t *testing.T) {
 	ctx := context.Background()
 	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "missing-thinking.db"))
 	if err != nil {
@@ -1636,18 +1636,15 @@ func TestMarkMissingThinkingCoolsThenDisables(t *testing.T) {
 	}
 	expired := time.Now().UTC().Add(-time.Second)
 	stillCooling.CooldownUntil = &expired
-	if action, err := selector.markMissingThinking(ctx, stillCooling, time.Hour, false); err != nil || action != missingThinkingPenaltyDisabled {
+	if action, err := selector.markMissingThinking(ctx, stillCooling, time.Hour, false); err != nil || action != missingThinkingPenaltyCooled {
 		t.Fatalf("second penalty = (%s, %v)", action, err)
 	}
 	second, err := accounts.Get(ctx, credential.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.Enabled {
-		t.Fatalf("second strike after cooldown must disable, got %#v", second)
-	}
-	if second.LastError != lastErrorMissingThinkingDisabled {
-		t.Fatalf("disabled last error = %q", second.LastError)
+	if !second.Enabled || second.LastError != lastErrorMissingThinking || second.CooldownUntil == nil || time.Until(*second.CooldownUntil) < 50*time.Minute {
+		t.Fatalf("repeated confirmed failure should renew cooldown: %#v", second)
 	}
 
 	ok, _, err := accounts.UpsertByIdentity(ctx, account.Credential{
@@ -1821,7 +1818,7 @@ func TestMarkFailureSoftNetworkCooldown(t *testing.T) {
 func TestBoundUpstreamRetryAfter(t *testing.T) {
 	selector := &Selector{cooldownMax: time.Minute}
 	tests := []struct {
-		name string
+		name  string
 		input time.Duration
 		want  time.Duration
 	}{

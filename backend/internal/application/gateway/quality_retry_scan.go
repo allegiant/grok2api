@@ -32,6 +32,7 @@ type qualityScanState struct {
 	visibleRunes                    int
 	aggregateRunes                  int
 	semanticOutput                  bool
+	toolCall                        bool
 	reasoningTokens                 int64
 	outputTokens                    int64
 	encryptedBytes                  int
@@ -40,8 +41,11 @@ type qualityScanState struct {
 	usage                           Usage
 	responseID                      string
 	terminal                        bool
+	completed                       bool
+	messageStopReason               string
 	holdExpired                     bool
 	firstVisibleAt                  time.Time
+	lastVisibleAt                   time.Time
 }
 
 type qualityObservation struct {
@@ -49,6 +53,10 @@ type qualityObservation struct {
 	rule            string
 	minOutputTokens int64
 	signals         QualityStreamSignals
+}
+
+func (o qualityObservation) hasCompletedText() bool {
+	return o.signals.Completed && o.signals.VisibleTokens > 0
 }
 
 func (o qualityObservation) LogValue() slog.Value {
@@ -65,6 +73,8 @@ func (o qualityObservation) LogValue() slog.Value {
 		slog.Int64("encrypted_floor", o.signals.EncryptedFloor),
 		slog.Int64("visible_flush_ms", o.signals.VisibleFlushMS),
 		slog.Bool("terminal", o.signals.Terminal),
+		slog.Bool("completed", o.signals.Completed),
+		slog.Bool("tool_call", o.signals.ToolCall),
 		slog.Bool("hold_expired", o.signals.HoldExpired),
 	)
 }
@@ -187,7 +197,7 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 	firstVisible := !s.firstVisibleAt.IsZero()
 	var flushMS int64
 	if firstVisible {
-		flushMS = time.Since(s.firstVisibleAt).Milliseconds()
+		flushMS = s.lastVisibleAt.Sub(s.firstVisibleAt).Milliseconds()
 	}
 	return QualityStreamSignals{
 		HasThinking:       hasThinking,
@@ -202,6 +212,8 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		FirstVisible:      firstVisible,
 		VisibleFlushMS:    flushMS,
 		Terminal:          s.terminal,
+		Completed:         s.completed,
+		ToolCall:          s.toolCall,
 		HoldExpired:       s.holdExpired,
 	}
 }
@@ -247,6 +259,9 @@ func ObserveQualityChunk(state *qualityScanState, chunk []byte) {
 		}
 		payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
 		if bytes.Equal(payload, []byte("[DONE]")) {
+			if state.protocol == qualityProtocolChat && !state.terminal {
+				state.completed = true
+			}
 			state.terminal = true
 			continue
 		}
@@ -272,11 +287,15 @@ func observeQualityChat(state *qualityScanState, payload []byte) {
 		Choices []struct {
 			Delta struct {
 				Content          string `json:"content"`
+				Refusal          string `json:"refusal"`
 				Reasoning        string `json:"reasoning"`
 				ReasoningContent string `json:"reasoning_content"`
 				ThinkingContent  string `json:"thinking_content"`
-				ToolCalls        []any  `json:"tool_calls"`
-				FunctionCall     any    `json:"function_call"`
+				ToolCalls        []struct {
+					Function struct{ Name string } `json:"function"`
+					Custom   struct{ Name string } `json:"custom"`
+				} `json:"tool_calls"`
+				FunctionCall struct{ Name string } `json:"function_call"`
 			} `json:"delta"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -313,19 +332,33 @@ func observeQualityChat(state *qualityScanState, payload []byte) {
 		if delta.Content != "" {
 			noteVisibleContent(state, delta.Content)
 		}
-		if len(delta.ToolCalls) > 0 || delta.FunctionCall != nil {
-			state.semanticOutput = true
+		if delta.Refusal != "" {
+			noteVisibleContent(state, delta.Refusal)
+		}
+		if delta.FunctionCall.Name != "" {
+			state.toolCall = true
+		}
+		for _, call := range delta.ToolCalls {
+			if call.Function.Name != "" || call.Custom.Name != "" {
+				state.toolCall = true
+			}
 		}
 		if choice.FinishReason != "" {
 			state.terminal = true
+			state.completed = choice.FinishReason == "stop" || choice.FinishReason == "tool_calls" || choice.FinishReason == "function_call"
 		}
 	}
 }
 
 type qualityResponsesOutputItem struct {
-	ID               string `json:"id"`
-	Type             string `json:"type"`
-	EncryptedContent string `json:"encrypted_content"`
+	ID               string           `json:"id"`
+	CallID           string           `json:"call_id"`
+	Name             string           `json:"name"`
+	Status           string           `json:"status"`
+	Arguments        *json.RawMessage `json:"arguments"`
+	Input            *json.RawMessage `json:"input"`
+	Type             string           `json:"type"`
+	EncryptedContent string           `json:"encrypted_content"`
 	Content          []struct {
 		Type    string `json:"type"`
 		Text    string `json:"text"`
@@ -351,10 +384,14 @@ func noteResponsesReasoningItem(state *qualityScanState, item qualityResponsesOu
 
 func observeQualityResponses(state *qualityScanState, payload []byte) {
 	var event struct {
-		Type     string                     `json:"type"`
-		Delta    string                     `json:"delta"`
-		Item     qualityResponsesOutputItem `json:"item"`
-		Response *struct {
+		Type      string                     `json:"type"`
+		Delta     string                     `json:"delta"`
+		Text      string                     `json:"text"`
+		ItemID    string                     `json:"item_id"`
+		Arguments *json.RawMessage           `json:"arguments"`
+		Input     *json.RawMessage           `json:"input"`
+		Item      qualityResponsesOutputItem `json:"item"`
+		Response  *struct {
 			ID     string                       `json:"id"`
 			Model  string                       `json:"model"`
 			Output []qualityResponsesOutputItem `json:"output"`
@@ -374,20 +411,24 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 	switch event.Type {
 	case "response.completed", "response.incomplete", "response.failed":
 		state.terminal = true
+		state.completed = event.Type == "response.completed"
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 		if strings.TrimSpace(event.Delta) != "" {
 			state.hasThinking = true
 		}
 	case "response.output_item.added", "response.output_item.done":
 		noteResponsesReasoningItem(state, event.Item)
-		state.aggregateRunes = max(state.aggregateRunes, observeQualityResponsesOutputItem(state, event.Item))
-	case "response.output_text.delta":
+		emitted := event.Type == "response.output_item.done" || event.Item.Arguments != nil || event.Item.Input != nil
+		state.noteAggregateRunes(observeQualityResponsesOutputItem(state, event.Item, emitted))
+	case "response.output_text.delta", "response.refusal.delta":
 		if event.Delta != "" {
 			noteVisibleContent(state, event.Delta)
 		}
-	case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta", "response.mcp_call_arguments.delta":
-		if event.Delta != "" {
-			state.semanticOutput = true
+	case "response.output_text.done":
+		state.noteAggregateRunes(utf8.RuneCountInString(event.Text))
+	case "response.function_call_arguments.done", "response.custom_tool_call_input.done", "response.mcp_call_arguments.done":
+		if event.ItemID != "" && (event.Arguments != nil || event.Input != nil) {
+			state.toolCall = true
 		}
 	}
 	if event.Response != nil {
@@ -409,13 +450,13 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		}
 		aggregateRunes := 0
 		for _, item := range event.Response.Output {
-			aggregateRunes += observeQualityResponsesOutputItem(state, item)
+			aggregateRunes += observeQualityResponsesOutputItem(state, item, state.completed)
 		}
-		state.aggregateRunes = max(state.aggregateRunes, aggregateRunes)
+		state.noteAggregateRunes(aggregateRunes)
 	}
 }
 
-func observeQualityResponsesOutputItem(state *qualityScanState, item qualityResponsesOutputItem) int {
+func observeQualityResponsesOutputItem(state *qualityScanState, item qualityResponsesOutputItem, emitted bool) int {
 	if state == nil {
 		return 0
 	}
@@ -439,9 +480,15 @@ func observeQualityResponsesOutputItem(state *qualityScanState, item qualityResp
 			}
 		}
 	default:
-		// Function, shell, MCP and other call items are meaningful output even
-		// when the provider omits usage and argument-delta events.
-		state.semanticOutput = true
+		if strings.HasSuffix(item.Type, "_call") {
+			named := item.Type == "function_call" || item.Type == "custom_tool_call" || item.Type == "mcp_call"
+			identified := item.ID != "" || item.CallID != ""
+			if emitted && identified && (!named || item.Name != "") && (item.Status == "" || item.Status == "completed") {
+				state.toolCall = true
+			}
+		} else {
+			state.semanticOutput = true
+		}
 	}
 	return visibleRunes
 }
@@ -451,15 +498,17 @@ func observeQualityAnthropic(state *qualityScanState, payload []byte) {
 		Type         string `json:"type"`
 		ContentBlock struct {
 			Type string `json:"type"`
+			ID   string `json:"id"`
+			Name string `json:"name"`
 			Text string `json:"text"`
 			Data string `json:"data"`
 		} `json:"content_block"`
 		Delta struct {
-			Type        string `json:"type"`
-			Text        string `json:"text"`
-			Thinking    string `json:"thinking"`
-			PartialJSON string `json:"partial_json"`
-			Signature   string `json:"signature"`
+			Type       string `json:"type"`
+			Text       string `json:"text"`
+			Thinking   string `json:"thinking"`
+			StopReason string `json:"stop_reason"`
+			Signature  string `json:"signature"`
 		} `json:"delta"`
 		Usage *struct {
 			OutputTokens        int64 `json:"output_tokens"`
@@ -474,6 +523,11 @@ func observeQualityAnthropic(state *qualityScanState, payload []byte) {
 	switch event.Type {
 	case "message_stop":
 		state.terminal = true
+		state.completed = state.messageStopReason == "" || state.messageStopReason == "end_turn" || state.messageStopReason == "tool_use" || state.messageStopReason == "stop_sequence"
+	case "message_delta":
+		if event.Delta.StopReason != "" {
+			state.messageStopReason = event.Delta.StopReason
+		}
 	case "content_block_start":
 		switch event.ContentBlock.Type {
 		case "thinking":
@@ -481,6 +535,10 @@ func observeQualityAnthropic(state *qualityScanState, payload []byte) {
 		case "redacted_thinking":
 			state.reasoningStarted = true
 			noteEncryptedBytes(state, event.ContentBlock.Data)
+		case "tool_use", "server_tool_use":
+			if event.ContentBlock.ID != "" && event.ContentBlock.Name != "" {
+				state.toolCall = true
+			}
 		case "text":
 			if event.ContentBlock.Text != "" {
 				noteVisibleContent(state, event.ContentBlock.Text)
@@ -503,9 +561,6 @@ func observeQualityAnthropic(state *qualityScanState, payload []byte) {
 		if event.Delta.Type == "text_delta" && event.Delta.Text != "" {
 			noteVisibleContent(state, event.Delta.Text)
 		}
-		if event.Delta.Type == "input_json_delta" && event.Delta.PartialJSON != "" {
-			state.semanticOutput = true
-		}
 	}
 	if event.Usage != nil {
 		state.usage.Reported = true
@@ -520,10 +575,20 @@ func noteVisibleContent(state *qualityScanState, text string) {
 	if text == "" {
 		return
 	}
+	state.lastVisibleAt = time.Now()
 	if state.firstVisibleAt.IsZero() {
-		state.firstVisibleAt = time.Now()
+		state.firstVisibleAt = state.lastVisibleAt
 	}
 	state.visibleRunes += utf8.RuneCountInString(text)
+}
+
+func (s *qualityScanState) noteAggregateRunes(total int) {
+	// A snapshot can supply the tail of a streamed answer. Repeated snapshots
+	// and time spent waiting for the terminal frame add no visible output.
+	if total > max(s.visibleRunes, s.aggregateRunes) && !s.firstVisibleAt.IsZero() {
+		s.lastVisibleAt = time.Now()
+	}
+	s.aggregateRunes = max(s.aggregateRunes, total)
 }
 
 func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol string, cfg QualityRetryRuntime) (io.ReadCloser, QualityVerdict, qualityObservation, string, error) {
@@ -542,7 +607,8 @@ func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol string,
 	defer holdTimer.Stop()
 	for {
 		sig := state.signals()
-		if verdict, observation := state.classify(sig, cfg.MinOutputTokens); verdict != QualityWait {
+		verdict, observation := state.classify(sig, cfg.MinOutputTokens)
+		if verdict != QualityWait {
 			return newPrefixReplay(&held, pump), verdict, observation, state.responseID, nil
 		}
 		// A completed empty stream must rotate immediately. Waiting for idle
@@ -550,6 +616,14 @@ func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol string,
 		// tokens and makes Grok TUI retry for 50–120s.
 		if sig.Terminal {
 			return finishQualityPeek(&held, pump, &state, cfg)
+		}
+		if held.Len() > qualityHoldMaxBufferBytes {
+			observation.rule = "observation_buffer_limit"
+			verdict = QualityDeliver
+			if cfg.OnExhausted == qualityRetryFailClosed {
+				verdict = QualityWithhold
+			}
+			return newPrefixReplay(&held, pump), verdict, observation, state.responseID, nil
 		}
 
 		select {
@@ -567,10 +641,6 @@ func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol string,
 				return finishQualityPeek(&held, pump, &state, cfg)
 			}
 			if len(result.data) > 0 {
-				if held.Len()+len(result.data) > qualityHoldMaxBufferBytes {
-					_, _ = held.Write(result.data)
-					return newPrefixReplay(&held, pump), QualityDeliver, qualityObservation{Usage: state.usage}, state.responseID, nil
-				}
 				_, _ = held.Write(result.data)
 				ObserveQualityChunk(&state, result.data)
 			}
@@ -596,13 +666,13 @@ func finishQualityPeek(held *bytes.Buffer, pump *qualityReadPump, state *quality
 	}
 	state.terminal = true
 	signals := state.signals()
-	if !signals.HasThinking && signals.ReasoningTokens <= 0 && signals.OutputTokens <= 0 && signals.VisibleTokens <= 0 {
-		if state.semanticOutput {
-			return newPrefixReplay(held, pump), QualityDeliver, qualityObservation{Usage: state.usage}, state.responseID, nil
-		}
-		return newPrefixReplay(held, pump), QualityWait, qualityObservation{Usage: state.usage}, state.responseID, errQualityEmptyStream
-	}
 	verdict, observation := state.classify(signals, cfg.MinOutputTokens)
+	if verdict == QualityWait && !signals.HasThinking && signals.ReasoningTokens <= 0 && signals.OutputTokens <= 0 && signals.VisibleTokens <= 0 {
+		if !state.semanticOutput {
+			return newPrefixReplay(held, pump), verdict, observation, state.responseID, errQualityEmptyStream
+		}
+		verdict = QualityDeliver
+	}
 	return newPrefixReplay(held, pump), verdict, observation, state.responseID, nil
 }
 

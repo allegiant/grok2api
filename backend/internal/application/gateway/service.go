@@ -1064,8 +1064,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		timing.markCredential(time.Since(started))
 		return result, err
 	}
-	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time) *Result {
+	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, observation qualityObservation) *Result {
 		accountID := credential.ID
+		// Tool arguments and partial held streams have no complete text generation window.
+		skipSpeedPenalty := input.ForcedEgressNodeID != 0 || (observation.rule != "" || observation.signals.Terminal || observation.signals.HoldExpired) && !observation.hasCompletedText()
 		var once sync.Once
 		finalize := func(usage Usage, responseID, errorCode string) {
 			once.Do(func() {
@@ -1130,7 +1132,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				record.CreatedAt = now
 				applyAuditEgress(&record, egressTrace, route.Provider)
 				if err := budget.run("quality_disable", finalizationHealthBudget, func(stageCtx context.Context) error {
-					return s.applyOutputSpeedPenalty(stageCtx, record, credential, holdCfg, input.ForcedEgressNodeID != 0)
+					return s.applyOutputSpeedPenalty(stageCtx, record, credential, holdCfg, skipSpeedPenalty)
 				}); err != nil {
 					s.logger.Error("quality_degraded_penalty_failed", "request_id", input.RequestID, "account_id", credential.ID, "error", err)
 				}
@@ -1198,7 +1200,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		response          *provider.Response
 		lease             *accountLease
 		credential        accountdomain.Credential
-		usage             Usage
+		observation       qualityObservation
 		upstreamStartedAt time.Time
 	}
 	var fallback *qualityFallback
@@ -1207,8 +1209,8 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			return
 		}
 		if recordDegraded {
-			s.recordQualityDegraded(ctx, auditBase, fallback.credential, fallback.usage, startedAt, egressTrace, route.Provider)
-			failureAttempts.captureQualityDegraded(fallback.credential, fallback.upstreamStartedAt)
+			s.recordQualityDegraded(ctx, auditBase, fallback.credential, fallback.observation.Usage, startedAt, egressTrace, route.Provider)
+			failureAttempts.captureQualityDegraded(fallback.credential, fallback.upstreamStartedAt, fallback.observation.rule)
 		}
 		_ = fallback.response.Body.Close()
 		fallback = nil
@@ -1595,6 +1597,7 @@ attemptLoop:
 			}
 			continue
 		}
+		var heldObservation qualityObservation
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			s.selector.markSuccess(ctx, credential, lease.QuotaProbe)
 			if qualityHoldEnabled {
@@ -1634,24 +1637,25 @@ attemptLoop:
 					continue
 				}
 				response.Body = replay
+				heldObservation = observation
 				hasNextAccount := qualityCrossAccountReplay && attemptPolicy.hasNext(attempt) && qualityAccountAttempts < holdCfg.MaxAttempts
 				if hasNextAccount {
 					hasNextAccount = selection != nil && selection.hasAvailableCandidate(excluded, !quotaProbeAttempted)
 				}
 				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, holdCfg.OnExhausted)
-				if verdict == QualityWithhold {
+				if verdict == QualityWithhold && observation.hasCompletedText() {
 					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
 				}
 				deferFailOpenAudit := commit.Action == QualityActionRetry && holdCfg.OnExhausted == qualityRetryFailOpen
 				if commit.Audit && !deferFailOpenAudit {
 					s.recordQualityDegraded(ctx, auditBase, credential, observation.Usage, startedAt, egressTrace, route.Provider)
-					failureAttempts.captureQualityDegraded(credential, responseStartedAt)
+					failureAttempts.captureQualityDegraded(credential, responseStartedAt, observation.rule)
 				}
 				switch commit.Action {
 				case QualityActionRetry:
 					if deferFailOpenAudit {
 						discardFallback(true)
-						fallback = &qualityFallback{response: response, lease: lease, credential: credential, usage: observation.Usage, upstreamStartedAt: responseStartedAt}
+						fallback = &qualityFallback{response: response, lease: lease, credential: credential, observation: observation, upstreamStartedAt: responseStartedAt}
 						lease.completeSelectorObservation(true)
 						lease.Release()
 					} else {
@@ -1706,16 +1710,16 @@ attemptLoop:
 			selected := fallback
 			fallback = nil
 			s.logger.Info("quality_degraded_fallback", "request_id", input.RequestID, "account_id", selected.credential.ID, "quality_attempts", qualityAccountAttempts)
-			return handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt), nil
+			return handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt, selected.observation), nil
 		}
-		return handoffResponse(response, lease, credential, responseStartedAt), nil
+		return handoffResponse(response, lease, credential, responseStartedAt, heldObservation), nil
 	}
 	if fallback != nil {
 		if ctx.Err() == nil && holdCfg.OnExhausted == qualityRetryFailOpen {
 			selected := fallback
 			fallback = nil
 			s.logger.Info("quality_degraded_fallback", "request_id", input.RequestID, "account_id", selected.credential.ID, "quality_attempts", qualityAccountAttempts)
-			return handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt), nil
+			return handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt, selected.observation), nil
 		}
 		discardFallback(true)
 	}
