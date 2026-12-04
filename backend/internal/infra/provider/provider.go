@@ -247,6 +247,7 @@ func IsMediaPostProcessingError(err error) bool {
 
 // CredentialRefreshError distinguishes permanent OAuth errors requiring reauthorization from temporary errors that can retry with backoff.
 type CredentialRefreshError struct {
+	Stage   string // Optional diagnostic stage, safe to log.
 	Status  int
 	Code    string
 	Message string
@@ -336,7 +337,7 @@ func IsUnclassifiedCredentialAuthRejection(status int, code string) bool {
 	switch normalizeCredentialRefreshErrorCode(code) {
 	case "authorization_pending", "slow_down", "temporarily_unavailable", "server_error",
 		"rate_limited", "rate_limit_exceeded", "too_many_requests", "oauth_timeout",
-		"oauth_transport_error", "oauth_unavailable":
+		"oauth_transport_error", "oauth_response_read_error", "oauth_unavailable":
 		return false
 	default:
 		return true

@@ -2,6 +2,8 @@ package neterror
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"strings"
@@ -40,6 +42,40 @@ func IsResponseHeaderTimeout(err error) bool {
 		return false
 	}
 	return strings.Contains(strings.ToLower(err.Error()), responseHeaderTimeoutMarker)
+}
+
+// TransportStage identifies the failed operation without logging a URL or an address.
+func TransportStage(err error) string {
+	switch {
+	case IsResponseHeaderTimeout(err):
+		return "response_header_timeout"
+	case errors.Is(err, context.Canceled):
+		return "request_canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "request_timeout"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns_lookup"
+	}
+	var certificateError *tls.CertificateVerificationError
+	var unknownAuthority x509.UnknownAuthorityError
+	if errors.As(err, &certificateError) || errors.As(err, &unknownAuthority) {
+		return "tls_verification"
+	}
+	var recordHeaderError tls.RecordHeaderError
+	if errors.As(err, &recordHeaderError) {
+		return "tls_handshake"
+	}
+	var networkError net.Error
+	if errors.As(err, &networkError) && networkError.Timeout() {
+		return "network_timeout"
+	}
+	var operationError *net.OpError
+	if errors.As(err, &operationError) && operationError.Op != "" {
+		return operationError.Op
+	}
+	return "transport"
 }
 
 // IsBuildStreamIdleTimeout reports whether err is (or wraps) the sentinel

@@ -6,25 +6,31 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
+	"github.com/chenyme/grok2api/backend/internal/pkg/neterror"
 )
 
 const (
-	defaultOAuthClientID = "b1a00492-073a-47ea-816f-4c329264a828"
-	defaultOAuthScope    = "openid profile email offline_access grok-cli:access api:access conversations:read conversations:write workspaces:read workspaces:write"
-	defaultDeviceURL     = "https://auth.x.ai/oauth2/device/code"
-	defaultTokenURL      = "https://auth.x.ai/oauth2/token"
-	deviceClientSurface  = "ui"
+	defaultOAuthClientID  = "b1a00492-073a-47ea-816f-4c329264a828"
+	defaultOAuthScope     = "openid profile email offline_access grok-cli:access api:access conversations:read conversations:write workspaces:read workspaces:write"
+	defaultDeviceURL      = "https://auth.x.ai/oauth2/device/code"
+	defaultTokenURL       = "https://auth.x.ai/oauth2/token"
+	deviceClientSurface   = "ui"
+	maxOAuthResponseBytes = 1 << 20
 )
 
 var (
+	oauthErrorCodePattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$`)
+	oauthURLPattern           = regexp.MustCompile(`(?i)\b(?:https?|socks[45]?[ah]?)://[^\s"'<>]+`)
 	oauthBearerPattern        = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
 	oauthJWTPattern           = regexp.MustCompile(`[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`)
 	oauthSensitivePairPattern = regexp.MustCompile(`(?i)(access_token|refresh_token|id_token|token|authorization|cookie|secret|password|credential)=([^&\s"'<>]+)`)
@@ -87,6 +93,7 @@ func (c *oauthClient) refreshWithClientID(ctx context.Context, refreshToken, cli
 }
 
 type tokenPayload struct {
+	HTTPStatus          int
 	AccessToken         string
 	RefreshToken        string
 	ExpiresAt           time.Time
@@ -97,7 +104,7 @@ type tokenPayload struct {
 func (c *oauthClient) exchange(ctx context.Context, form url.Values, fallbackRefresh string, deviceFlow bool) (tokenPayload, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return tokenPayload{}, err
+		return tokenPayload{}, &provider.CredentialRefreshError{Stage: "create_request", Code: "oauth_request_error", Message: "Could not construct the OAuth token request", Cause: err}
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
@@ -106,15 +113,26 @@ func (c *oauthClient) exchange(ctx context.Context, form url.Values, fallbackRef
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return tokenPayload{}, err
+		if resp != nil { // net/http returns both when CheckRedirect rejects a redirect.
+			return tokenPayload{}, &provider.CredentialRefreshError{Stage: "follow_redirect", Status: resp.StatusCode, Code: "oauth_redirect_error", Message: "Could not follow the OAuth redirect", Cause: err}
+		}
+		return tokenPayload{}, oauthTransportFailure(err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return tokenPayload{}, err
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthResponseBytes+1))
+	if err != nil || len(body) > maxOAuthResponseBytes {
+		failure := &provider.CredentialRefreshError{Stage: "read_response", Status: resp.StatusCode, Code: "oauth_response_read_error", Message: "Could not read the complete OAuth response", Cause: err, RetryAfter: parseOAuthRetryAfter(resp.Header.Get("Retry-After"))}
+		var timeout net.Error
+		switch {
+		case errors.As(err, &timeout) && timeout.Timeout():
+			failure.Code, failure.Message = "oauth_timeout", "Timed out reading the OAuth response"
+		case len(body) > maxOAuthResponseBytes:
+			failure.Message = "OAuth response exceeded the size limit"
+		}
+		return tokenPayload{}, failure
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		oauthError := parseOAuthErrorResponse(body, resp.StatusCode)
+		oauthError := parseOAuthErrorResponse(body, resp.StatusCode, firstNonEmpty(fallbackRefresh, form.Get("device_code")))
 		switch oauthError.Code {
 		case "authorization_pending":
 			if deviceFlow {
@@ -130,7 +148,7 @@ func (c *oauthClient) exchange(ctx context.Context, form url.Values, fallbackRef
 			}
 		}
 		return tokenPayload{}, &provider.CredentialRefreshError{
-			Status: resp.StatusCode, Code: oauthError.Code, Message: oauthError.Message, Response: oauthError.Response,
+			Stage: "upstream_response", Status: resp.StatusCode, Code: oauthError.Code, Message: oauthError.Message, Response: oauthError.Response,
 			Permanent:  provider.IsPermanentCredentialRefreshErrorCode(oauthError.Code),
 			RetryAfter: parseOAuthRetryAfter(resp.Header.Get("Retry-After")),
 		}
@@ -142,16 +160,65 @@ func (c *oauthClient) exchange(ctx context.Context, form url.Values, fallbackRef
 		IDToken      string `json:"id_token"`
 	}
 	if err := json.Unmarshal(body, &value); err != nil {
-		return tokenPayload{}, fmt.Errorf("解析 xAI OAuth 响应: %w", err)
+		message := "OAuth response was not valid token JSON"
+		if strings.HasPrefix(http.DetectContentType(body), "text/html") {
+			message = "OAuth endpoint returned HTML instead of token JSON"
+		}
+		return tokenPayload{}, &provider.CredentialRefreshError{Stage: "decode_response", Status: resp.StatusCode, Code: "oauth_invalid_response", Message: message, Cause: err}
 	}
 	if value.AccessToken == "" {
-		return tokenPayload{}, &provider.CredentialRefreshError{Status: resp.StatusCode, Code: "missing_access_token", Message: "OAuth response did not contain access_token"}
+		return tokenPayload{}, &provider.CredentialRefreshError{Stage: "validate_response", Status: resp.StatusCode, Code: "missing_access_token", Message: "OAuth response did not contain access_token"}
 	}
 	if value.ExpiresIn <= 0 {
 		value.ExpiresIn = 3600
 	}
 	rotated := strings.TrimSpace(value.RefreshToken) != "" && strings.TrimSpace(value.RefreshToken) != strings.TrimSpace(fallbackRefresh)
-	return tokenPayload{AccessToken: value.AccessToken, RefreshToken: firstNonEmpty(value.RefreshToken, fallbackRefresh), ExpiresAt: time.Now().UTC().Add(time.Duration(value.ExpiresIn) * time.Second), IDToken: value.IDToken, RefreshTokenRotated: rotated}, nil
+	return tokenPayload{
+		HTTPStatus: resp.StatusCode, AccessToken: value.AccessToken, RefreshToken: firstNonEmpty(value.RefreshToken, fallbackRefresh),
+		ExpiresAt: time.Now().UTC().Add(time.Duration(value.ExpiresIn) * time.Second), IDToken: value.IDToken, RefreshTokenRotated: rotated,
+	}, nil
+}
+
+// Transport errors may contain a proxy URL, credentials or private addresses.
+// Only known operation names and fixed messages are safe for account diagnostics.
+func oauthTransportFailure(err error) *provider.CredentialRefreshError {
+	stage := neterror.TransportStage(err)
+	failure := &provider.CredentialRefreshError{Stage: stage, Cause: err}
+	var selection *egressSelectionError
+	if errors.As(err, &selection) {
+		failure.Stage, failure.Code, failure.Message = "select_egress", "oauth_egress_unavailable", "Could not select a Grok Build egress"
+		if errors.Is(err, context.DeadlineExceeded) {
+			failure.Code, failure.Message = "oauth_timeout", "Timed out selecting a Grok Build egress"
+		}
+		return failure
+	}
+	switch stage {
+	case "dns_lookup":
+		failure.Code, failure.Message = "oauth_dns_error", "DNS lookup failed for the OAuth request"
+	case "dial":
+		failure.Code, failure.Message = "oauth_connect_error", "Could not establish the OAuth connection"
+	case "proxyconnect", "socks connect":
+		failure.Stage, failure.Code, failure.Message = "proxy_connect", "oauth_proxy_error", "Could not establish the OAuth proxy connection"
+	case "tls_verification", "tls_handshake":
+		failure.Code, failure.Message = "oauth_tls_error", "Could not establish a verified TLS connection for OAuth"
+	case "response_header_timeout", "request_timeout", "network_timeout":
+		failure.Code, failure.Message = "oauth_timeout", "OAuth request timed out before response headers were received"
+	case "read", "write":
+		failure.Code, failure.Message = "oauth_transport_error", "OAuth connection failed before response headers were received"
+	case "request_canceled":
+		failure.Code, failure.Message = "oauth_canceled", "OAuth request was canceled"
+	default:
+		failure.Stage, failure.Code, failure.Message = "send_request", "oauth_transport_error", "OAuth request failed before response headers were received"
+	}
+	switch {
+	case errors.Is(err, syscall.ECONNREFUSED):
+		failure.Message = "OAuth connection was refused"
+	case errors.Is(err, syscall.ECONNRESET):
+		failure.Message = "OAuth connection was reset before response headers were received"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		failure.Message = "OAuth connection closed before response headers were received"
+	}
+	return failure
 }
 
 type oauthErrorDetails struct {
@@ -160,23 +227,29 @@ type oauthErrorDetails struct {
 	Response string
 }
 
-func parseOAuthErrorResponse(body []byte, status int) oauthErrorDetails {
+func parseOAuthErrorResponse(body []byte, status int, grantSecret string) oauthErrorDetails {
 	result := oauthErrorDetails{Code: "oauth_http_" + strconv.Itoa(status)}
 	var payload any
 	if json.Unmarshal(body, &payload) != nil {
-		redacted := redactOAuthDiagnosticText(string(body))
-		result.Message = normalizeOAuthErrorMessage(redacted, 512)
-		result.Response = normalizeOAuthErrorMessage(redacted, 4096)
+		// A partial JSON document or error page may contain credentials outside
+		// identifiable fields. Record its format and status, never its bytes.
+		result.Message = "OAuth endpoint returned a non-JSON error response"
+		if strings.HasPrefix(http.DetectContentType(body), "text/html") {
+			result.Message = "OAuth endpoint returned an HTML error page"
+		}
 		return result
 	}
 
-	result.Code = firstNonEmpty(
+	code := firstNonEmpty(
 		jsonStringAt(payload, "error"),
 		jsonStringAt(payload, "error", "code"),
 		jsonStringAt(payload, "error_code"),
 		jsonStringAt(payload, "code"),
-		result.Code,
 	)
+	publicCode := provider.IsPermanentCredentialRefreshErrorCode(code) || provider.IsCredentialRefreshConfigurationErrorCode(code)
+	if oauthErrorCodePattern.MatchString(code) && code != grantSecret && (publicCode || redactOAuthDiagnosticText(code, grantSecret) == code) {
+		result.Code = code
+	}
 	rootMessage, _ := payload.(string)
 	messages := []string{
 		rootMessage,
@@ -192,7 +265,7 @@ func parseOAuthErrorResponse(body []byte, status int) oauthErrorDetails {
 	}
 	seen := make(map[string]struct{}, len(messages))
 	for _, message := range messages {
-		message = normalizeOAuthErrorMessage(message, 512)
+		message = normalizeOAuthErrorMessage(redactOAuthDiagnosticText(message, grantSecret), 512)
 		if message == "" {
 			continue
 		}
@@ -205,7 +278,7 @@ func parseOAuthErrorResponse(body []byte, status int) oauthErrorDetails {
 		}
 		result.Message += message
 	}
-	redacted, err := json.Marshal(redactOAuthDiagnosticValue("", payload))
+	redacted, err := json.Marshal(redactOAuthDiagnosticValue("", payload, grantSecret))
 	if err == nil {
 		result.Response = truncateOAuthDiagnostic(string(redacted), 4096)
 	}
@@ -228,7 +301,7 @@ func jsonStringAt(value any, path ...string) string {
 	return text
 }
 
-func redactOAuthDiagnosticValue(key string, value any) any {
+func redactOAuthDiagnosticValue(key string, value any, grantSecret string) any {
 	if isSensitiveOAuthDiagnosticKey(key) {
 		return "[REDACTED]"
 	}
@@ -236,17 +309,18 @@ func redactOAuthDiagnosticValue(key string, value any) any {
 	case map[string]any:
 		result := make(map[string]any, len(typed))
 		for childKey, child := range typed {
-			result[childKey] = redactOAuthDiagnosticValue(childKey, child)
+			safeKey := redactOAuthDiagnosticText(childKey, grantSecret)
+			result[safeKey] = redactOAuthDiagnosticValue(childKey, child, grantSecret)
 		}
 		return result
 	case []any:
 		result := make([]any, len(typed))
 		for index, child := range typed {
-			result[index] = redactOAuthDiagnosticValue(key, child)
+			result[index] = redactOAuthDiagnosticValue(key, child, grantSecret)
 		}
 		return result
 	case string:
-		return redactOAuthDiagnosticText(typed)
+		return redactOAuthDiagnosticText(typed, grantSecret)
 	default:
 		return value
 	}
@@ -262,7 +336,11 @@ func isSensitiveOAuthDiagnosticKey(key string) bool {
 	return false
 }
 
-func redactOAuthDiagnosticText(value string) string {
+func redactOAuthDiagnosticText(value, grantSecret string) string {
+	if grantSecret != "" {
+		value = strings.ReplaceAll(value, grantSecret, "[REDACTED]")
+	}
+	value = oauthURLPattern.ReplaceAllString(value, "[REDACTED]")
 	value = oauthBearerPattern.ReplaceAllString(value, "Bearer [REDACTED]")
 	value = oauthJWTPattern.ReplaceAllString(value, "[REDACTED]")
 	value = oauthSensitivePairPattern.ReplaceAllString(value, "$1=[REDACTED]")

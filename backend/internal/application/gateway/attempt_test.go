@@ -150,6 +150,20 @@ func TestFailureAttemptRecorderClassifiesTransportErrorChain(t *testing.T) {
 	}
 }
 
+func TestCredentialRefreshAuditKeepsSafeDiagnosis(t *testing.T) {
+	cause := errors.New("socks5://proxy-user:proxy-password@private-proxy.invalid")
+	failure := &provider.CredentialRefreshError{Stage: "proxy_connect", Code: "oauth_proxy_error", Message: "Could not establish the OAuth proxy connection", Cause: cause}
+	recorder := newFailureAttemptRecorder(http.MethodPost, "/responses")
+	recorder.captureCredentialFailure(account.Credential{ID: 3}, time.Now(), true, fmt.Errorf("refresh: %w", failure))
+	stored := recorder.snapshot()
+	if len(stored) != 1 || len(stored[0].ErrorChain) != 2 || !strings.Contains(stored[0].ErrorChain[1].Message, "oauth_proxy_error") {
+		t.Fatalf("missing classified refresh error: %v", stored)
+	}
+	if strings.Contains(fmt.Sprint(stored), "private-proxy") || strings.Contains(fmt.Sprint(stored), "proxy-password") {
+		t.Fatal("credential audit recorded the private transport cause")
+	}
+}
+
 func TestFailureAttemptRecorderBoundsTotalBodyAndErrorChain(t *testing.T) {
 	recorder := newFailureAttemptRecorder(http.MethodPost, "/responses")
 	for index := 0; index < 5; index++ {

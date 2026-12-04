@@ -17,6 +17,12 @@ type egressTransport struct {
 	fallback http.RoundTripper
 }
 
+// Preserve the manager's original error while distinguishing selection from
+// failures in an already selected transport.
+type egressSelectionError struct{ error }
+
+func (e *egressSelectionError) Unwrap() error { return e.error }
+
 func (t *egressTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	affinity := infraegress.AccountFromContext(request.Context())
 	if affinity == "" {
@@ -24,7 +30,7 @@ func (t *egressTransport) RoundTrip(request *http.Request) (*http.Response, erro
 	}
 	lease, configured, err := t.manager.AcquireIfConfigured(request.Context(), domainegress.ScopeBuild, affinity)
 	if err != nil {
-		return nil, err
+		return nil, &egressSelectionError{err}
 	}
 	if !configured {
 		// When account-isolated pools are enabled, still go through the manager's
@@ -33,7 +39,7 @@ func (t *egressTransport) RoundTrip(request *http.Request) (*http.Response, erro
 		// HTTP_PROXY/HTTPS_PROXY behavior while partitioning the pool.
 		lease, configured, err = t.manager.AcquireBuildEnvironmentDirectIfIsolated(request.Context(), affinity)
 		if err != nil {
-			return nil, err
+			return nil, &egressSelectionError{err}
 		}
 		if !configured {
 			idleRequest := t.withStreamIdleContext(request)

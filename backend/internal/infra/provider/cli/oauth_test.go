@@ -1,21 +1,30 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
 	accountapp "github.com/chenyme/grok2api/backend/internal/application/account"
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/infra/persistence/relational"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"path/filepath"
-	"strings"
-	"testing"
-	"time"
 )
 
 func TestPrepareImportedCredentialRefreshesRTOnlySeed(t *testing.T) {
@@ -69,9 +78,9 @@ func TestPrepareImportedCredentialRefreshesRTOnlySeed(t *testing.T) {
 
 func TestCredentialRefreshCallsOAuthAndPersistsRotationEndToEnd(t *testing.T) {
 	ctx := context.Background()
-	requests := 0
+	const incompleteResponses = 6 // Exceed the threshold for unclassified auth rejections.
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		requests++
 		if err := request.ParseForm(); err != nil {
 			t.Errorf("parse form: %v", err)
 			writer.WriteHeader(http.StatusBadRequest)
@@ -83,6 +92,12 @@ func TestCredentialRefreshCallsOAuthAndPersistsRotationEndToEnd(t *testing.T) {
 			return
 		}
 		writer.Header().Set("Content-Type", "application/json")
+		if requests.Add(1) <= incompleteResponses {
+			writer.Header().Set("Content-Length", "256")
+			writer.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(writer, `{"error":"invalid_grant","refresh_token":"original-rt"`)
+			return
+		}
 		_, _ = io.WriteString(writer, `{"access_token":"fresh-access","refresh_token":"rotated-rt","expires_in":3600}`)
 	}))
 	t.Cleanup(server.Close)
@@ -113,13 +128,50 @@ func TestCredentialRefreshCallsOAuthAndPersistsRotationEndToEnd(t *testing.T) {
 	repository := relational.NewAccountRepository(database)
 	credential, _, err := repository.UpsertByIdentity(ctx, accountdomain.Credential{
 		Provider: accountdomain.ProviderBuild, AuthType: accountdomain.AuthTypeOAuth, Name: "oauth-e2e", SourceKey: "oauth-e2e", OIDCClientID: "custom-client",
-		EncryptedAccessToken: accessEncrypted, EncryptedRefreshToken: refreshEncrypted, ExpiresAt: time.Now().UTC().Add(time.Hour), Enabled: true, AuthStatus: accountdomain.AuthStatusActive,
+		EncryptedAccessToken: accessEncrypted, EncryptedRefreshToken: refreshEncrypted, ExpiresAt: time.Now().UTC().Add(-time.Hour), Enabled: true, AuthStatus: accountdomain.AuthStatusActive,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	service := accountapp.NewService(repository, nil, nil, nil, provider.NewRegistry(adapter), cipher, nil)
-	refreshed, err := service.EnsureCredential(ctx, credential, true)
+	var logs bytes.Buffer
+	service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
+	for i := 1; i <= incompleteResponses; i++ {
+		if _, err := service.RefreshToken(ctx, credential.ID); err == nil {
+			t.Fatalf("incomplete response %d reported success", i)
+		}
+	}
+	failed, err := repository.Get(ctx, credential.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.LastRefreshErrorStatus != 401 || failed.LastRefreshErrorCode != "oauth_response_read_error" || failed.RefreshFailureCount != incompleteResponses ||
+		failed.RefreshUnclassifiedAuthCount != 0 || failed.RefreshPermanent || failed.AuthStatus != accountdomain.AuthStatusActive || failed.RefreshDueAt == nil || !failed.RefreshDueAt.After(time.Now()) {
+		t.Fatalf("incomplete responses: status=%d code=%s failures=%d authFailures=%d authStatus=%s retryAt=%v", failed.LastRefreshErrorStatus, failed.LastRefreshErrorCode, failed.RefreshFailureCount, failed.RefreshUnclassifiedAuthCount, failed.AuthStatus, failed.RefreshDueAt)
+	}
+	if strings.Contains(logs.String()+failed.LastRefreshErrorMessage+failed.LastRefreshErrorResponse, "original-rt") {
+		t.Fatal("incomplete response leaked the refresh token")
+	}
+	decoder := json.NewDecoder(&logs)
+	failureLogs := 0
+	for decoder.More() {
+		var row map[string]any
+		if err := decoder.Decode(&row); err != nil {
+			t.Fatal(err)
+		}
+		if row["msg"] != "credential_refresh_failed" {
+			continue
+		}
+		failureLogs++
+		if row["failure_stage"] != "read_response" || row["http_status"] != float64(401) || row["error_code"] != "oauth_response_read_error" ||
+			row["account_id"] != float64(credential.ID) || row["egress_node_id"] != float64(credential.EgressNodeID) || row["requires_reauth"] != false {
+			t.Fatalf("unexpected refresh log: %v", row)
+		}
+	}
+	if failureLogs != incompleteResponses {
+		t.Fatalf("got %d refresh failure logs, want %d", failureLogs, incompleteResponses)
+	}
+	refreshed, err := service.EnsureCredential(ctx, failed, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,8 +183,9 @@ func TestCredentialRefreshCallsOAuthAndPersistsRotationEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if requests != 1 || storedAccess != "fresh-access" || storedRefresh != "rotated-rt" || refreshed.LastRefreshAt == nil {
-		t.Fatalf("requests=%d access=%q refresh=%q credential=%#v", requests, storedAccess, storedRefresh, refreshed)
+	if requests.Load() != incompleteResponses+1 || storedAccess != "fresh-access" || storedRefresh != "rotated-rt" || refreshed.LastRefreshAt == nil ||
+		refreshed.RefreshFailureCount != 0 || refreshed.LastRefreshErrorCode != "" || refreshed.LastRefreshErrorStatus != 0 {
+		t.Fatalf("renewed credential: requests=%d failures=%d code=%s status=%d", requests.Load(), refreshed.RefreshFailureCount, refreshed.LastRefreshErrorCode, refreshed.LastRefreshErrorStatus)
 	}
 }
 
@@ -202,6 +255,7 @@ func oauthResponse(status int, body string) *http.Response {
 }
 
 func TestOAuthRefreshClassifiesPermanentAndTransientFailures(t *testing.T) {
+	const refreshToken = "synthetic-opaque-grant"
 	tests := []struct {
 		name       string
 		status     int
@@ -225,7 +279,7 @@ func TestOAuthRefreshClassifiesPermanentAndTransientFailures(t *testing.T) {
 				if request.Header.Get("x-grok-client-version") != "" || request.Header.Get("x-grok-client-surface") != "" {
 					t.Fatalf("refresh request unexpectedly included device headers: %v", request.Header)
 				}
-				if request.FormValue("grant_type") != "refresh_token" || request.FormValue("refresh_token") != "refresh" {
+				if request.FormValue("grant_type") != "refresh_token" || request.FormValue("refresh_token") != refreshToken {
 					t.Fatalf("form = %#v", request.Form)
 				}
 				header := make(http.Header)
@@ -236,9 +290,9 @@ func TestOAuthRefreshClassifiesPermanentAndTransientFailures(t *testing.T) {
 			})}
 			client := newOAuthClient(httpClient, func() string { return "0.2.111" })
 			client.tokenURL = "https://auth.x.ai/oauth2/token"
-			_, err := client.refresh(context.Background(), "refresh")
+			_, err := client.refresh(context.Background(), refreshToken)
 			var refreshErr *provider.CredentialRefreshError
-			if !errors.As(err, &refreshErr) || refreshErr.Status != test.status || refreshErr.Permanent != test.permanent || refreshErr.Code != test.code || refreshErr.Message != test.message {
+			if !errors.As(err, &refreshErr) || refreshErr.Stage != "upstream_response" || refreshErr.Status != test.status || refreshErr.Permanent != test.permanent || refreshErr.Code != test.code || refreshErr.Message != test.message {
 				t.Fatalf("error = %#v", err)
 			}
 			if test.response != "" && !strings.Contains(refreshErr.Response, test.response) {
@@ -261,8 +315,74 @@ func TestOAuthRefreshTreatsMalformedSuccessAsRetryable(t *testing.T) {
 	client := newOAuthClient(httpClient, nil)
 	_, err := client.refresh(context.Background(), "refresh")
 	var refreshErr *provider.CredentialRefreshError
-	if !errors.As(err, &refreshErr) || refreshErr.Code != "missing_access_token" || refreshErr.Permanent {
+	if !errors.As(err, &refreshErr) || refreshErr.Stage != "validate_response" || refreshErr.Status != 200 || refreshErr.Code != "missing_access_token" || refreshErr.Permanent {
 		t.Fatalf("error = %#v", err)
+	}
+}
+
+func TestOAuthRefreshTransportDiagnostics(t *testing.T) {
+	cases := []struct {
+		name, stage, code string
+		cause             error
+	}{
+		{"selection", "select_egress", "oauth_egress_unavailable", &egressSelectionError{errors.New("secret-node")}},
+		{"dns", "dns_lookup", "oauth_dns_error", &net.DNSError{Name: "secret-host", Err: "not found"}},
+		{"tcp", "dial", "oauth_connect_error", &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}},
+		{"proxy", "proxy_connect", "oauth_proxy_error", &net.OpError{Op: "proxyconnect", Err: syscall.ECONNREFUSED}},
+		{"certificate", "tls_verification", "oauth_tls_error", x509.UnknownAuthorityError{}},
+		{"handshake", "tls_handshake", "oauth_tls_error", tls.RecordHeaderError{Msg: "secret-record"}},
+		{"deadline", "request_timeout", "oauth_timeout", context.DeadlineExceeded},
+		{"cancel", "request_canceled", "oauth_canceled", context.Canceled},
+		{"closed", "send_request", "oauth_transport_error", io.EOF},
+		{"unknown operation", "send_request", "oauth_transport_error", &net.OpError{Op: "secret-operation", Err: errors.New("secret-proxy")}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newOAuthClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, tc.cause
+			})}, nil)
+			client.tokenURL = "https://secret-user:secret-password@secret-host.invalid/token?private=secret-query"
+			_, err := client.refresh(context.Background(), "secret-grant")
+			var failure *provider.CredentialRefreshError
+			if !errors.As(err, &failure) || !errors.Is(err, tc.cause) || failure.Status != 0 || failure.Stage != tc.stage || failure.Code != tc.code || failure.Permanent {
+				t.Fatalf("unexpected diagnosis: %v", err)
+			}
+			if strings.Contains(failure.Stage+failure.Error()+failure.Response, "secret-") {
+				t.Fatal("transport details leaked into the diagnosis")
+			}
+		})
+	}
+}
+
+func TestOAuthRefreshResponseDiagnostics(t *testing.T) {
+	const grant = "secret-grant"
+	cases := []struct {
+		name, body, stage, code, message string
+		status                           int
+	}{
+		{"HTML", "<!DOCTYPE html><html>secret-page</html>", "decode_response", "oauth_invalid_response", "HTML", 200},
+		{"invalid JSON", `{"access_token":"secret-access"`, "decode_response", "oauth_invalid_response", "JSON", 200},
+		{"oversized", strings.Repeat("x", maxOAuthResponseBytes+1), "read_response", "oauth_response_read_error", "size limit", 401},
+		{"upstream HTML", "<html>secret-page</html>", "upstream_response", "oauth_http_403", "HTML", 403},
+		{"echo in free text", "failed secret-grant at http://secret-user:secret-password@secret-proxy.invalid", "upstream_response", "oauth_http_503", "non-JSON", 503},
+		{"partial error JSON", `{"access_token":"secret-access"`, "upstream_response", "oauth_http_503", "non-JSON", 503},
+		{"echo in JSON", `{"error":"invalid_grant","error_description":"secret-grant via http://secret-user:secret-password@secret-proxy.invalid","message":"Bearer secret-access","secret-grant":"secret-grant"}`, "upstream_response", "invalid_grant", "[REDACTED]", 401},
+		{"echo in error code", `{"error":"secret-grant"}`, "upstream_response", "oauth_http_400", "", 400},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newOAuthClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return oauthResponse(tc.status, tc.body), nil
+			})}, nil)
+			_, err := client.refresh(context.Background(), grant)
+			var failure *provider.CredentialRefreshError
+			if !errors.As(err, &failure) || failure.Status != tc.status || failure.Stage != tc.stage || failure.Code != tc.code || !strings.Contains(failure.Message, tc.message) {
+				t.Fatalf("unexpected diagnosis: %v", err)
+			}
+			if strings.Contains(failure.Error()+failure.Response, "secret-") {
+				t.Fatal("upstream content leaked into the diagnosis")
+			}
+		})
 	}
 }
 

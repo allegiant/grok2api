@@ -2,13 +2,9 @@ package gateway
 
 import (
 	"bytes"
-	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -448,6 +444,11 @@ func appendErrorFrames(frames *[]audit.ErrorFrame, err error) {
 		return
 	}
 	*frames = append(*frames, audit.ErrorFrame{Type: truncateDiagnosticText(reflect.TypeOf(err).String(), 256), Message: sanitizeDiagnosticText(err.Error(), 512)})
+	// A classified refresh error exposes a safe diagnosis. Its underlying
+	// cause is retained for errors.Is/As and can contain proxy credentials.
+	if refreshErr, ok := err.(*provider.CredentialRefreshError); ok && refreshErr.Stage != "" {
+		return
+	}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		for _, nested := range joined.Unwrap() {
 			appendErrorFrames(frames, nested)
@@ -551,37 +552,5 @@ func errorUpstreamURL(err error) string {
 }
 
 func transportStage(err error) string {
-	switch {
-	case neterrorpkg.IsResponseHeaderTimeout(err):
-		return "response_header_timeout"
-	case errors.Is(err, context.Canceled):
-		return "request_canceled"
-	case errors.Is(err, context.DeadlineExceeded):
-		return "request_timeout"
-	}
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
-		return "dns_lookup"
-	}
-	var certificateError *tls.CertificateVerificationError
-	if errors.As(err, &certificateError) {
-		return "tls_verification"
-	}
-	var unknownAuthority x509.UnknownAuthorityError
-	if errors.As(err, &unknownAuthority) {
-		return "tls_verification"
-	}
-	var recordHeaderError tls.RecordHeaderError
-	if errors.As(err, &recordHeaderError) {
-		return "tls_handshake"
-	}
-	var networkError net.Error
-	if errors.As(err, &networkError) && networkError.Timeout() {
-		return "network_timeout"
-	}
-	var operationError *net.OpError
-	if errors.As(err, &operationError) && operationError.Op != "" {
-		return operationError.Op
-	}
-	return "transport"
+	return neterrorpkg.TransportStage(err)
 }

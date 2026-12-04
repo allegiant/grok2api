@@ -2727,7 +2727,11 @@ func (s *Service) recordCredentialRefreshFailure(ctx context.Context, credential
 	}); err != nil {
 		s.logger.Warn("credential_refresh_state_write_failed", "account_id", credential.ID, "error", err)
 	}
-	s.logger.Warn("credential_refresh_failed",
+	logger := s.logger
+	if typed != nil && typed.Stage != "" {
+		logger = logger.With("failure_stage", typed.Stage)
+	}
+	logger.Warn("credential_refresh_failed",
 		"account_id", credential.ID,
 		"provider", credential.Provider,
 		"http_status", errorStatus,

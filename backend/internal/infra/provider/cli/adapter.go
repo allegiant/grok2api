@@ -1035,10 +1035,10 @@ func (a *Adapter) RefreshCredential(ctx context.Context, credential account.Cred
 		// Decryption failures are usually temporary or mismatched local encryption keys and are recoverable;
 		// do not mark them permanent, or manual/batch refresh will never retry after the key is fixed.
 		// True permanent OAuth failures such as invalid_grant are returned by oauth.refresh with Permanent=true.
-		return provider.RefreshedCredential{}, &provider.CredentialRefreshError{Code: "credential_decrypt_failed", Message: "Stored refresh credential could not be decrypted", Permanent: false, Cause: err}
+		return provider.RefreshedCredential{}, &provider.CredentialRefreshError{Stage: "load_credential", Code: "credential_decrypt_failed", Message: "Stored refresh credential could not be decrypted", Cause: err}
 	}
 	if strings.TrimSpace(refreshToken) == "" {
-		return provider.RefreshedCredential{}, &provider.CredentialRefreshError{Code: "missing_refresh_token", Message: "Refresh token is missing", Permanent: true}
+		return provider.RefreshedCredential{}, &provider.CredentialRefreshError{Stage: "load_credential", Code: "missing_refresh_token", Message: "Refresh token is missing", Permanent: true}
 	}
 	refreshCtx := infraegress.WithCredential(ctx, credential)
 	tokens, err := a.oauth.refreshWithClientID(refreshCtx, refreshToken, credential.OIDCClientID)
@@ -1047,11 +1047,11 @@ func (a *Adapter) RefreshCredential(ctx context.Context, credential account.Cred
 	}
 	accessEncrypted, err := a.cipher.Encrypt(tokens.AccessToken)
 	if err != nil {
-		return provider.RefreshedCredential{}, err
+		return provider.RefreshedCredential{}, &provider.CredentialRefreshError{Stage: "encrypt_credential", Status: tokens.HTTPStatus, Code: "credential_encrypt_failed", Message: "Could not encrypt the renewed access token", Cause: err}
 	}
 	refreshEncrypted, err := a.cipher.Encrypt(tokens.RefreshToken)
 	if err != nil {
-		return provider.RefreshedCredential{}, err
+		return provider.RefreshedCredential{}, &provider.CredentialRefreshError{Stage: "encrypt_credential", Status: tokens.HTTPStatus, Code: "credential_encrypt_failed", Message: "Could not encrypt the renewed refresh token", Cause: err}
 	}
 	return provider.RefreshedCredential{EncryptedAccessToken: accessEncrypted, EncryptedRefreshToken: refreshEncrypted, ExpiresAt: tokens.ExpiresAt, RefreshTokenRotated: tokens.RefreshTokenRotated}, nil
 }
