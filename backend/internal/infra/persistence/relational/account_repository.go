@@ -2228,6 +2228,67 @@ func (r *AccountRepository) MarkBuildAPIFallback(ctx context.Context, id uint64,
 	return nil
 }
 
+// ClearCooldowns resets failure count and cooldown for one provider pool.
+// Each account keeps a durable quality marker when last_error already holds one.
+func (r *AccountRepository) ClearCooldowns(ctx context.Context, providerValue account.Provider, ids []uint64) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	if !providerValue.IsValid() {
+		return 0, repository.ErrAccountPoolMismatch
+	}
+	var clearedUntil *time.Time
+	preservedError := gorm.Expr(
+		"CASE WHEN last_error IN (?, ?) THEN last_error ELSE '' END",
+		account.LastErrorMissingThinking, account.LastErrorMissingThinkingDisabled,
+	)
+	type clearedHealth struct {
+		id     uint64
+		marker string
+	}
+	cleared := make([]clearedHealth, 0, len(ids))
+	var updated int64
+	err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(ids); start += accountUpdateBatchSize {
+			end := min(start+accountUpdateBatchSize, len(ids))
+			var rows []accountModel
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "provider", "last_error").Where("id IN ?", ids[start:end]).Order("id ASC").Find(&rows).Error; err != nil {
+				return err
+			}
+			if len(rows) != end-start {
+				return repository.ErrAccountPoolMismatch
+			}
+			for _, row := range rows {
+				if account.Provider(row.Provider) != providerValue {
+					return repository.ErrAccountPoolMismatch
+				}
+				cleared = append(cleared, clearedHealth{id: row.ID, marker: account.NormalizeHealthMarker(row.LastError)})
+			}
+		}
+		for start := 0; start < len(ids); start += accountUpdateBatchSize {
+			end := min(start+accountUpdateBatchSize, len(ids))
+			result := tx.Model(&accountModel{}).Where("provider = ? AND id IN ?", providerValue, ids[start:end]).Updates(map[string]any{
+				"failure_count": 0, "cooldown_until": clearedUntil, "last_error": preservedError,
+			})
+			if result.Error != nil {
+				return result.Error
+			}
+			updated += result.RowsAffected
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	for _, row := range cleared {
+		r.notifyInvalidation(ctx, repository.InvalidationEvent{
+			Kind: repository.InvalidationAccountHealthChanged, Provider: providerValue, AccountID: row.id,
+			HealthMarker: row.marker,
+		})
+	}
+	return updated, nil
+}
+
 func (r *AccountRepository) UpdateHealth(ctx context.Context, id uint64, provider account.Provider, failureCount int, cooldownUntil *time.Time, lastError string, success bool) error {
 	if id == 0 || !provider.IsValid() {
 		return repository.ErrNotFound

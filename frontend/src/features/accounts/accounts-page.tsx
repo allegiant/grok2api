@@ -38,6 +38,7 @@ import {
   acceptWebAccountTerms,
   cleanupAccounts,
   clearAccountCooldown,
+  clearAccountsCooldown,
   deleteAccount,
   deleteAccounts,
   previewAccountDeletion,
@@ -514,6 +515,16 @@ export function AccountsPage() {
     onSuccess: () => {
       invalidateAccountData();
       toast.success(t("accounts.cooldownCleared"));
+    },
+    onError: showError,
+  });
+
+  const batchClearCooldownMutation = useMutation({
+    mutationFn: () => clearAccountsCooldown([...selected], provider),
+    onSuccess: (result) => {
+      clearSelection();
+      invalidateAccountData();
+      toast.success(t("accounts.batchCooldownCleared", result));
     },
     onError: showError,
   });
@@ -1266,6 +1277,7 @@ export function AccountsPage() {
     || webConsoleSyncMutation.isPending
     || importMutation.isPending
     || batchUpdateMutation.isPending
+    || batchClearCooldownMutation.isPending
     || batchConcurrencyMutation.isPending
     || batchBillingMutation.isPending
     || detectMutation.isPending
@@ -1427,6 +1439,7 @@ export function AccountsPage() {
                 <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={openSelectedExport}><Download />{t("accounts.exportAuth")}</Button>
                 <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => batchUpdateMutation.mutate(true)}>{t("common.enable")}</Button>
                 <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => batchUpdateMutation.mutate(false)}>{t("common.disable")}</Button>
+                <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => batchClearCooldownMutation.mutate()}><TimerOff />{t("accounts.batchClearCooldown")}</Button>
                 <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => {
                   setBatchMaxConcurrent("1");
                   setBatchConcurrencyOpen(true);

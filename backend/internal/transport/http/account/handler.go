@@ -160,6 +160,7 @@ func (h *Handler) Register(router *gin.RouterGroup) {
 	router.POST("/accounts/batch/reset-quota", h.batchResetQuota)
 	router.POST("/accounts/batch/refresh-quotas", h.batchRefreshQuotas)
 	router.POST("/accounts/batch/refresh-tokens", h.batchRefreshTokens)
+	router.POST("/accounts/batch/clear-cooldown", h.batchClearCooldown)
 	router.POST("/accounts/detect", h.detectBuildAccounts)
 	router.PATCH("/accounts/batch", h.batchUpdate)
 	router.POST("/accounts/deletion-preview", h.previewDeletion)
@@ -735,6 +736,28 @@ func (h *Handler) batchRefreshQuotas(c *gin.Context) {
 		return
 	}
 	response.Success(c, http.StatusOK, gin.H{"succeeded": succeeded, "failed": failed})
+}
+
+func (h *Handler) batchClearCooldown(c *gin.Context) {
+	var request batchDeleteRequest
+	if c.ShouldBindJSON(&request) != nil {
+		response.Error(c, http.StatusBadRequest, "invalidRequest", "请求参数无效")
+		return
+	}
+	ids, err := parseIDs(request.IDs)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "invalidId", err.Error())
+		return
+	}
+	if !h.validateProviderIDs(c, ids, request.Provider) {
+		return
+	}
+	cleared, err := h.service.BatchClearCooldown(c.Request.Context(), accountdomain.Provider(request.Provider), ids)
+	if err != nil {
+		h.writeServiceError(c, "accountBatchClearCooldownFailed", err, http.StatusInternalServerError, "批量解除账号冷却失败")
+		return
+	}
+	response.Success(c, http.StatusOK, gin.H{"cleared": cleared})
 }
 
 func (h *Handler) batchRefreshTokens(c *gin.Context) {

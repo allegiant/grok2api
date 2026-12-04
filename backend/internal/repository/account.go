@@ -151,6 +151,9 @@ type AccountRepository interface {
 	UpdateCredentialRefreshFailure(ctx context.Context, id uint64, failure CredentialRefreshFailure) error
 	UpdateObservedModel(ctx context.Context, id uint64, model string, observedAt time.Time) error
 	UpdateHealth(ctx context.Context, id uint64, provider account.Provider, failureCount int, cooldownUntil *time.Time, lastError string, success bool) error
+	// ClearCooldowns resets request-path health for one provider's accounts.
+	// Durable quality markers such as missing_thinking stay on each row.
+	ClearCooldowns(ctx context.Context, provider account.Provider, ids []uint64) (int64, error)
 	// TouchLastUsed persists request activity without changing routing health or
 	// invalidating candidate snapshots.
 	TouchLastUsed(ctx context.Context, id uint64, usedAt time.Time) error

@@ -1323,6 +1323,7 @@ const resources = {
         accountBatchDeleteFailed: "批量删除账号失败",
         accountCleanupFailed: "清理账号失败",
         accountBatchUpdateFailed: "批量更新账号失败",
+        accountBatchClearCooldownFailed: "批量解除账号冷却失败",
         accountExportFailed: "导出账号失败",
         accountExportLimitExceeded: "账号超过 10000 个，无法单次导出",
         accountImportFileTooLarge: "账号凭据文件总大小超过 30 MiB",
@@ -2037,6 +2038,7 @@ const resources = {
         accountBatchDeleteFailed: "Failed to delete accounts",
         accountCleanupFailed: "Failed to clean up accounts",
         accountBatchUpdateFailed: "Failed to update accounts",
+        accountBatchClearCooldownFailed: "Failed to clear account cooldowns",
         accountExportFailed: "Failed to export accounts",
         accountExportLimitExceeded: "More than 10,000 accounts cannot be exported at once",
         accountImportFileTooLarge: "The total account credential file size exceeds 30 MiB",
@@ -2302,6 +2304,8 @@ Object.assign(resources["zh-CN"].translation.settings.egress as unknown as Recor
 
 Object.assign(resources["zh-CN"].translation.accounts as unknown as Record<string, string>, {
   clearCooldown: "解除冷却",
+  batchClearCooldown: "解除冷却",
+  batchCooldownCleared: "已解除 {{cleared}} 个账号的冷却",
   cooldownCleared: "账号冷却已清除，可重新调度",
   enabledDoesNotClearCooldown: "已开关账号，但冷却状态未变。请用「解除冷却」清除 cooldownUntil。",
   importAuth: "导入账号或 RT 文件", quickImportRT: "快速导入 RT",
@@ -2317,6 +2321,8 @@ Object.assign(resources["zh-CN"].translation.accounts as unknown as Record<strin
 
 Object.assign(resources.en.translation.accounts as unknown as Record<string, string>, {
   clearCooldown: "Clear cooldown",
+  batchClearCooldown: "Clear cooldown",
+  batchCooldownCleared: "Cleared cooldown for {{cleared}} accounts",
   cooldownCleared: "Account cooldown cleared; the account can be scheduled again",
   enabledDoesNotClearCooldown: "Enabled state changed, but cooldown is unchanged. Use Clear cooldown to reset cooldownUntil.",
   importAuth: "Import accounts or RTs", quickImportRT: "Quick import RTs",

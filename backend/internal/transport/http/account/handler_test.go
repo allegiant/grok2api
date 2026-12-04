@@ -342,6 +342,104 @@ func TestClearCooldownResetsHealthAndSelectorCache(t *testing.T) {
 	}
 }
 
+func TestBatchClearCooldownResetsSelectedAccounts(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "batch-clear-cooldown.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	repo := relational.NewAccountRepository(database)
+	selector := gatewayapp.NewSelector(repo, memory.NewConcurrencyLimiter(), memory.NewStickyStore(), nil, time.Hour, time.Second, time.Minute)
+	repo.SetInvalidationObserver(func(_ context.Context, event repository.InvalidationEvent) {
+		selector.ApplyInvalidation(event)
+	})
+	until := time.Now().UTC().Add(24 * time.Hour)
+	create := func(name, providerSource string, providerValue accountdomain.Provider, lastError string) accountdomain.Credential {
+		t.Helper()
+		created, _, err := repo.UpsertByIdentity(ctx, accountdomain.Credential{
+			Provider: providerValue, Name: name, SourceKey: providerSource,
+			EncryptedAccessToken: "token", Enabled: true, AuthStatus: accountdomain.AuthStatusActive,
+			Priority: 100, MaxConcurrent: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.UpdateHealth(ctx, created.ID, created.Provider, 3, &until, lastError, false); err != nil {
+			t.Fatal(err)
+		}
+		if providerValue == accountdomain.ProviderBuild {
+			if err := repo.SaveBilling(ctx, accountdomain.Billing{
+				AccountID: created.ID, PlanCode: "pro", PlanName: "Pro", MonthlyLimit: 100, Used: 25, SyncedAt: time.Now().UTC(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return created
+	}
+	thinking := create("thinking", "thinking", accountdomain.ProviderBuild, accountdomain.LastErrorMissingThinking)
+	transient := create("transient", "transient", accountdomain.ProviderBuild, "upstream status 504")
+	otherPool := create("web", "web-cooled", accountdomain.ProviderWeb, "upstream status 504")
+	handler := NewHandler(accountapp.NewService(repo, relational.NewAuditRepository(database), nil, nil, nil, nil, nil), nil)
+
+	recorder := httptest.NewRecorder()
+	ginContext, _ := gin.CreateTestContext(recorder)
+	body := `{"provider":"grok_build","ids":["` + strconv.FormatUint(thinking.ID, 10) + `","` + strconv.FormatUint(transient.ID, 10) + `"]}`
+	ginContext.Request = httptest.NewRequest("POST", "/api/admin/v1/accounts/batch/clear-cooldown", strings.NewReader(body))
+	ginContext.Request.Header.Set("Content-Type", "application/json")
+	handler.batchClearCooldown(ginContext)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"cleared":2`) {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	excluded := map[uint64]bool{}
+	for _, id := range []uint64{thinking.ID, transient.ID} {
+		lease, err := selector.Acquire(ctx, accountdomain.ProviderBuild, 0, "grok-test", "", "", excluded, false)
+		if err != nil {
+			t.Fatalf("account %d remained unavailable: %v", id, err)
+		}
+		if lease.Credential.ID != thinking.ID && lease.Credential.ID != transient.ID {
+			t.Fatalf("leased unexpected account %d", lease.Credential.ID)
+		}
+		excluded[lease.Credential.ID] = true
+		lease.Release()
+	}
+	storedThinking, err := repo.Get(ctx, thinking.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedThinking.LastError != accountdomain.LastErrorMissingThinking || storedThinking.CooldownUntil != nil {
+		t.Fatalf("thinking health = cooldown=%v last=%q", storedThinking.CooldownUntil, storedThinking.LastError)
+	}
+	storedTransient, err := repo.Get(ctx, transient.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedTransient.LastError != "" || storedTransient.FailureCount != 0 || storedTransient.CooldownUntil != nil {
+		t.Fatalf("transient health = failure=%d cooldown=%v last=%q", storedTransient.FailureCount, storedTransient.CooldownUntil, storedTransient.LastError)
+	}
+
+	mismatch := httptest.NewRecorder()
+	mismatchCtx, _ := gin.CreateTestContext(mismatch)
+	mismatchBody := `{"provider":"grok_build","ids":["` + strconv.FormatUint(otherPool.ID, 10) + `"]}`
+	mismatchCtx.Request = httptest.NewRequest("POST", "/api/admin/v1/accounts/batch/clear-cooldown", strings.NewReader(mismatchBody))
+	mismatchCtx.Request.Header.Set("Content-Type", "application/json")
+	handler.batchClearCooldown(mismatchCtx)
+	if mismatch.Code != http.StatusConflict {
+		t.Fatalf("mismatch status = %d, body = %s", mismatch.Code, mismatch.Body.String())
+	}
+	storedWeb, err := repo.Get(ctx, otherPool.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedWeb.CooldownUntil == nil || storedWeb.FailureCount != 3 {
+		t.Fatalf("other pool was cleared: failure=%d cooldown=%v", storedWeb.FailureCount, storedWeb.CooldownUntil)
+	}
+}
+
 func TestUpdateCooldownWarningRequiresEnabledChange(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx := context.Background()

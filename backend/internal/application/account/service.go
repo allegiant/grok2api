@@ -2303,6 +2303,25 @@ func (s *Service) Update(ctx context.Context, id uint64, input UpdateInput) (Vie
 	return view, nil
 }
 
+// BatchClearCooldown resets request-path health for the selected accounts in
+// one provider pool. Durable quality markers stay on each account.
+func (s *Service) BatchClearCooldown(ctx context.Context, providerValue accountdomain.Provider, ids []uint64) (int64, error) {
+	ids, err := normalizeIDs(ids, maxBatchUpdateAccounts)
+	if err != nil {
+		return 0, err
+	}
+	if !providerValue.IsValid() {
+		return 0, invalidInput("账号来源无效")
+	}
+	// Lock overlapping selections in the same order across database batches.
+	slices.Sort(ids)
+	cleared, err := s.accounts.ClearCooldowns(ctx, providerValue, ids)
+	if err != nil {
+		return 0, mapRepositoryError(err)
+	}
+	return cleared, nil
+}
+
 // ClearCooldown resets request-path health so a cooled account can be
 // scheduled again. UpdateHealth publishes InvalidationAccountHealthChanged,
 // which overwrites the selector memory overlay (runtimeStore=memory).
