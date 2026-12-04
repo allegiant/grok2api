@@ -1763,6 +1763,12 @@ attemptLoop:
 	record.ErrorCode = "upstream_unavailable"
 	var selectionFailure *SelectionUnavailableError
 	if errors.As(lastErr, &selectionFailure) {
+		// Omit empty internal polls. Keep quota and cooldown decisions visible
+		// in the audit log so operators can see why a probe was deferred.
+		noAccount := selectionFailure.Reason == SelectionNoAccounts || selectionFailure.Reason == SelectionPinnedUnavailable
+		if noAccount && len(excluded) == 0 && infraegress.QualityProbeFromContext(ctx) {
+			return nil, fmt.Errorf("%w: %w", ErrNoAvailableAccount, lastErr)
+		}
 		record.StatusCode = selectionFailure.HTTPStatus()
 		record.ErrorCode = selectionFailure.Code()
 		if selectionFailure.AccountID != 0 {

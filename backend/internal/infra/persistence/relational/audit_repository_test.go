@@ -496,6 +496,40 @@ func TestAuditRepositorySummaryAppliesRangeAndGroupsPricingTier(t *testing.T) {
 	}
 }
 
+func TestAuditRepositorySummaryOmitsQualityDegradedUsage(t *testing.T) {
+	ctx := context.Background()
+	database, err := OpenSQLite(ctx, filepath.Join(t.TempDir(), "audit-quality-summary.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	repository := NewAuditRepository(database)
+	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
+	values := []audit.Record{
+		{RequestID: "delivered", ClientKeyID: 1, ModelRouteID: 1, ModelPublicID: "grok-4.7", StatusCode: 200, Streaming: true, InputTokens: 100, CachedInputTokens: 80, OutputTokens: 20, ReasoningTokens: 5, TotalTokens: 120, EstimatedCostInUSDTicks: 10, PricingModel: "grok-4.7", DurationMS: 100, CreatedAt: now.Add(-time.Hour)},
+		{RequestID: "withheld", ClientKeyID: 1, ModelRouteID: 1, ModelPublicID: "grok-4.7", StatusCode: 200, Streaming: true, ErrorCode: audit.ErrorQualityDegraded, InputTokens: 900, OutputTokens: 40, TotalTokens: 940, DurationMS: 50, CreatedAt: now.Add(-30 * time.Minute)},
+	}
+	if err := repository.CreateBatch(ctx, values); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := repository.Summarize(ctx, repositorypkg.AuditSummaryQuery{Start: now.Add(-24 * time.Hour), End: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Requests != 2 || summary.SuccessfulRequests != 1 || summary.FailedRequests != 1 {
+		t.Fatalf("request counts = %#v", summary)
+	}
+	if summary.InputTokens != 100 || summary.CachedInputTokens != 80 || summary.OutputTokens != 20 || summary.ReasoningTokens != 5 || summary.TotalTokens != 120 {
+		t.Fatalf("usage = %#v", summary)
+	}
+	if summary.DurationMS != 150 || summary.PricedRequests != 1 || summary.UnpricedRequests != 1 || summary.PricedTokens != 120 || summary.UnpricedTokens != 0 {
+		t.Fatalf("duration and pricing = %#v", summary)
+	}
+}
+
 func TestAuditRepositoryStreamFailureKeepsHTTPStatusAndFiltersAsOther(t *testing.T) {
 	ctx := context.Background()
 	database, err := OpenSQLite(ctx, filepath.Join(t.TempDir(), "audit-stream-failure.db"))

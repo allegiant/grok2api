@@ -17,14 +17,14 @@ type DashboardRepository struct{ db *Database }
 
 func NewDashboardRepository(db *Database) *DashboardRepository { return &DashboardRepository{db: db} }
 
-const dashboardUsageAggregateSelect = `
+var dashboardUsageAggregateSelect = `
 	COUNT(*) AS requests,
 	` + auditSuccessAggregate + ` AS successful_requests,
-	COALESCE(SUM(input_tokens), 0) AS input_tokens,
-	COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
-	COALESCE(SUM(output_tokens), 0) AS output_tokens,
-	COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
-	COALESCE(SUM(total_tokens), 0) AS tokens,
+	` + auditCountedUsageSum("input_tokens") + ` AS input_tokens,
+	` + auditCountedUsageSum("cached_input_tokens") + ` AS cached_input_tokens,
+	` + auditCountedUsageSum("output_tokens") + ` AS output_tokens,
+	` + auditCountedUsageSum("reasoning_tokens") + ` AS reasoning_tokens,
+	` + auditCountedUsageSum("total_tokens") + ` AS tokens,
 	COALESCE(SUM(CASE WHEN cost_in_usd_ticks > 0 THEN cost_in_usd_ticks ELSE estimated_cost_in_usd_ticks END), 0) AS billed_cost_usd_ticks,
 	COUNT(first_token_ms) AS first_token_samples,
 	COALESCE(SUM(first_token_ms), 0) AS first_token_total_ms,
@@ -110,7 +110,7 @@ func (r *DashboardRepository) Snapshot(ctx context.Context, window repository.Da
 			BilledCostUSDTicks int64
 		}
 		if err := tx.Model(&requestAuditModel{}).
-			Select(bucketExpression+" AS bucket_index, COUNT(*) AS requests, COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens, COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens, COALESCE(SUM(total_tokens), 0) AS tokens, COALESCE(SUM(CASE WHEN cost_in_usd_ticks > 0 THEN cost_in_usd_ticks ELSE estimated_cost_in_usd_ticks END), 0) AS billed_cost_usd_ticks", bucketArgs...).
+			Select(bucketExpression+" AS bucket_index, COUNT(*) AS requests, "+auditCountedUsageSum("input_tokens")+" AS input_tokens, "+auditCountedUsageSum("cached_input_tokens")+" AS cached_input_tokens, "+auditCountedUsageSum("output_tokens")+" AS output_tokens, "+auditCountedUsageSum("reasoning_tokens")+" AS reasoning_tokens, "+auditCountedUsageSum("total_tokens")+" AS tokens, COALESCE(SUM(CASE WHEN cost_in_usd_ticks > 0 THEN cost_in_usd_ticks ELSE estimated_cost_in_usd_ticks END), 0) AS billed_cost_usd_ticks", bucketArgs...).
 			Where("created_at >= ? AND created_at < ?", start, end).
 			Group("bucket_index").
 			Order("bucket_index ASC").
@@ -146,7 +146,7 @@ func (r *DashboardRepository) Snapshot(ctx context.Context, window repository.Da
 			Tokens             int64
 		}
 		if err := tx.Model(&requestAuditModel{}).
-			Select("provider, COUNT(*) AS requests, "+auditSuccessAggregate+" AS successful_requests, COALESCE(SUM(total_tokens), 0) AS tokens").
+			Select("provider, COUNT(*) AS requests, "+auditSuccessAggregate+" AS successful_requests, "+auditCountedUsageSum("total_tokens")+" AS tokens").
 			Where("created_at >= ? AND created_at < ?", start, end).
 			Group("provider").
 			Order("requests DESC, provider ASC").
@@ -170,7 +170,7 @@ func (r *DashboardRepository) Snapshot(ctx context.Context, window repository.Da
 			BilledCostUSDTicks int64
 		}
 		if err := tx.Model(&requestAuditModel{}).
-			Select(modelExpression+" AS model, COUNT(*) AS requests, COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens, COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens, COALESCE(SUM(total_tokens), 0) AS tokens, COALESCE(SUM(CASE WHEN cost_in_usd_ticks > 0 THEN cost_in_usd_ticks ELSE estimated_cost_in_usd_ticks END), 0) AS billed_cost_usd_ticks").
+			Select(modelExpression+" AS model, COUNT(*) AS requests, "+auditCountedUsageSum("input_tokens")+" AS input_tokens, "+auditCountedUsageSum("cached_input_tokens")+" AS cached_input_tokens, "+auditCountedUsageSum("output_tokens")+" AS output_tokens, "+auditCountedUsageSum("reasoning_tokens")+" AS reasoning_tokens, "+auditCountedUsageSum("total_tokens")+" AS tokens, COALESCE(SUM(CASE WHEN cost_in_usd_ticks > 0 THEN cost_in_usd_ticks ELSE estimated_cost_in_usd_ticks END), 0) AS billed_cost_usd_ticks").
 			Where("created_at >= ? AND created_at < ?", start, end).
 			Group(modelExpression).
 			Order("billed_cost_usd_ticks DESC, requests DESC, tokens DESC, model ASC").

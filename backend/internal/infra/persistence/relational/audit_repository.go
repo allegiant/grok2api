@@ -31,7 +31,14 @@ const (
 	auditPurgeBatchSize    = 1000
 	auditSuccessPredicate  = "status_code >= 200 AND status_code < 300 AND (error_code IS NULL OR error_code = '')"
 	auditSuccessAggregate  = "COALESCE(SUM(CASE WHEN " + auditSuccessPredicate + " THEN 1 ELSE 0 END), 0)"
+	// quality_degraded 是被丢弃的内部重试，用量不完整且缓存恒为 0。
+	// 请求次数仍计入，用量合计排除这些行。
+	auditCountedUsagePredicate = "COALESCE(error_code, '') <> '" + audit.ErrorQualityDegraded + "'"
 )
+
+func auditCountedUsageSum(column string) string {
+	return "COALESCE(SUM(CASE WHEN " + auditCountedUsagePredicate + " THEN " + column + " ELSE 0 END), 0)"
+}
 
 var errAuditBatchRequiresFallback = errors.New("audit batch requires idempotent fallback")
 
@@ -686,17 +693,17 @@ func (r *AuditRepository) Summarize(ctx context.Context, input repository.AuditS
 	if err := query.Select(`
 		COUNT(*) AS requests,
 		` + auditSuccessAggregate + ` AS successful_requests,
-		COALESCE(SUM(input_tokens), 0) AS input_tokens,
-		COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
-		COALESCE(SUM(output_tokens), 0) AS output_tokens,
-		COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
-		COALESCE(SUM(total_tokens), 0) AS total_tokens,
+		` + auditCountedUsageSum("input_tokens") + ` AS input_tokens,
+		` + auditCountedUsageSum("cached_input_tokens") + ` AS cached_input_tokens,
+		` + auditCountedUsageSum("output_tokens") + ` AS output_tokens,
+		` + auditCountedUsageSum("reasoning_tokens") + ` AS reasoning_tokens,
+		` + auditCountedUsageSum("total_tokens") + ` AS total_tokens,
 		COALESCE(SUM(duration_ms), 0) AS duration_ms,
 		COALESCE(SUM(estimated_cost_in_usd_ticks), 0) AS estimated_cost_in_usd_ticks,
 		COALESCE(SUM(CASE WHEN COALESCE(pricing_model, '') <> '' THEN 1 ELSE 0 END), 0) AS priced_requests,
 		COALESCE(SUM(CASE WHEN COALESCE(pricing_model, '') = '' THEN 1 ELSE 0 END), 0) AS unpriced_requests,
-		COALESCE(SUM(CASE WHEN COALESCE(pricing_model, '') <> '' THEN total_tokens ELSE 0 END), 0) AS priced_tokens,
-		COALESCE(SUM(CASE WHEN COALESCE(pricing_model, '') = '' THEN total_tokens ELSE 0 END), 0) AS unpriced_tokens`).Scan(&aggregate).Error; err != nil {
+		` + auditCountedUsageSum("CASE WHEN COALESCE(pricing_model, '') <> '' THEN total_tokens ELSE 0 END") + ` AS priced_tokens,
+		` + auditCountedUsageSum("CASE WHEN COALESCE(pricing_model, '') = '' THEN total_tokens ELSE 0 END") + ` AS unpriced_tokens`).Scan(&aggregate).Error; err != nil {
 		return audit.Summary{}, err
 	}
 	result := audit.Summary{

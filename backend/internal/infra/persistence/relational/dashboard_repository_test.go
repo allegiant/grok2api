@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/repository"
 )
 
@@ -230,6 +231,47 @@ func TestDashboardRepositoryUsesFullDurationOnlyWithReasoningEvidence(t *testing
 	}
 	if snapshot.Usage.ThroughputTokens != 3591 || snapshot.Usage.GenerationTotalMS != 19827+2000+100 {
 		t.Fatalf("short-tail generation window = %#v", snapshot.Usage)
+	}
+}
+
+func TestDashboardRepositoryOmitsQualityDegradedUsage(t *testing.T) {
+	ctx := context.Background()
+	database, err := OpenSQLite(ctx, filepath.Join(t.TempDir(), "dashboard-quality.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
+	rows := []requestAuditModel{
+		{RequestID: "delivered", ClientKeyID: 1, ModelRouteID: 1, ModelPublicID: "grok-4.7", Provider: "grok_build", Operation: "responses", UsageSource: "upstream", StatusCode: 200, InputTokens: 100, CachedInputTokens: 80, OutputTokens: 20, ReasoningTokens: 5, TotalTokens: 120, CreatedAt: now.Add(-30 * time.Minute)},
+		{RequestID: "withheld", ClientKeyID: 1, ModelRouteID: 1, ModelPublicID: "grok-4.7", Provider: "grok_build", Operation: "responses", UsageSource: "upstream", StatusCode: 200, ErrorCode: audit.ErrorQualityDegraded, InputTokens: 900, OutputTokens: 40, TotalTokens: 940, CreatedAt: now.Add(-20 * time.Minute)},
+	}
+	if err := database.db.WithContext(ctx).Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	boundaries := testDashboardBoundaries(now.Add(-time.Hour), time.Hour, 1)
+	snapshot, err := NewDashboardRepository(database).Snapshot(ctx, testDashboardWindow(boundaries), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage := snapshot.Usage
+	if usage.Requests != 2 || usage.SuccessfulRequests != 1 || usage.FailedRequests != 1 {
+		t.Fatalf("request counts = %#v", usage)
+	}
+	if usage.InputTokens != 100 || usage.CachedInputTokens != 80 || usage.OutputTokens != 20 || usage.ReasoningTokens != 5 || usage.Tokens != 120 {
+		t.Fatalf("usage = %#v", usage)
+	}
+	if len(snapshot.Buckets) != 1 || snapshot.Buckets[0].Requests != 2 || snapshot.Buckets[0].InputTokens != 100 || snapshot.Buckets[0].CachedInputTokens != 80 || snapshot.Buckets[0].OutputTokens != 20 || snapshot.Buckets[0].ReasoningTokens != 5 || snapshot.Buckets[0].Tokens != 120 {
+		t.Fatalf("buckets = %#v", snapshot.Buckets)
+	}
+	if len(snapshot.Providers) != 1 || snapshot.Providers[0].Provider != "grok_build" || snapshot.Providers[0].Requests != 2 || snapshot.Providers[0].SuccessfulRequests != 1 || snapshot.Providers[0].Tokens != 120 {
+		t.Fatalf("providers = %#v", snapshot.Providers)
+	}
+	if len(snapshot.TopModels) != 1 || snapshot.TopModels[0].Model != "grok-4.7" || snapshot.TopModels[0].Requests != 2 || snapshot.TopModels[0].InputTokens != 100 || snapshot.TopModels[0].CachedInputTokens != 80 || snapshot.TopModels[0].OutputTokens != 20 || snapshot.TopModels[0].ReasoningTokens != 5 || snapshot.TopModels[0].Tokens != 120 {
+		t.Fatalf("top models = %#v", snapshot.TopModels)
 	}
 }
 
