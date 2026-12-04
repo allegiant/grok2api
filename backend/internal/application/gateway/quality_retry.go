@@ -328,7 +328,7 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput int64) (QualityVerd
 	var rule string
 	switch {
 	case qualityIsBurstDump(sig, minOutput):
-		rule = "burst_dump"
+		rule = qualityBurstDumpRule
 	case qualityIsCipherDrool(sig, minOutput):
 		rule = "cipher_drool"
 	case qualityIsFakeEncryptedDump(sig, minOutput):

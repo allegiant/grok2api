@@ -181,6 +181,8 @@ qualityGuard:
     # Also enables request-path detection independently of enabled above.
     # With autoDisable off, confirmed degraded text applies accountCooldown
     # on each hit after expiry. An unfinished observation cannot trigger it.
+    # A burst_dump with reported reasoning tokens above zero requires at least
+    # 32 estimated visible text tokens to cool or disable the account.
     # Context compaction and forced egress probes remain exempt.
     autoDisable: false
     accountCooldown: 12h

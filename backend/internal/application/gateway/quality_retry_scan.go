@@ -24,6 +24,7 @@ const (
 	qualityReasoningEvidenceSSEComment = ": grok2api-reasoning-evidence"
 	qualityHoldMaxBufferBytes          = 4 << 20
 	qualityBufferLimitRule             = "observation_buffer_limit"
+	qualityBurstDumpRule               = "burst_dump"
 	qualityZeroReasoningToolRule       = "tool_call_zero_reasoning"
 )
 
@@ -70,7 +71,14 @@ func (o qualityObservation) hasCompletedText() bool {
 }
 
 func (o qualityObservation) hasTextForPenalty() bool {
-	return o.hasCompletedText() && o.rule != qualityZeroReasoningToolRule
+	if !o.hasCompletedText() || o.rule == qualityZeroReasoningToolRule {
+		return false
+	}
+	if o.rule == qualityBurstDumpRule && o.signals.UsageReported && o.signals.ReasoningTokens > 0 {
+		// A brief answer can arrive in a single chunk after upstream reports a long reasoning phase.
+		return o.signals.VisibleTokens >= defaultBurstMaxVisible
+	}
+	return true
 }
 
 func (o qualityObservation) LogValue() slog.Value {

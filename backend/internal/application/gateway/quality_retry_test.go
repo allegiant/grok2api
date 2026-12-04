@@ -2227,17 +2227,72 @@ func TestQualityRejectionAfterSpendingLimitKeepsBothAttempts(t *testing.T) {
 	t.Fatal("missing final request audit")
 }
 
+func TestBurstDumpAccountCooldownUsesVisibleText(t *testing.T) {
+	ctx := t.Context()
+	samples := []struct {
+		visible, output, reasoning, encryptedBytes int
+		wantCooldown                               bool
+	}{
+		{1, 1093, 1092, 6370, false},
+		{12, 946, 929, 2016, false},
+		{13, 712, 694, 1708, false},
+		{31, 1123, 1092, 0, false},
+		{1, 1, 0, 512, true},
+		{32, 1124, 1092, 0, true},
+	}
+	var upstreams []scriptedBuildResponse
+	for _, sample := range samples {
+		wire := sse(
+			fmt.Sprintf(`data: {"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"%s"}}`, strings.Repeat("e", sample.encryptedBytes)),
+			fmt.Sprintf(`data: {"type":"response.output_text.delta","delta":"%s"}`, strings.Repeat("abcd", sample.visible)),
+			fmt.Sprintf(`data: {"type":"response.completed","response":{"usage":{"output_tokens":%d,"output_tokens_details":{"reasoning_tokens":%d}}}}`, sample.output, sample.reasoning),
+		)
+		upstreams = append(upstreams, scriptedBuildResponse{status: http.StatusOK, body: wire})
+	}
+	f := newQualityAttemptFixture(t, upstreams...)
+	f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, MinOutputTokens: 8, MaxAttempts: len(samples), OnExhausted: qualityRetryFailClosed, AccountCooldown: 24 * time.Hour})
+	var logs strings.Builder
+	f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
+	result, err := f.service.CreateResponse(ctx, Input{
+		RequestID: "short-burst", ClientKey: f.key, PublicModel: "grok-4.7", Streaming: true,
+		Body: []byte(`{"model":"grok-4.7","reasoning":{"effort":"low"},"stream":true,"input":"hello"}`),
+	})
+	var failure *UpstreamFailure
+	if result != nil || !errors.As(err, &failure) || failure.HTTPStatus != http.StatusServiceUnavailable || failure.Code != ErrorQualityDegraded {
+		t.Fatalf("expected fail-closed quality rejection, result=%v err=%v", result, err)
+	}
+	if got := strings.Count(logs.String(), `"rule":"burst_dump"`); got != len(samples) {
+		t.Fatalf("expected all %d attempts to hit burst_dump, got %d: %s", len(samples), got, logs.String())
+	}
+	for i, sample := range samples {
+		stored, err := f.accounts.Get(ctx, f.credentials[i].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !stored.Enabled || (stored.CooldownUntil != nil) != sample.wantCooldown || isMissingThinkingStrike(stored.LastError) != sample.wantCooldown {
+			t.Errorf("%d visible tokens: enabled=%t cooldown=%v last error=%q", sample.visible, stored.Enabled, stored.CooldownUntil, stored.LastError)
+		} else if sample.wantCooldown && time.Until(*stored.CooldownUntil) < 23*time.Hour {
+			t.Errorf("%d visible tokens: expected configured 24h cooldown, got %v", sample.visible, stored.CooldownUntil)
+		}
+	}
+}
+
 func TestQualityPenaltyRequiresCompletedText(t *testing.T) {
 	text := sse(`data: {"type":"response.output_text.delta","delta":"` + strings.Repeat("a", 32) + `"}`)
 	for _, tc := range []struct {
-		name, wire    string
-		open, deliver bool
+		name, wire, onExhausted string
+		open                    bool
+		deliveredUsage          *Usage
 	}{
 		{name: "stream cut off", wire: text},
 		{name: "observation deadline", wire: text, open: true},
 		{name: "incomplete event", wire: text + sse(`data: {"type":"response.incomplete","response":{"usage":{"output_tokens":38}}}`)},
 		{name: "only usage reported", wire: sse(`data: {"type":"response.completed","response":{"usage":{"output_tokens":38}}}`)},
-		{name: "tool arguments billed", wire: sse(`data: {"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"call_1","name":"get_time","arguments":"{}"}],"usage":{"output_tokens":38}}}`), deliver: true},
+		{name: "tool arguments billed", wire: sse(`data: {"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"call_1","name":"get_time","arguments":"{}"}],"usage":{"output_tokens":38}}}`), deliveredUsage: &Usage{Reported: true, OutputTokens: 38}},
+		{name: "short burst on fail-open", onExhausted: qualityRetryFailOpen, wire: sse(
+			`data: {"type":"response.output_text.delta","delta":"ok"}`,
+			`data: {"type":"response.completed","response":{"usage":{"output_tokens":1093,"output_tokens_details":{"reasoning_tokens":1092}}}}`,
+		), deliveredUsage: &Usage{Reported: true, OutputTokens: 1093, ReasoningTokens: 1092}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := scriptedBuildResponse{status: http.StatusOK, body: tc.wire}
@@ -2250,25 +2305,25 @@ func TestQualityPenaltyRequiresCompletedText(t *testing.T) {
 			}
 			fixture := newQualityAttemptFixture(t, upstream)
 			fixture.service.UpdateQualityRetry(QualityRetryRuntime{
-				Enabled: true, AutoDisable: true, OnExhausted: qualityRetryFailClosed, HoldTimeout: 30 * time.Millisecond,
+				Enabled: true, AutoDisable: true, OnExhausted: tc.onExhausted, HoldTimeout: 30 * time.Millisecond,
 				SoftTPS: 1, HardTPS: 2,
 			})
 			result, err := fixture.service.CreateResponse(t.Context(), Input{
 				RequestID: "quality-evidence", PublicModel: "grok-4.6", ClientKey: fixture.key, Streaming: true,
 				Body: []byte(`{"model":"grok-4.6","stream":true,"input":"hello"}`),
 			})
-			if tc.deliver {
+			if tc.deliveredUsage != nil {
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer result.Body.Close()
 				body, err := io.ReadAll(result.Body)
 				if err != nil || string(body) != tc.wire {
-					t.Fatalf("tool response changed: %q, %v", body, err)
+					t.Fatalf("delivered response changed: %q, %v", body, err)
 				}
 				result.MarkFirstToken()
 				time.Sleep(5 * time.Millisecond)
-				result.Finalize(Usage{Reported: true, OutputTokens: 38}, "", "")
+				result.Finalize(*tc.deliveredUsage, "", "")
 			} else if !errors.Is(err, errQualityDegraded) {
 				t.Fatalf("fail-closed error = %v", err)
 			}
