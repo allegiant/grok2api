@@ -15,6 +15,7 @@ import (
 	"time"
 
 	clientkeydomain "github.com/chenyme/grok2api/backend/internal/domain/clientkey"
+	modeldomain "github.com/chenyme/grok2api/backend/internal/domain/model"
 	settingsdomain "github.com/chenyme/grok2api/backend/internal/domain/settings"
 	"github.com/chenyme/grok2api/backend/internal/pkg/signerurl"
 	"gopkg.in/yaml.v3"
@@ -290,11 +291,12 @@ type QualityGuardConfig struct {
 
 // QualityGuardRequestRetryConfig holds the in-process missing-thinking withhold policy.
 type QualityGuardRequestRetryConfig struct {
-	Enabled         bool     `yaml:"enabled"`
-	MaxAttempts     int      `yaml:"maxAttempts"`
-	HoldTimeout     Duration `yaml:"holdTimeout"`
-	MinOutputTokens int      `yaml:"minOutputTokens"`
-	OnExhausted     string   `yaml:"onExhausted"`
+	Enabled                  bool     `yaml:"enabled"`
+	MaxAttempts              int      `yaml:"maxAttempts"`
+	HoldTimeout              Duration `yaml:"holdTimeout"`
+	MinOutputTokens          int      `yaml:"minOutputTokens"`
+	ZeroReasoningToolEfforts []string `yaml:"zeroReasoningToolEfforts"`
+	OnExhausted              string   `yaml:"onExhausted"`
 	// AutoDisable also enables request-path detection without changing Enabled.
 	AutoDisable     bool     `yaml:"autoDisable"`
 	AccountCooldown Duration `yaml:"accountCooldown"`
@@ -810,6 +812,11 @@ func validateQualityGuardRequestRetry(value QualityGuardRequestRetryConfig) erro
 	if value.MinOutputTokens != 0 && (value.MinOutputTokens < 8 || value.MinOutputTokens > 256) {
 		return errors.New("qualityGuard.requestRetry.minOutputTokens 必须在 8 到 256 之间")
 	}
+	for _, effort := range value.ZeroReasoningToolEfforts {
+		if !modeldomain.IsKnownReasoningEffort(effort) || strings.EqualFold(strings.TrimSpace(effort), modeldomain.ReasoningEffortNone) {
+			return fmt.Errorf("qualityGuard.requestRetry.zeroReasoningToolEfforts 包含无效的推理档位 %q", effort)
+		}
+	}
 	switch strings.TrimSpace(value.OnExhausted) {
 	case "", "fail_open", "fail_closed":
 	default:
@@ -961,7 +968,8 @@ func defaultConfig() Config {
 			MinimumGenerationWindow: Duration(time.Second), RotationTimeout: Duration(45 * time.Second),
 			RequestRetry: QualityGuardRequestRetryConfig{
 				MaxAttempts: 6, HoldTimeout: Duration(30 * time.Second), MinOutputTokens: 8, OnExhausted: "fail_closed",
-				AccountCooldown: Duration(12 * time.Hour), IdleAccountCooldown: Duration(15 * time.Minute),
+				ZeroReasoningToolEfforts: []string{modeldomain.ReasoningEffortXHigh},
+				AccountCooldown:          Duration(12 * time.Hour), IdleAccountCooldown: Duration(15 * time.Minute),
 				MinEncryptedBytes: 256, EncryptedBytesPerReasoningToken: 4,
 			},
 		},

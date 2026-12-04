@@ -1020,7 +1020,8 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	// nor new evidence and can multiply a slow/failing probe.
 	holdCfg := s.qualityRetryConfig()
 	qualityHoldEnabled := shouldHoldQualityStream(input, ownership, route, operation, holdCfg)
-	qualityCrossAccountReplay := canReplayQualityHoldAcrossAccounts(input, ownership)
+	requestTools := inspectQualityRequestTools(input.Body)
+	qualityCrossAccountReplay := requestTools.canReplay(ownership)
 	attemptPolicy := newRequestRoutingAttemptPolicy(int(s.maxAttempts.Load()), ownership != nil || input.ForcedAccountID != 0)
 	idempotencyID, _ := security.NewOpaqueToken(18)
 	pricingModel := s.providers.PricingModel(route.Provider, route.UpstreamModel)
@@ -1067,7 +1068,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, observation qualityObservation) *Result {
 		accountID := credential.ID
 		// Tool arguments and partial held streams have no complete text generation window.
-		skipSpeedPenalty := input.ForcedEgressNodeID != 0 || (observation.rule == qualityBufferLimitRule || observation.signals.Terminal || observation.signals.HoldExpired) && !observation.hasCompletedText()
+		skipSpeedPenalty := input.ForcedEgressNodeID != 0 || (observation.rule == qualityBufferLimitRule || observation.signals.Terminal || observation.signals.HoldExpired) && !observation.hasTextForPenalty()
 		var once sync.Once
 		finalize := func(usage Usage, responseID, errorCode string) {
 			once.Do(func() {
@@ -1340,7 +1341,7 @@ attemptLoop:
 			}
 			// The failed response is safe to retry on another account only when
 			// doing so cannot repeat an upstream-hosted tool side effect.
-			if responseFailure && qualityRequestHasReplayUnsafeHostedTools(input.Body) {
+			if responseFailure && requestTools.hosted {
 				break attemptLoop
 			}
 			if shouldStopForNonAccountFingerprint(failureFingerprints, lastFailure) {
@@ -1601,7 +1602,11 @@ attemptLoop:
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			s.selector.markSuccess(ctx, credential, lease.QuotaProbe)
 			if qualityHoldEnabled {
-				replay, verdict, observation, _, peekErr := peekQualityStream(ctx, response.Body, qualityProtocolForOperation(operation), normalizedMetadata.ReasoningEffort, holdCfg)
+				scan := qualityScanState{
+					protocol: qualityProtocolForOperation(operation), reasoningEffort: normalizedMetadata.ReasoningEffort,
+					localShell: requestTools.localShell && !requestTools.hostedShell,
+				}
+				replay, verdict, observation, _, peekErr := scan.peekQualityStream(ctx, response.Body, holdCfg)
 				if peekErr != nil {
 					if replay != nil {
 						_ = replay.Close()
@@ -1643,7 +1648,7 @@ attemptLoop:
 					hasNextAccount = selection != nil && selection.hasAvailableCandidate(excluded, !quotaProbeAttempted)
 				}
 				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, holdCfg.OnExhausted)
-				if verdict == QualityWithhold && observation.hasCompletedText() {
+				if verdict == QualityWithhold && observation.hasTextForPenalty() {
 					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
 				}
 				deferFailOpenAudit := commit.Action == QualityActionRetry && holdCfg.OnExhausted == qualityRetryFailOpen

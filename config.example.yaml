@@ -171,6 +171,10 @@ qualityGuard:
     # For completed xhigh Responses text, an explicit zero reasoning count
     # also lets the guard use the reported output count for this threshold.
     minOutputTokens: 8
+    # For completed Responses client tool calls, require reasoning evidence at these efforts
+    # when upstream explicitly reports zero and output reaches minOutputTokens.
+    # Example for Grok 4.7: [low, medium, high, xhigh]. An empty list disables this tool rule.
+    zeroReasoningToolEfforts: [xhigh]
     onExhausted: fail_closed # fail_open | fail_closed
     # Immediately disable an account on its first confirmed missing-thinking
     # or degraded output-speed hit (soft-TPS, hard-TPS, or buffered-burst).

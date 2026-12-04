@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,13 +55,14 @@ var (
 // QualityRetryRuntime is the isolated request-path withhold/retry policy.
 // Zero Enabled leaves production behavior unchanged.
 type QualityRetryRuntime struct {
-	Enabled         bool
-	MaxAttempts     int
-	HoldTimeout     time.Duration
-	MinOutputTokens int64
-	OnExhausted     string
-	AutoDisable     bool
-	AccountCooldown time.Duration
+	Enabled                  bool
+	MaxAttempts              int
+	HoldTimeout              time.Duration
+	MinOutputTokens          int64
+	ZeroReasoningToolEfforts []string
+	OnExhausted              string
+	AutoDisable              bool
+	AccountCooldown          time.Duration
 	// IdleAccountCooldown is applied to truly empty upstream streams
 	// (idle timeout / empty peek). Missing-thinking still uses AccountCooldown.
 	IdleAccountCooldown             time.Duration
@@ -80,22 +82,23 @@ type QualityStreamSignals struct {
 	// ReasoningStarted is an empty reasoning item or the Chat SSE stub
 	// `: grok2api-reasoning-start`. That is not proof of thinking: 降智
 	// still emits the stub, then dumps visible tokens with usage 0.
-	ReasoningStarted      bool
-	VisibleTokens         int64
-	ReportedTextTokens    int64 // Terminal Responses usage attributable to ordinary text with explicit zero reasoning.
-	ExplicitZeroReasoning bool  // The completed Responses usage included reasoning_tokens: 0.
-	ReasoningEffort       string
-	ReasoningTokens       int64
-	OutputTokens          int64
-	EncryptedBytes        int
-	EncryptedFloor        int64
-	UsageReported         bool
-	FirstVisible          bool
-	VisibleFlushMS        int64
-	Terminal              bool
-	Completed             bool // Explicit successful protocol completion, unlike a cutoff or bare EOF.
-	ToolCall              bool // A tool invocation observed in the response.
-	HoldExpired           bool
+	ReasoningStarted       bool
+	VisibleTokens          int64
+	ReportedTextTokens     int64 // Terminal Responses usage attributable to ordinary text with explicit zero reasoning.
+	ExplicitZeroReasoning  bool  // The completed Responses usage included reasoning_tokens: 0.
+	CheckZeroReasoningTool bool  // The selected effort requires reasoning evidence on this client tool turn.
+	ReasoningEffort        string
+	ReasoningTokens        int64
+	OutputTokens           int64
+	EncryptedBytes         int
+	EncryptedFloor         int64
+	UsageReported          bool
+	FirstVisible           bool
+	VisibleFlushMS         int64
+	Terminal               bool
+	Completed              bool // Explicit successful protocol completion, unlike a cutoff or bare EOF.
+	ToolCall               bool // A tool invocation observed in the response.
+	HoldExpired            bool
 }
 
 // QualityVerdict is the hold decision for one upstream stream.
@@ -127,6 +130,9 @@ func normalizeQualityRetry(cfg QualityRetryRuntime) QualityRetryRuntime {
 	if cfg.MinOutputTokens <= 0 {
 		cfg.MinOutputTokens = defaultQualityMinOutput
 	}
+	if cfg.ZeroReasoningToolEfforts == nil {
+		cfg.ZeroReasoningToolEfforts = []string{modeldomain.ReasoningEffortXHigh}
+	}
 	if cfg.AccountCooldown <= 0 {
 		cfg.AccountCooldown = defaultMissingThinkingCooldown
 	}
@@ -154,6 +160,7 @@ func normalizeQualityRetry(cfg QualityRetryRuntime) QualityRetryRuntime {
 
 func (s *Service) UpdateQualityRetry(cfg QualityRetryRuntime) {
 	normalized := normalizeQualityRetry(cfg)
+	normalized.ZeroReasoningToolEfforts = slices.Clone(normalized.ZeroReasoningToolEfforts)
 	s.qualityRetry.Store(&normalized)
 }
 
@@ -296,6 +303,14 @@ func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdi
 func classifyQualityHold(sig QualityStreamSignals, minOutput int64) (QualityVerdict, string) {
 	if minOutput <= 0 {
 		minOutput = defaultQualityMinOutput
+	}
+	// A short preamble or partial arguments can precede the final usage frame.
+	if sig.CheckZeroReasoningTool && !sig.Terminal && !sig.HasThinking && sig.VisibleTokens < minOutput {
+		return QualityWait, ""
+	}
+	if sig.Completed && sig.ToolCall && sig.CheckZeroReasoningTool && sig.ExplicitZeroReasoning &&
+		!sig.HasThinking && sig.ReasoningTokens == 0 && sig.OutputTokens >= minOutput && sig.VisibleTokens < minOutput {
+		return QualityWithhold, qualityZeroReasoningToolRule
 	}
 	if sig.Completed && sig.ToolCall && sig.VisibleTokens == 0 {
 		return QualityDeliver, "tool_call"
@@ -481,32 +496,32 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 	return modeldomain.SupportsReasoningForProvider(route.Provider, route.UpstreamModel)
 }
 
-// canReplayQualityHoldAcrossAccounts separates response classification from
-// retry authority. Stored Responses are account-bound, while hosted tools may
-// already have produced an external side effect before their held response is
-// rejected. Both may be held, audited, and penalized, but neither is replayed
-// on another account.
-func canReplayQualityHoldAcrossAccounts(input Input, ownership *inferencedomain.ResponseOwnership) bool {
-	return ownership == nil && !qualityRequestHasReplayUnsafeHostedTools(input.Body)
+type qualityRequestTools struct {
+	hosted      bool
+	localShell  bool
+	hostedShell bool
 }
 
-func qualityRequestHasReplayUnsafeHostedTools(body []byte) bool {
+func (tools qualityRequestTools) canReplay(ownership *inferencedomain.ResponseOwnership) bool {
+	return ownership == nil && !tools.hosted
+}
+
+func inspectQualityRequestTools(body []byte) qualityRequestTools {
+	var tools qualityRequestTools
 	var payload map[string]any
 	if json.Unmarshal(body, &payload) != nil || payload == nil {
-		return false
+		return tools
 	}
 	if raw, exists := payload["web_search_options"]; exists && raw != nil {
-		return true
+		tools.hosted = true
 	}
 	if raw, exists := payload["mcp_servers"]; exists && raw != nil {
 		servers, ok := raw.([]any)
 		if !ok || len(servers) > 0 {
-			return true
+			tools.hosted = true
 		}
 	}
-	if qualityToolListHasReplayUnsafeHostedTool(payload["tools"]) {
-		return true
-	}
+	tools.observe(payload["tools"])
 	// Responses Tool Search can load declarations later in the request. Only
 	// inspect additional_tools items; arbitrary user/schema objects may also
 	// contain a field named "tools" and must not affect the retry policy.
@@ -516,19 +531,14 @@ func qualityRequestHasReplayUnsafeHostedTools(body []byte) bool {
 		if !ok || jsonNodeString(item["type"]) != "additional_tools" {
 			continue
 		}
-		if qualityToolListHasReplayUnsafeHostedTool(item["tools"]) {
-			return true
-		}
+		tools.observe(item["tools"])
 	}
-	return false
+	return tools
 }
 
-func qualityToolListHasReplayUnsafeHostedTool(value any) bool {
-	tools, ok := value.([]any)
-	if !ok {
-		return false
-	}
-	for _, rawTool := range tools {
+func (tools *qualityRequestTools) observe(value any) {
+	declared, _ := value.([]any)
+	for _, rawTool := range declared {
 		tool, ok := rawTool.(map[string]any)
 		if !ok {
 			continue
@@ -541,20 +551,20 @@ func qualityToolListHasReplayUnsafeHostedTool(value any) bool {
 			continue
 		case "shell":
 			environment, _ := tool["environment"].(map[string]any)
-			if jsonNodeString(environment["type"]) != "local" {
-				return true
+			if jsonNodeString(environment["type"]) == "local" {
+				tools.localShell = true
+			} else {
+				tools.hostedShell = true
+				tools.hosted = true
 			}
 		case "namespace":
-			if qualityToolListHasReplayUnsafeHostedTool(tool["tools"]) {
-				return true
-			}
+			tools.observe(tool["tools"])
 		default:
 			// Default to no replay for every server/native tool, including types
 			// added by future protocol versions that this gateway does not know yet.
-			return true
+			tools.hosted = true
 		}
 	}
-	return false
 }
 
 func jsonNodeString(value any) string {

@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -206,6 +207,7 @@ qualityGuard:
   requestRetry:
     enabled: true
     autoDisable: true
+    zeroReasoningToolEfforts: [low, high, xhigh]
 `)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
@@ -218,6 +220,9 @@ qualityGuard:
 		t.Fatalf("qualityGuard = %#v", value.QualityGuard)
 	}
 	retry := value.QualityGuard.RequestRetry
+	if !slices.Equal(retry.ZeroReasoningToolEfforts, []string{"low", "high", "xhigh"}) {
+		t.Fatalf("loaded tool reasoning efforts = %v", retry.ZeroReasoningToolEfforts)
+	}
 	if !retry.Enabled || !retry.AutoDisable || retry.MaxAttempts != 6 || retry.HoldTimeout.Value() != 30*time.Second || retry.MinOutputTokens != 8 || retry.OnExhausted != "fail_closed" || retry.AccountCooldown.Value() != 12*time.Hour || retry.IdleAccountCooldown.Value() != 15*time.Minute {
 		t.Fatalf("loaded requestRetry defaults = %#v", retry)
 	}
@@ -226,6 +231,9 @@ qualityGuard:
 func TestDefaultQualityGuardRequestRetryContract(t *testing.T) {
 	t.Parallel()
 	got := defaultConfig().QualityGuard.RequestRetry
+	if !slices.Equal(got.ZeroReasoningToolEfforts, []string{"xhigh"}) {
+		t.Fatalf("default tool reasoning efforts = %v", got.ZeroReasoningToolEfforts)
+	}
 	if got.Enabled || got.AutoDisable || got.MaxAttempts != 6 || got.HoldTimeout.Value() != 30*time.Second || got.MinOutputTokens != 8 || got.OnExhausted != "fail_closed" || got.AccountCooldown.Value() != 12*time.Hour || got.IdleAccountCooldown.Value() != 15*time.Minute || got.MinEncryptedBytes != 256 || got.EncryptedBytesPerReasoningToken != 4 {
 		t.Fatalf("requestRetry defaults = %#v", got)
 	}
@@ -245,6 +253,8 @@ func TestAutoDisableValidatesRequestPolicyWithoutSidecar(t *testing.T) {
 		{"retry limit", func(c *QualityGuardConfig) { c.RequestRetry.MaxAttempts = 7 }},
 		{"hold timeout", func(c *QualityGuardConfig) { c.RequestRetry.HoldTimeout = Duration(time.Minute) }},
 		{"output floor", func(c *QualityGuardConfig) { c.RequestRetry.MinOutputTokens = 1 }},
+		{"invalid tool reasoning effort", func(c *QualityGuardConfig) { c.RequestRetry.ZeroReasoningToolEfforts = []string{"typo"} }},
+		{"no reasoning", func(c *QualityGuardConfig) { c.RequestRetry.ZeroReasoningToolEfforts = []string{"none"} }},
 		{"soft TPS", func(c *QualityGuardConfig) { c.SoftTPS = 0 }},
 		{"hard TPS", func(c *QualityGuardConfig) { c.HardTPS = c.SoftTPS }},
 		{"generation window", func(c *QualityGuardConfig) { c.MinimumGenerationWindow = 0 }},
