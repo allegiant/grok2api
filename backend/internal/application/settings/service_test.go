@@ -683,6 +683,33 @@ func TestUpdateEmptyFrontendOverrideFallsBackToYAML(t *testing.T) {
 	}
 }
 
+func TestApplyDomainConfigKeepsNativeSearchInjectionByDefault(t *testing.T) {
+	base := testConfig(t)
+	persisted := toDomainConfig(base)
+	persisted.ProviderBuild.DisableNativeSearchToolInjection = nil
+	for _, disabled := range []bool{false, true} {
+		base.Provider.Build.DisableNativeSearchToolInjection = disabled
+		if got := applyDomainConfig(base, persisted); got.Provider.Build.DisableNativeSearchToolInjection != disabled {
+			t.Fatalf("legacy settings overrode the configured default %t", disabled)
+		}
+		input := toEditable(base)
+		input.ProviderBuild.InjectNativeSearchTools = nil
+		got, err := mergeEditable(base, input)
+		if err != nil || got.Provider.Build.DisableNativeSearchToolInjection != disabled {
+			t.Fatalf("legacy update changed the switch: disabled=%t err=%v", disabled, err)
+		}
+		input.ProviderBuild.InjectNativeSearchTools = boolPointer(disabled)
+		got, err = mergeEditable(base, input)
+		if err != nil || got.Provider.Build.DisableNativeSearchToolInjection == disabled {
+			t.Fatalf("explicit switch was ignored: disabled=%t err=%v", disabled, err)
+		}
+		reloaded := applyDomainConfig(base, toDomainConfig(got))
+		if reloaded.Provider.Build.DisableNativeSearchToolInjection != got.Provider.Build.DisableNativeSearchToolInjection {
+			t.Fatal("saved switch changed after reload")
+		}
+	}
+}
+
 func TestApplyDomainConfigAccountsDefaults(t *testing.T) {
 	base := testConfig(t)
 	// 旧持久化 JSON 无 Accounts 段时，应保持代码默认：关闭 + 10m + 1h。

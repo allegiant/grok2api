@@ -151,14 +151,18 @@ type ProviderConfig struct {
 }
 
 type BuildProviderConfig struct {
-	BaseURL               string   `yaml:"baseURL"`
-	FallbackBaseURL       string   `yaml:"fallbackBaseURL"`
-	ClientVersion         string   `yaml:"clientVersion"`
-	ClientIdentifier      string   `yaml:"clientIdentifier"`
-	TokenAuth             string   `yaml:"tokenAuth"`
-	UserAgent             string   `yaml:"userAgent"`
-	ResponseHeaderTimeout Duration `yaml:"-"`
-	StreamIdleTimeout     Duration `yaml:"-"`
+	BaseURL          string `yaml:"baseURL"`
+	FallbackBaseURL  string `yaml:"fallbackBaseURL"`
+	ClientVersion    string `yaml:"clientVersion"`
+	ClientIdentifier string `yaml:"clientIdentifier"`
+	TokenAuth        string `yaml:"tokenAuth"`
+	UserAgent        string `yaml:"userAgent"`
+	// DisableNativeSearchToolInjection stops the Build adapter from auto-adding
+	// x_search/web_search for prompt-cache routing. Client-declared tools stay.
+	// Default false keeps the historical official-Build cache route behavior.
+	DisableNativeSearchToolInjection bool     `yaml:"disableNativeSearchToolInjection"`
+	ResponseHeaderTimeout            Duration `yaml:"-"`
+	StreamIdleTimeout                Duration `yaml:"-"`
 }
 
 // DefaultBuildFallbackBaseURL 是主 Build API 对可回退推理操作 403 时探测的 XAI API 根地址。

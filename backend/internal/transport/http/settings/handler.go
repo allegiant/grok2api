@@ -56,15 +56,17 @@ type frontendConfigDTO struct {
 }
 
 type providerBuildConfigDTO struct {
-	BaseURL               string `json:"baseURL"`
-	FallbackBaseURL       string `json:"fallbackBaseURL"`
-	ClientVersion         string `json:"clientVersion"`
-	ClientIdentifier      string `json:"clientIdentifier"`
-	TokenAuth             string `json:"tokenAuth"`
-	TokenAuthConfigured   bool   `json:"tokenAuthConfigured"`
-	UserAgent             string `json:"userAgent"`
-	ResponseHeaderTimeout string `json:"responseHeaderTimeout"`
-	StreamIdleTimeout     string `json:"streamIdleTimeout"`
+	BaseURL             string `json:"baseURL"`
+	FallbackBaseURL     string `json:"fallbackBaseURL"`
+	ClientVersion       string `json:"clientVersion"`
+	ClientIdentifier    string `json:"clientIdentifier"`
+	TokenAuth           string `json:"tokenAuth"`
+	TokenAuthConfigured bool   `json:"tokenAuthConfigured"`
+	UserAgent           string `json:"userAgent"`
+	// Older settings clients omit this field when saving unrelated changes.
+	InjectNativeSearchTools *bool  `json:"injectNativeSearchTools,omitempty"`
+	ResponseHeaderTimeout   string `json:"responseHeaderTimeout"`
+	StreamIdleTimeout       string `json:"streamIdleTimeout"`
 }
 
 type providerWebConfigDTO struct {
@@ -194,8 +196,9 @@ func (value settingsConfigDTO) toApplication() settingsapp.EditableConfig {
 			BaseURL: value.ProviderBuild.BaseURL, FallbackBaseURL: value.ProviderBuild.FallbackBaseURL,
 			ClientVersion: value.ProviderBuild.ClientVersion, ClientIdentifier: value.ProviderBuild.ClientIdentifier,
 			TokenAuth: value.ProviderBuild.TokenAuth, UserAgent: value.ProviderBuild.UserAgent,
-			ResponseHeaderTimeout: value.ProviderBuild.ResponseHeaderTimeout,
-			StreamIdleTimeout:     value.ProviderBuild.StreamIdleTimeout,
+			InjectNativeSearchTools: value.ProviderBuild.InjectNativeSearchTools,
+			ResponseHeaderTimeout:   value.ProviderBuild.ResponseHeaderTimeout,
+			StreamIdleTimeout:       value.ProviderBuild.StreamIdleTimeout,
 		},
 		ProviderWeb: settingsapp.ProviderWebConfig{
 			BaseURL: value.ProviderWeb.BaseURL, QuotaTimeout: value.ProviderWeb.QuotaTimeout,
@@ -284,8 +287,9 @@ func newSettingsResponse(value settingsapp.Snapshot) settingsResponse {
 				ClientVersion: config.ProviderBuild.ClientVersion, ClientIdentifier: config.ProviderBuild.ClientIdentifier,
 				TokenAuth:           config.ProviderBuild.TokenAuth,
 				TokenAuthConfigured: strings.TrimSpace(config.ProviderBuild.TokenAuth) != "", UserAgent: config.ProviderBuild.UserAgent,
-				ResponseHeaderTimeout: config.ProviderBuild.ResponseHeaderTimeout,
-				StreamIdleTimeout:     config.ProviderBuild.StreamIdleTimeout,
+				InjectNativeSearchTools: config.ProviderBuild.InjectNativeSearchTools,
+				ResponseHeaderTimeout:   config.ProviderBuild.ResponseHeaderTimeout,
+				StreamIdleTimeout:       config.ProviderBuild.StreamIdleTimeout,
 			},
 			ProviderWeb: providerWebConfigDTO{
 				BaseURL: config.ProviderWeb.BaseURL, QuotaTimeout: config.ProviderWeb.QuotaTimeout,

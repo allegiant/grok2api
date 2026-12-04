@@ -36,14 +36,15 @@ import (
 )
 
 type Config struct {
-	BaseURL               string
-	FallbackBaseURL       string
-	ClientVersion         string
-	ClientIdentifier      string
-	TokenAuth             string
-	UserAgent             string
-	ResponseHeaderTimeout time.Duration
-	StreamIdleTimeout     time.Duration
+	BaseURL                          string
+	FallbackBaseURL                  string
+	ClientVersion                    string
+	ClientIdentifier                 string
+	TokenAuth                        string
+	UserAgent                        string
+	DisableNativeSearchToolInjection bool
+	ResponseHeaderTimeout            time.Duration
+	StreamIdleTimeout                time.Duration
 }
 
 const (
@@ -302,8 +303,13 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	}
 	if len(body) > 0 && request.Method == http.MethodPost {
 		if !compactionRequested {
+			cacheRouteKey := request.PromptCacheKey
+			if a.config().DisableNativeSearchToolInjection {
+				// Keep validating client tools and filtering internal search subcalls.
+				cacheRouteKey = ""
+			}
 			allowClientTools := request.AllowClientToolCacheRoute || (account.RoutingCandidate{Credential: request.Credential, Billing: request.Billing}).IsKnownFreeBuild()
-			body, cacheRoute, err = prepareBuildPromptCacheRoute(body, request.Operation, request.Model, request.PromptCacheKey, allowClientTools)
+			body, cacheRoute, err = prepareBuildPromptCacheRoute(body, request.Operation, request.Model, cacheRouteKey, allowClientTools)
 			if err != nil {
 				err = fmt.Errorf("准备 Build prompt cache 路由: %w", err)
 				if request.Operation == conversation.OperationChat || request.Operation == conversation.OperationMessages {

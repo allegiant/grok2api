@@ -46,6 +46,31 @@ func TestSettingsResponseIncludesBuildTokenAuth(t *testing.T) {
 	}
 }
 
+func TestNativeSearchSettingPreservesFieldPresence(t *testing.T) {
+	for _, test := range []struct{ request, response string }{
+		{`{}`, ""},
+		{`{"providerBuild":{"injectNativeSearchTools":true}}`, `"injectNativeSearchTools":true`},
+		{`{"providerBuild":{"injectNativeSearchTools":false}}`, `"injectNativeSearchTools":false`},
+	} {
+		var dto settingsConfigDTO
+		if err := json.Unmarshal([]byte(test.request), &dto); err != nil {
+			t.Fatal(err)
+		}
+		config := dto.toApplication()
+		raw, err := json.Marshal(newSettingsResponse(settingsapp.Snapshot{Config: config}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if test.response == "" {
+			if config.ProviderBuild.InjectNativeSearchTools != nil {
+				t.Fatal("legacy update supplied a search setting")
+			}
+		} else if !strings.Contains(string(raw), test.response) {
+			t.Fatalf("response does not contain %s", test.response)
+		}
+	}
+}
+
 func TestSettingsResponseIncludesRecommendedBuildBaseline(t *testing.T) {
 	recommended := settingsapp.ProviderBuildRecommendation{
 		ClientVersion: config.RecommendedBuildClientVersion, UserAgent: config.RecommendedBuildUserAgent,

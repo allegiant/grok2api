@@ -1407,6 +1407,55 @@ func TestForwardResponseInjectsPromptCacheKeyAfterChatConversion(t *testing.T) {
 	}
 }
 
+func TestForwardResponseSkipsNativeSearchInjectionWhenDisabled(t *testing.T) {
+	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := cipher.Encrypt("access-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewAdapter(Config{
+		BaseURL: "https://cli-chat-proxy.grok.com/v1", DisableNativeSearchToolInjection: true,
+	}, cipher)
+	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		var payload map[string]any
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		if tools, exists := payload["tools"]; exists {
+			t.Fatalf("native search tools were injected while disabled: %#v", tools)
+		}
+		if payload["prompt_cache_key"] != "chat-cache-key" {
+			t.Fatalf("prompt_cache_key = %#v", payload["prompt_cache_key"])
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK, Status: "200 OK", Header: http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{
+				"id":"resp_1","model":"grok-4.5","status":"completed",
+				"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
+				"usage":{"input_tokens":3,"output_tokens":1}
+			}`)),
+			Request: request,
+		}, nil
+	})
+
+	response, err := adapter.ForwardResponse(context.Background(), provider.ResponseResourceRequest{
+		Credential: account.Credential{Provider: account.ProviderBuild, AuthType: account.AuthTypeOAuth, EncryptedAccessToken: encrypted},
+		Method:     http.MethodPost, Path: "/responses", Model: "grok-4.5", NormalizeBody: true,
+		Operation: conversation.OperationChat, PromptCacheKey: "chat-cache-key", AllowClientToolCacheRoute: true,
+		Body: []byte(`{"model":"public","messages":[{"role":"user","content":"hello"}]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", response.StatusCode)
+	}
+}
+
 func TestForwardResponseRejectsInvalidChatWebSearchBeforeUpstream(t *testing.T) {
 	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	if err != nil {

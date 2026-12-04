@@ -98,14 +98,17 @@ type BatchConfig struct {
 
 // ProviderBuildConfig 定义 Grok Build CLI 上游协议标识。
 type ProviderBuildConfig struct {
-	BaseURL               string
-	FallbackBaseURL       string
-	ClientVersion         string
-	ClientIdentifier      string
-	TokenAuth             string
-	UserAgent             string
-	ResponseHeaderTimeout time.Duration
-	StreamIdleTimeout     time.Duration
+	BaseURL          string
+	FallbackBaseURL  string
+	ClientVersion    string
+	ClientIdentifier string
+	TokenAuth        string
+	UserAgent        string
+	// DisableNativeSearchToolInjection is optional so older persisted settings keep
+	// the historical default of injecting Build native search tools for cache routing.
+	DisableNativeSearchToolInjection *bool
+	ResponseHeaderTimeout            time.Duration
+	StreamIdleTimeout                time.Duration
 }
 
 // RoutingConfig 定义会话粘性、冷却和故障切换边界。
