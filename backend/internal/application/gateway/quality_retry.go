@@ -27,21 +27,9 @@ const (
 	defaultQualityMinOutput                = int64(8)
 	defaultMinEncryptedBytes               = 256
 	defaultEncryptedBytesPerReasoningToken = 4
-	defaultBurstFlushMS                    = int64(1000)
-	defaultBurstMaxVisible                 = int64(32)
-	defaultBurstMinReasoning               = int64(80)
-	// Fake encrypted thinking dumps the whole visible answer after a long
-	// wait. Audit TPS is rewritten against full duration (looks like 60–120
-	// tok/s) but first-token ≈ duration. Catch flush windows up to 2s so
-	// 1.8s / 1962-token dumps are withheld too.
-	defaultFakeEncFlushMS = int64(2000)
-	// Cipher-only "thinking" that is already dumping this much visible text
-	// with usage.reasoning_tokens=0 is the 128k status-loop drool, not a
-	// real encrypted thinking stream.
-	defaultCipherDroolVisible        = int64(1024)
-	defaultMissingThinkingCooldown   = 12 * time.Hour
-	lastErrorMissingThinking         = accountdomain.LastErrorMissingThinking
-	lastErrorMissingThinkingDisabled = accountdomain.LastErrorMissingThinkingDisabled
+	defaultMissingThinkingCooldown         = 12 * time.Hour
+	lastErrorMissingThinking               = accountdomain.LastErrorMissingThinking
+	lastErrorMissingThinkingDisabled       = accountdomain.LastErrorMissingThinkingDisabled
 	// An empty stream that idles while held is treated as an account-quality
 	// failure: the request can still rotate before any bytes reach the client.
 	qualityIdleAccountCooldown = 15 * time.Minute
@@ -77,8 +65,9 @@ type QualityRetryRuntime struct {
 // QualityStreamSignals is the hold classifier input. Tests drive this
 // directly and via ObserveQualityChunk on SSE fixtures.
 type QualityStreamSignals struct {
-	HasThinking       bool
-	HasReasoningDelta bool
+	HasThinking          bool
+	HasReasoningDelta    bool
+	HasReasoningSnapshot bool
 	// ReasoningStarted is an empty reasoning item or the Chat SSE stub
 	// `: grok2api-reasoning-start`. That is not proof of thinking: 降智
 	// still emits the stub, then dumps visible tokens with usage 0.
@@ -93,11 +82,11 @@ type QualityStreamSignals struct {
 	EncryptedBytes         int
 	EncryptedFloor         int64
 	UsageReported          bool
-	FirstVisible           bool
 	VisibleFlushMS         int64
 	Terminal               bool
 	Completed              bool // Explicit successful protocol completion, unlike a cutoff or bare EOF.
 	ToolCall               bool // A tool invocation observed in the response.
+	OtherOutput            bool // A non-text result, such as media or an explicit protocol error.
 	HoldExpired            bool
 }
 
@@ -196,105 +185,7 @@ func encryptedThinkingFloor(minBytes, bytesPerToken int, reasoningTokens int64) 
 	return floor
 }
 
-func qualityFastFlush(sig QualityStreamSignals, limitMS int64) bool {
-	return sig.FirstVisible && sig.VisibleFlushMS >= 0 && sig.VisibleFlushMS < limitMS
-}
-
-func qualityMeetsEncryptedFloor(sig QualityStreamSignals) bool {
-	if sig.EncryptedBytes <= 0 {
-		return false
-	}
-	floor := sig.EncryptedFloor
-	if floor <= 0 {
-		floor = encryptedThinkingFloor(0, 0, sig.ReasoningTokens)
-	}
-	return int64(sig.EncryptedBytes) >= floor
-}
-
-func qualityHasDumpBill(sig QualityStreamSignals) bool {
-	return sig.ReasoningTokens >= defaultBurstMinReasoning || qualityMeetsEncryptedFloor(sig)
-}
-
-func qualityIsBurstDump(sig QualityStreamSignals, minOutput int64) bool {
-	_ = minOutput
-	if sig.HasReasoningDelta {
-		return false
-	}
-	visible := sig.VisibleTokens
-	heavyReasoning := sig.ReasoningTokens >= defaultBurstMinReasoning
-	shortVisible := visible > 0 && visible < defaultBurstMaxVisible
-	// Hold timed out, then a short greeting dumped with a large reasoning bill
-	// (TUI "你好" after 30s / 954 thinking tokens).
-	if sig.HoldExpired && shortVisible && heavyReasoning {
-		return true
-	}
-	if qualityFastFlush(sig, defaultBurstFlushMS) && qualityHasDumpBill(sig) {
-		return true
-	}
-	return false
-}
-
-// qualityIsFakeEncryptedDump is the 18190 / 18183 dump: ciphertext or a
-// large reasoning bill, then the visible answer arrives in <2s. Visible
-// token count is not a gate — vis<8 chat dumps were leaking on minOutput.
-func qualityIsFakeEncryptedDump(sig QualityStreamSignals, minOutput int64) bool {
-	_ = minOutput
-	if sig.HasReasoningDelta {
-		return false
-	}
-	if !qualityFastFlush(sig, defaultFakeEncFlushMS) {
-		return false
-	}
-	return qualityHasDumpBill(sig)
-}
-
-// qualityIsFastReasoningRatioDump catches plaintext thinking that is still a
-// 1ms dump: billed reasoning is ≥80% of output and the visible flush is <2s.
-func qualityIsFastReasoningRatioDump(sig QualityStreamSignals) bool {
-	if !sig.HasReasoningDelta {
-		return false
-	}
-	if !qualityFastFlush(sig, defaultFakeEncFlushMS) {
-		return false
-	}
-	output := sig.OutputTokens
-	if output <= 0 {
-		output = sig.VisibleTokens + sig.ReasoningTokens
-	}
-	if output <= 0 || sig.ReasoningTokens <= 0 {
-		return false
-	}
-	return sig.ReasoningTokens*5 >= output*4
-}
-
-// qualityIsCipherDrool is the 128k TUI status-loop: ciphertext met the
-// floor so HasThinking is true, but there is no plaintext reasoning and
-// usage.reasoning_tokens is still 0 while visible text is already dumping.
-func qualityIsCipherDrool(sig QualityStreamSignals, minOutput int64) bool {
-	if minOutput <= 0 {
-		minOutput = defaultQualityMinOutput
-	}
-	if sig.HasReasoningDelta || sig.ReasoningTokens > 0 {
-		return false
-	}
-	if sig.EncryptedBytes <= 0 {
-		return false
-	}
-	visible := sig.VisibleTokens
-	if visible >= defaultCipherDroolVisible {
-		return true
-	}
-	if sig.Terminal && visible >= minOutput {
-		return true
-	}
-	return false
-}
-
 // ClassifyQualityHold decides whether a held stream may be forwarded.
-// Dump detectors run first so plaintext thinking cannot veto a 1ms
-// reasoning-ratio dump, and vis<minOutput cannot skip fake-enc/burst.
-// Remaining plaintext deltas still deliver. Cipher-only HasThinking waits
-// until visible text has streamed for 2s or the stream ends.
 func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdict {
 	verdict, _ := classifyQualityHold(sig, minOutput)
 	return verdict
@@ -304,69 +195,61 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput int64) (QualityVerd
 	if minOutput <= 0 {
 		minOutput = defaultQualityMinOutput
 	}
-	// A short preamble or partial arguments can precede the final usage frame.
-	if sig.CheckZeroReasoningTool && !sig.Terminal && !sig.HasThinking && sig.VisibleTokens < minOutput {
-		return QualityWait, ""
-	}
-	if sig.Completed && sig.ToolCall && sig.CheckZeroReasoningTool && sig.ExplicitZeroReasoning &&
-		!sig.HasThinking && sig.ReasoningTokens == 0 && sig.OutputTokens >= minOutput && sig.VisibleTokens < minOutput {
-		return QualityWithhold, qualityZeroReasoningToolRule
+	// A client tool may start emitting arguments before the final usage arrives.
+	if sig.CheckZeroReasoningTool && !sig.HasThinking && sig.ReasoningTokens == 0 && sig.VisibleTokens < minOutput {
+		if !sig.Terminal {
+			return QualityWait, ""
+		}
+		if sig.Completed && sig.ToolCall && sig.ExplicitZeroReasoning && sig.OutputTokens >= minOutput {
+			return QualityWithhold, qualityZeroReasoningToolRule
+		}
 	}
 	if sig.Completed && sig.ToolCall && sig.VisibleTokens == 0 {
 		return QualityDeliver, "tool_call"
 	}
-	// The visible estimate can undercount short non-Latin text. At xhigh, a
-	// completed text-only response can also use its explicit upstream count.
-	// Generic output totals can include tool arguments or reasoning.
+	if sig.HasReasoningDelta {
+		return QualityDeliver, "reasoning_delta"
+	}
+	if sig.HasReasoningSnapshot {
+		return QualityDeliver, "reasoning_text"
+	}
+	hasOutput := sig.VisibleTokens > 0 || sig.OtherOutput
+	if sig.HasThinking && (hasOutput || sig.Terminal) {
+		return QualityDeliver, "encrypted_reasoning"
+	}
+	if hasOutput && sig.ReasoningTokens > 0 {
+		return QualityDeliver, "reported_reasoning"
+	}
+	if sig.VisibleTokens == 0 {
+		if sig.Terminal {
+			if sig.OtherOutput {
+				return QualityDeliver, "semantic_output"
+			}
+			if sig.OutputTokens > 0 || sig.ReasoningTokens > 0 {
+				return QualityWithhold, qualityEmptyOutputRule
+			}
+		}
+		return QualityWait, ""
+	}
+	// Completed xhigh text-only Responses can report a more accurate count
+	// than the visible estimate. Tool arguments and reasoning are excluded.
 	output := sig.VisibleTokens
 	if sig.Completed && sig.ReasoningEffort == modeldomain.ReasoningEffortXHigh {
 		output = max(output, sig.ReportedTextTokens)
 	}
-	if output <= 0 {
-		output = sig.OutputTokens
-	}
-	var rule string
-	switch {
-	case qualityIsBurstDump(sig, minOutput):
-		rule = qualityBurstDumpRule
-	case qualityIsCipherDrool(sig, minOutput):
-		rule = "cipher_drool"
-	case qualityIsFakeEncryptedDump(sig, minOutput):
-		rule = "fake_encrypted_dump"
-	case qualityIsFastReasoningRatioDump(sig):
-		rule = "fast_reasoning_ratio_dump"
-	case !sig.HasThinking && output >= minOutput:
-		rule = "missing_reasoning"
-	}
-	if rule != "" {
-		if sig.Terminal {
-			return QualityWithhold, rule
-		}
-		if sig.HoldExpired {
-			return QualityWithhold, "observation_timeout"
-		}
+	if !sig.Terminal && !sig.HoldExpired {
 		return QualityWait, ""
 	}
-	if sig.HasThinking {
-		if sig.HasReasoningDelta {
-			return QualityDeliver, "reasoning_delta"
-		}
-		// Cipher-only: do not release when encrypted_content first meets
-		// the floor. Fake dumps send the blob, then the whole answer in
-		// <2s; releasing early lets that dump bypass fake-enc. Wait until
-		// visible text has streamed for 2s, or the stream ends.
-		if sig.Terminal {
-			return QualityDeliver, "encrypted_reasoning"
-		}
-		if sig.VisibleTokens >= minOutput && sig.FirstVisible && sig.VisibleFlushMS >= defaultFakeEncFlushMS {
-			return QualityDeliver, "encrypted_reasoning"
-		}
-		return QualityWait, ""
-	}
-	if output > 0 && (sig.Terminal || sig.HoldExpired) {
+	if output < minOutput {
 		return QualityDeliver, "short_output"
 	}
-	return QualityWait, ""
+	if !sig.Terminal {
+		return QualityWithhold, "observation_timeout"
+	}
+	if sig.EncryptedBytes > 0 && sig.VisibleTokens >= minOutput {
+		return QualityWithhold, "cipher_drool"
+	}
+	return QualityWithhold, "missing_reasoning"
 }
 
 // qualityPeekAbortError prefers the idle-timeout cause over a plain
@@ -619,8 +502,9 @@ func (s *Service) applyMissingThinkingPenalty(ctx context.Context, requestID str
 
 func (s *Service) applyOutputSpeedPenalty(ctx context.Context, record audit.Record, credential accountdomain.Credential, cfg QualityRetryRuntime, exempt bool) error {
 	// Both explicit and TUI compaction are classified in the audit record.
-	// System summaries stay exempt from account quality penalties.
-	if record.Operation == audit.OperationCompaction {
+	// Reported reasoning can account for most of the billed output, even when
+	// all visible text arrives in one packet.
+	if record.Operation == audit.OperationCompaction || record.ReasoningTokens > 0 {
 		return nil
 	}
 	if !cfg.Enabled || !cfg.AutoDisable || exempt || credential.Provider != accountdomain.ProviderBuild || !record.Streaming || record.FirstTokenMS == nil || record.OutputTokens < cfg.MinOutputTokens || !auditRequestSucceeded(record.StatusCode, record.ErrorCode) {

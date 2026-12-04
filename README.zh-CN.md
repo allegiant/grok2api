@@ -353,9 +353,8 @@ Hysteria 与 TUIC 暂未支持。FlareSolverr 仅接受 HTTP/SOCKS 代理地址�
 qualityGuard:
   enabled: true
   model: "grok-4.6"
-  # 思考模型缺流式 reasoning 时先扣住响应，换号再打，不把降智正文发给用户。
-  # 最多观察 30 秒；stub 加上足够可见输出在超时后扣住（TUI 30s 后的短问候），
-  # 空 stub 继续等。floor 已达标但 1 秒内吐短回复的也扣。
+  # 回复有正数推理用量、实际推理文本或达标的加密推理时，任何长度和速度都放行。
+  # 已结束的流如果只有用量、没有可交付内容，会在允许重试时换账号。
   requestRetry:
     enabled: true
     maxAttempts: 6
@@ -368,7 +367,9 @@ qualityGuard:
     idleAccountCooldown: 15m
 ```
 
-`requestRetry` 在网关请求路径上生效，与 sidecar 探测/隔离相互独立。上面的示例显式开启；内置默认值和 `config.example.yaml` 均将 `enabled`、`autoDisable` 设为关闭。任一开关开启后都会启用请求内质量检测与重试。可见输出达到 `minOutputTokens` 且全程无流式 reasoning 时**不发给用户**，排除该账号再试；`autoDisable: true` 会在首次确认缺 thinking 或吞吐降智（soft/hard/burst）时直接禁用账号。管理页面的“自动停用降智账号”控制 `autoDisable`，关闭后恢复 YAML 中 `requestRetry.enabled` 的原有策略。全部仍无推理则按 `onExhausted` 返回 `503 quality_degraded` 或放出最后一枪。上下文压缩同时豁免缺 thinking 和输出速度的账号惩罚。不处理图/视频、stored response 钉账号和 ForcedEgress 探针。Grok TUI 带 tools 的回合仍会 hold，避免 0-thinking 降智流跳过闸门。
+`requestRetry` 在网关处理请求时生效，独立于 sidecar 的探测和隔离。开启 `enabled` 或 `autoDisable` 都会启用请求内质量检测，两项默认关闭。当正文达到 `minOutputTokens` 且缺少推理证据时，网关会在可安全重试的情况下换账号。尝试耗尽时，`onExhausted` 决定返回 `503 quality_degraded` 或交付暂存的有效内容。只有用量的空回复不能作为回退结果。
+
+管理页面的“自动停用降智账号”控制 `autoDisable`。开启后，首次确认缺少推理或命中异常速度规则就会禁用账号。有推理证据的回复豁免速度惩罚。上下文压缩豁免两类惩罚，图像和视频请求、指定出口的探测会跳过请求内质量检测。绑定账号的后续请求和声明服务端工具的请求不能跨账号重试。Grok TUI 客户端工具调用按 `zeroReasoningToolEfforts` 配置的档位检测。
 
 ```bash
 docker compose --profile quality-guard up -d --build

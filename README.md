@@ -385,10 +385,9 @@ identity automatically:
 qualityGuard:
   enabled: true
   model: "grok-4.6"
-  # Withhold thinking-model streams that have no streamed reasoning.
-  # Observe for up to 30s. A stub plus enough visible output at the deadline
-  # is withheld; empty stub-only streams keep waiting. Floor-met dumps that
-  # flush a short greeting in under 1s are also withheld.
+  # Accept replies with positive reported reasoning, nonempty reasoning text,
+  # or ciphertext meeting the configured floor, at any answer length or speed.
+  # Retry a completed stream that contains only usage and no response content.
   requestRetry:
     enabled: true
     maxAttempts: 6
@@ -401,7 +400,9 @@ qualityGuard:
     idleAccountCooldown: 15m
 ```
 
-`requestRetry` runs on the gateway request path and is independent of the sidecar. The example above explicitly enables it; built-in defaults and `config.example.yaml` leave both `enabled` and `autoDisable` off. Either switch enables request-path quality checks and retries. A thinking-model stream with enough visible output and no streamed reasoning is **not delivered**; another account is tried. `autoDisable: true` disables an account on the first confirmed missing-thinking or degraded output-speed hit (soft-TPS, hard-TPS, or buffered-burst). The Account Maintenance switch controls `autoDisable`; turning it off restores the YAML `requestRetry.enabled` policy. If every attempt still has no reasoning, `onExhausted` either returns `503 quality_degraded` or delivers the last body. Context compaction is exempt from both missing-thinking and output-speed account penalties. Image, video, stored-response, and ForcedEgress probe requests are unchanged. Grok TUI tool turns stay held so 0-thinking dumps cannot skip the gate.
+`requestRetry` runs on the gateway request path independently of the sidecar. Either `enabled` or `autoDisable` turns it on. Both default to off. When text reaches `minOutputTokens` without reasoning evidence, the gateway retries on another account if the request can be replayed safely. If all attempts fail, `onExhausted` selects a `503 quality_degraded` error or a held response with content. A completed usage-only response cannot serve as a fallback.
+
+The Account Maintenance switch controls `autoDisable`. When enabled, it disables an account on the first confirmed missing-thinking or degraded-speed hit. Replies with reasoning evidence are exempt from speed penalties. Context compaction is exempt from both penalties. Image and video operations and forced egress probes bypass the request guard. Account-bound follow-ups and requests with hosted tools cannot switch accounts for a quality retry. Grok TUI tool turns are checked according to `zeroReasoningToolEfforts`.
 
 ```bash
 docker compose --profile quality-guard up -d --build

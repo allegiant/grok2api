@@ -152,11 +152,11 @@ qualityGuard:
   # Optional request-path withhold/retry for thinking models.
   # Recommended lab values are filled in; enabled and autoDisable stay false
   # so stock installs do not intercept. Either switch enables detection.
-  # Observe up to 30s for real reasoning evidence. A reasoning-item stub plus
-  # enough visible output at the deadline is withheld (TUI dump after 30s),
-  # not released as late ciphertext. Empty stub-only streams keep waiting.
-  # Floor-met ciphertext that then dumps a short greeting in under 1s is
-  # also withheld. TUI follow-ups (previous_response_id) and hosted tools
+  # Deliver replies with reported reasoning tokens, actual reasoning text, or
+  # ciphertext meeting the configured floor, regardless of reply length or speed.
+  # A completed stream with only billed tokens and no response content is retried
+  # when replay is safe and is never used as a fail-open fallback.
+  # TUI follow-ups (previous_response_id) and hosted tools
   # stay held for classification, but a quality withhold never replays
   # account-bound state or side-effecting tools. Context compaction stays exempt.
   # Replay-safe missing-thinking requests try another account (up to
@@ -181,8 +181,7 @@ qualityGuard:
     # Also enables request-path detection independently of enabled above.
     # With autoDisable off, confirmed degraded text applies accountCooldown
     # on each hit after expiry. An unfinished observation cannot trigger it.
-    # A burst_dump with reported reasoning tokens above zero requires at least
-    # 32 estimated visible text tokens to cool or disable the account.
+    # Replies with reasoning evidence are exempt from output-speed penalties.
     # Context compaction and forced egress probes remain exempt.
     autoDisable: false
     accountCooldown: 12h

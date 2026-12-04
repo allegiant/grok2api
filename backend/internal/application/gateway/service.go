@@ -1067,8 +1067,9 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	}
 	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, observation qualityObservation) *Result {
 		accountID := credential.ID
-		// Tool arguments and partial held streams have no complete text generation window.
-		skipSpeedPenalty := input.ForcedEgressNodeID != 0 || (observation.rule == qualityBufferLimitRule || observation.signals.Terminal || observation.signals.HoldExpired) && !observation.hasTextForPenalty()
+		// A reasoned reply can deliver all visible text in a single chunk.
+		skipSpeedPenalty := input.ForcedEgressNodeID != 0 || observation.signals.HasThinking || observation.signals.ReasoningTokens > 0 ||
+			(observation.rule == qualityBufferLimitRule || observation.signals.Terminal || observation.signals.HoldExpired) && !observation.hasTextForPenalty()
 		var once sync.Once
 		finalize := func(usage Usage, responseID, errorCode string) {
 			once.Do(func() {
@@ -1647,14 +1648,28 @@ attemptLoop:
 				if hasNextAccount {
 					hasNextAccount = selection != nil && selection.hasAvailableCandidate(excluded, !quotaProbeAttempted)
 				}
-				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, holdCfg.OnExhausted)
+				exhaustion := holdCfg.OnExhausted
+				message := errQualityDegraded.Error()
+				if observation.rule == qualityEmptyOutputRule {
+					// A usage-only response cannot serve as a fail-open fallback.
+					exhaustion = qualityRetryFailClosed
+					message = errQualityEmptyStream.Error()
+				}
+				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, exhaustion)
 				if verdict == QualityWithhold && observation.hasTextForPenalty() {
 					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
 				}
-				deferFailOpenAudit := commit.Action == QualityActionRetry && holdCfg.OnExhausted == qualityRetryFailOpen
-				if commit.Audit && !deferFailOpenAudit {
-					s.recordQualityDegraded(ctx, auditBase, credential, observation.Usage, startedAt, egressTrace, route.Provider)
-					failureAttempts.captureQualityDegraded(credential, responseStartedAt, observation.rule)
+				deferFailOpenAudit := commit.Action == QualityActionRetry && exhaustion == qualityRetryFailOpen
+				if commit.Audit {
+					lastErr = errQualityDegraded
+					lastFailure = &UpstreamFailure{
+						HTTPStatus: http.StatusServiceUnavailable, Code: ErrorQualityDegraded,
+						PublicMessage: message, AccountID: credential.ID, AccountName: credential.Name, Cause: errQualityDegraded,
+					}
+					if !deferFailOpenAudit {
+						s.recordQualityDegraded(ctx, auditBase, credential, observation.Usage, startedAt, egressTrace, route.Provider)
+						failureAttempts.captureQualityDegraded(credential, responseStartedAt, observation.rule)
+					}
 				}
 				switch commit.Action {
 				case QualityActionRetry:
@@ -1667,23 +1682,11 @@ attemptLoop:
 						_ = response.Body.Close()
 						lease.Release()
 					}
-					lastErr = errQualityDegraded
-					lastFailure = &UpstreamFailure{
-						HTTPStatus: http.StatusServiceUnavailable, Code: ErrorQualityDegraded,
-						PublicMessage: "上游响应缺少推理", AccountID: credential.ID, AccountName: credential.Name,
-						Cause: errQualityDegraded,
-					}
 					s.logger.Info("quality_degraded_retry", "request_id", input.RequestID, "account_id", credential.ID, "quality_attempt", qualityAccountAttempts, "output_tokens", observation.OutputTokens, "quality", observation)
 					continue
 				case QualityActionReject:
 					_ = response.Body.Close()
 					lease.Release()
-					lastErr = errQualityDegraded
-					lastFailure = &UpstreamFailure{
-						HTTPStatus: http.StatusServiceUnavailable, Code: ErrorQualityDegraded,
-						PublicMessage: "上游响应缺少推理", AccountID: credential.ID, AccountName: credential.Name,
-						Cause: errQualityDegraded,
-					}
 					s.logger.Info("quality_degraded_rejected", "request_id", input.RequestID, "account_id", credential.ID, "quality_attempt", qualityAccountAttempts, "quality", observation)
 					break attemptLoop
 				case QualityActionDeliverLast:
