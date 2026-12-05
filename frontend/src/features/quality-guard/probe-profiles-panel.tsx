@@ -22,9 +22,24 @@ type Draft = {
   expectedText: string;
   matchMode: string;
   requireThinking: boolean;
+  maxOutputTokens: string;
+  minOutputTokens: string;
+  minReasoningTokens: string;
 };
 
-const emptyDraft = (): Draft => ({ name: "", prompt: "", expectedText: "", matchMode: "last_line", requireThinking: false });
+const emptyDraft = (): Draft => ({
+  name: "", prompt: "", expectedText: "", matchMode: "last_line", requireThinking: false,
+  maxOutputTokens: "", minOutputTokens: "", minReasoningTokens: "",
+});
+
+function optionalTokenCount(value: string): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+}
+
+function tokenField(value: number | undefined): string {
+  return value && value > 0 ? String(value) : "";
+}
 
 export function ProbeProfilesPanel() {
   const { t } = useTranslation();
@@ -45,6 +60,9 @@ export function ProbeProfilesPanel() {
         expectedText: draft.expectedText.trim(),
         matchMode: draft.matchMode,
         requireThinking: draft.requireThinking,
+        maxOutputTokens: optionalTokenCount(draft.maxOutputTokens),
+        minOutputTokens: optionalTokenCount(draft.minOutputTokens),
+        minReasoningTokens: optionalTokenCount(draft.minReasoningTokens),
       };
       if (editing && !editing.built_in) {
         return updateProbeProfile(editing.id, payload);
@@ -65,6 +83,9 @@ export function ProbeProfilesPanel() {
       expectedText: profile.expected_text ?? "",
       matchMode: profile.match_mode,
       requireThinking: profile.require_thinking,
+      maxOutputTokens: profile.max_output_tokens ?? 0,
+      minOutputTokens: profile.min_output_tokens ?? 0,
+      minReasoningTokens: profile.min_reasoning_tokens ?? 0,
       active: true,
     }),
     onSuccess: () => {
@@ -123,7 +144,13 @@ export function ProbeProfilesPanel() {
                 {!active ? <Button type="button" variant="secondary" size="sm" disabled={activateMutation.isPending} onClick={() => activateMutation.mutate(profile)}><Star />{t("qualityGuard.profileActivate")}</Button> : null}
                 <Button type="button" variant="ghost" size="sm" onClick={() => {
                   setEditing(profile);
-                  setDraft({ name: profile.name, prompt: profile.prompt, expectedText: profile.expected_text ?? "", matchMode: profile.match_mode || "contains", requireThinking: profile.require_thinking });
+                  setDraft({
+                    name: profile.name, prompt: profile.prompt, expectedText: profile.expected_text ?? "",
+                    matchMode: profile.match_mode || "contains", requireThinking: profile.require_thinking,
+                    maxOutputTokens: tokenField(profile.max_output_tokens),
+                    minOutputTokens: tokenField(profile.min_output_tokens),
+                    minReasoningTokens: tokenField(profile.min_reasoning_tokens),
+                  });
                 }}><Pencil />{t(profile.built_in ? "qualityGuard.profileView" : "qualityGuard.profileEdit")}</Button>
                 {!profile.built_in ? <Button type="button" variant="ghost" size="sm" className="text-destructive hover:text-destructive" onClick={() => setDeleting(profile)}><Trash2 />{t("common.delete")}</Button> : null}
               </div>
@@ -170,6 +197,21 @@ export function ProbeProfilesPanel() {
               </div>
               <Switch id="probe-profile-thinking" checked={draft.requireThinking} disabled={readonly} onCheckedChange={(requireThinking) => setDraft({ ...draft, requireThinking })} />
             </div>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div className="space-y-2">
+                <Label htmlFor="probe-profile-max-output">{t("qualityGuard.profileMaxOutput")}</Label>
+                <Input id="probe-profile-max-output" type="number" min={0} max={2048} inputMode="numeric" value={draft.maxOutputTokens} disabled={readonly} onChange={(event) => setDraft({ ...draft, maxOutputTokens: event.target.value })} />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="probe-profile-min-output">{t("qualityGuard.profileMinOutput")}</Label>
+                <Input id="probe-profile-min-output" type="number" min={0} max={2048} inputMode="numeric" value={draft.minOutputTokens} disabled={readonly} onChange={(event) => setDraft({ ...draft, minOutputTokens: event.target.value })} />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="probe-profile-min-reasoning">{t("qualityGuard.profileMinReasoning")}</Label>
+                <Input id="probe-profile-min-reasoning" type="number" min={0} max={100000} inputMode="numeric" value={draft.minReasoningTokens} disabled={readonly} onChange={(event) => setDraft({ ...draft, minReasoningTokens: event.target.value })} />
+              </div>
+            </div>
+            <p className="text-xs text-muted-foreground">{t("qualityGuard.profileThresholdHelp")}</p>
             <DialogFooter>
               <Button type="button" variant="secondary" size="sm" onClick={() => setEditing(undefined)}>{t("common.cancel")}</Button>
               {readonly ? null : <Button type="submit" size="sm" disabled={!draft.name.trim() || !draft.prompt.trim() || saveMutation.isPending}>{saveMutation.isPending ? <Spinner /> : null}{t("common.save")}</Button>}

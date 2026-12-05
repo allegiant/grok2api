@@ -148,6 +148,34 @@ class ClassificationTests(unittest.TestCase):
             ("hard", "missing_thinking"),
         )
 
+    def test_profile_floors_reject_short_and_token_thin_reasoning(self):
+        cfg = config()
+        profile = {
+            "expected_text": "QUALITY_OK", "require_thinking": True,
+            "min_output_tokens": 64, "min_reasoning_tokens": 8,
+        }
+        self.assertEqual(
+            quality_guard.classify_result({
+                "expectedMatched": True, "outputTokens": 12, "reasoningTokens": 40,
+                "outputTokensPerSecond": 10, "generationMs": 1500,
+            }, cfg, profile),
+            ("hard", "insufficient_output_tokens"),
+        )
+        self.assertEqual(
+            quality_guard.classify_result({
+                "expectedMatched": True, "outputTokens": 200, "reasoningTokens": 1,
+                "outputTokensPerSecond": 80, "generationMs": 2500,
+            }, cfg, profile),
+            ("hard", "missing_thinking"),
+        )
+        self.assertEqual(
+            quality_guard.classify_result({
+                "expectedMatched": True, "outputTokens": 200, "reasoningTokens": 8,
+                "outputTokensPerSecond": 80, "generationMs": 2500,
+            }, cfg, profile)[0],
+            "healthy",
+        )
+
     def test_passive_ignores_short_and_failed_requests(self):
         cfg = config()
         short = {"provider": "grok_build", "streaming": True, "statusCode": 200, "firstTokenMs": 100, "durationMs": 110, "outputTokens": 20, "reasoningTokens": 0}
@@ -176,6 +204,10 @@ class ConfigTests(unittest.TestCase):
             profile_id, profile = quality_guard.resolve_probe_profile(Path(directory) / "missing.json")
             self.assertEqual(profile_id, quality_guard.QUALITY_MARKER_PROFILE_ID)
             self.assertEqual(profile.get("expected_text"), "QUALITY_OK")
+            self.assertIn("16 numbered", profile.get("prompt", ""))
+            self.assertEqual(profile.get("max_output_tokens"), 768)
+            self.assertEqual(profile.get("min_output_tokens"), 64)
+            self.assertEqual(profile.get("min_reasoning_tokens"), 8)
             self.assertTrue(profile.get("require_thinking"))
 
     def test_reserved_profile_ids_are_canonicalized(self):
@@ -204,6 +236,9 @@ class ConfigTests(unittest.TestCase):
             self.assertTrue(marker["built_in"])
             self.assertEqual(marker["expected_text"], "QUALITY_OK")
             self.assertEqual(marker["match_mode"], "last_line")
+            self.assertIn("16 numbered", marker["prompt"])
+            self.assertEqual(marker["min_output_tokens"], 64)
+            self.assertEqual(marker["min_reasoning_tokens"], 8)
             self.assertTrue(marker["require_thinking"])
             throughput = loaded[quality_guard.THROUGHPUT_PROFILE_ID]
             self.assertTrue(throughput["built_in"])
@@ -1161,16 +1196,18 @@ class GuardTests(unittest.TestCase):
             self.assertFalse(guard.state["nodes"]["2"]["disabled_by_guard"])
             self.assertEqual(guard.state["nodes"]["2"]["quarantine_source"], "")
 
-    def test_recovery_always_uses_builtin_quality_marker_profile(self):
+    def test_recovery_uses_the_active_probe_profile(self):
         with tempfile.TemporaryDirectory() as directory:
             profiles_path = Path(directory) / "profiles.json"
             profiles_path.write_text(json.dumps({
                 "version": 1,
-                "active_profile_id": "throughput",
+                "active_profile_id": "long-form",
                 "profiles": {
-                    "throughput": {
-                        "id": "throughput", "built_in": True,
-                        "expected_text": "", "match_mode": "contains",
+                    "long-form": {
+                        "id": "long-form", "built_in": False,
+                        "prompt": "write 16 lines", "expected_text": "QUALITY_OK",
+                        "match_mode": "last_line", "require_thinking": True,
+                        "min_output_tokens": 64, "min_reasoning_tokens": 8,
                     },
                 },
             }), encoding="utf-8")
@@ -1189,7 +1226,7 @@ class GuardTests(unittest.TestCase):
             guard = quality_guard.Guard(cfg, api)
             guard._state_for("2").update({"disabled_by_guard": True, "quarantined_until": 0})
             guard._recover_quarantined(nodes[1], time.time(), rotate=False)
-            self.assertEqual(api.quality_profile_calls, [quality_guard.QUALITY_MARKER_PROFILE_ID])
+            self.assertEqual(api.quality_profile_calls, ["long-form"])
             self.assertEqual(api.enabled_calls, [("2", True)])
 
     def test_passive_hold_keeps_isolated_when_recovery_probe_is_unhealthy(self):

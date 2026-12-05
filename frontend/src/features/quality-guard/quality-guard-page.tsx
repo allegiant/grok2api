@@ -629,13 +629,16 @@ function qualityTestState(result: QualityTestResult, status: QualityGuardStatus)
   const profile = status.profiles?.find((item) => item.id === status.activeProfileId);
   const hasExpected = profile?.has_expected ?? true;
   const requireThinking = result.thinkingRequired;
+  const minOutput = profile?.min_output_tokens ?? 0;
+  const minReasoning = profile?.min_reasoning_tokens ?? 0;
+  const outputFloor = minOutput > 0 ? minOutput : 32;
   const failClosed = status.config?.fail_closed ?? false;
   const minimumGenerationMS = status.config?.min_generation_ms ?? 0;
   let classification = "healthy";
   let reason = "within_threshold";
   if (hasExpected && !result.expectedMatched) { classification = "hard"; reason = "expected_marker_missing"; }
-  else if (result.outputTokens < 32) { classification = "soft"; reason = "insufficient_output_tokens"; }
-  else if (requireThinking && result.outputTokens >= 64 && result.reasoningTokens <= 0) { classification = "hard"; reason = "missing_thinking"; }
+  else if (result.outputTokens < outputFloor) { classification = minOutput > 0 ? "hard" : "soft"; reason = "insufficient_output_tokens"; }
+  else if (requireThinking && result.outputTokens >= (minOutput > 0 ? minOutput : 64) && result.reasoningTokens < (minReasoning > 0 ? minReasoning : 1)) { classification = "hard"; reason = "missing_thinking"; }
   else if (failClosed && result.generationMs < minimumGenerationMS && result.outputTokensPerSecond >= softTPS) { classification = "hard"; reason = "buffered_burst"; }
   else if (failClosed && result.generationMs < minimumGenerationMS) { classification = "soft"; reason = "insufficient_generation_window"; }
   else if (result.outputTokensPerSecond >= hardTPS) { classification = "hard"; reason = "hard_tps"; }

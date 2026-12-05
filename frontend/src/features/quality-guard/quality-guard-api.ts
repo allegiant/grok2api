@@ -70,6 +70,9 @@ export type ProbeProfileSummary = {
   match_mode: string;
   has_expected: boolean;
   require_thinking: boolean;
+  max_output_tokens?: number;
+  min_output_tokens?: number;
+  min_reasoning_tokens?: number;
 };
 
 export type ProbeProfile = {
@@ -81,6 +84,8 @@ export type ProbeProfile = {
   match_mode: string;
   require_thinking: boolean;
   max_output_tokens?: number;
+  min_output_tokens?: number;
+  min_reasoning_tokens?: number;
 };
 
 export type QualityGuardStatus = {
@@ -173,7 +178,8 @@ const decodeStatus = (value: unknown): QualityGuardStatus => {
     lastPassivePollAt: isNumber, activeProfileId: isOptional(isString),
     profiles: isOptional(isArrayOf(hasShape({
       id: isString, name: isString, built_in: isBoolean, match_mode: isString, has_expected: isBoolean,
-      require_thinking: isBoolean,
+      require_thinking: isBoolean, max_output_tokens: isOptional(isNumber),
+      min_output_tokens: isOptional(isNumber), min_reasoning_tokens: isOptional(isNumber),
     }))),
     config: configValidator, nodes: isRecordOf(nodeStateValidator), nodeSummary: isOptional(nodeSummaryValidator),
     protectedNodeIds: isOptional(isArrayOf(isString)),
@@ -203,7 +209,8 @@ export function runQualityTest(nodeId: string, status: QualityGuardStatus, profi
 const decodeProfile = createObjectDecoder<ProbeProfile>("probe profile", {
   id: isString, name: isString, built_in: isBoolean, prompt: isString,
   expected_text: isOptional(isString), match_mode: isString, require_thinking: isBoolean,
-  max_output_tokens: isOptional(isNumber),
+  max_output_tokens: isOptional(isNumber), min_output_tokens: isOptional(isNumber),
+  min_reasoning_tokens: isOptional(isNumber),
 });
 
 export function listProbeProfiles(): Promise<{ activeProfileId: string; items: ProbeProfile[] }> {
@@ -212,16 +219,29 @@ export function listProbeProfiles(): Promise<{ activeProfileId: string; items: P
     items: isArrayOf(hasShape({
       id: isString, name: isString, built_in: isBoolean, prompt: isString,
       expected_text: isOptional(isString), match_mode: isString, require_thinking: isBoolean,
-      max_output_tokens: isOptional(isNumber),
+      max_output_tokens: isOptional(isNumber), min_output_tokens: isOptional(isNumber),
+      min_reasoning_tokens: isOptional(isNumber),
     })),
   }));
 }
 
-export function createProbeProfile(input: { name: string; prompt: string; expectedText?: string; matchMode: string; requireThinking?: boolean; active?: boolean }): Promise<ProbeProfile> {
+export type ProbeProfileInput = {
+  name: string;
+  prompt: string;
+  expectedText?: string;
+  matchMode: string;
+  requireThinking?: boolean;
+  maxOutputTokens?: number;
+  minOutputTokens?: number;
+  minReasoningTokens?: number;
+  active?: boolean;
+};
+
+export function createProbeProfile(input: ProbeProfileInput): Promise<ProbeProfile> {
   return apiRequest("/api/admin/v1/egress-quality-guard/profiles", { method: "POST", body: input }, decodeProfile);
 }
 
-export function updateProbeProfile(id: string, input: { name: string; prompt: string; expectedText?: string; matchMode: string; requireThinking?: boolean; active?: boolean }): Promise<ProbeProfile> {
+export function updateProbeProfile(id: string, input: ProbeProfileInput): Promise<ProbeProfile> {
   return apiRequest(`/api/admin/v1/egress-quality-guard/profiles/${id}`, { method: "PUT", body: input }, decodeProfile);
 }
 

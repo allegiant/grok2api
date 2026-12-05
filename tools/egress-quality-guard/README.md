@@ -3,7 +3,7 @@
 Egress Quality Guard combines passive production-audit monitoring with active
 Grok Build probes through each fixed egress node. A complete production request
 at either passive threshold quarantines the node immediately and holds it until
-the fixed recovery probe is healthy.
+the current probe profile comes back healthy.
 
 This is a heuristic circuit breaker, not a model-quality oracle. Very high
 reported throughput can be caused by upstream or intermediary buffering. Start
@@ -228,7 +228,7 @@ API remains available.
 - Intermediary buffering can produce unusually high instantaneous Token/s, so thresholds require calibration for each route.
 - Passive monitoring processes only complete successful streaming requests with enough output to calculate speed. Short and failed requests are ignored.
 - A real request may legitimately return cached content, an existing file, or a long constant. Passive soft and hard anomalies therefore isolate immediately and hold the node until a controlled recovery probe succeeds; raise the thresholds when false positives are more costly.
-- Missing-thinking detection applies only to controlled probe profiles that explicitly require thinking. Arbitrary user traffic may legitimately use a non-reasoning model or disable reasoning and is never isolated solely because `reasoningTokens` is zero.
+- Missing-thinking detection applies only to controlled probe profiles that explicitly require thinking. A profile can set a minimum output and a minimum reasoning-token count; unset values keep the previous 64-token and any-reasoning defaults. Arbitrary user traffic may legitimately use a non-reasoning model or disable reasoning and is never isolated solely because `reasoningTokens` is zero.
 - The first run establishes an audit baseline. Cumulative statistics also begin when this version first writes state.
 - Manual quality tests are diagnostic. They are excluded from automatic statistics and do not directly change quarantine state.
 

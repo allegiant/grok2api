@@ -13,6 +13,7 @@ import (
 	"time"
 
 	egressapp "github.com/chenyme/grok2api/backend/internal/application/egress"
+	infraqualityguard "github.com/chenyme/grok2api/backend/internal/infra/qualityguard"
 	"github.com/chenyme/grok2api/backend/internal/shared/response"
 	"github.com/gin-gonic/gin"
 )
@@ -24,15 +25,17 @@ const (
 )
 
 type probeProfile struct {
-	ID              string  `json:"id"`
-	Name            string  `json:"name"`
-	BuiltIn         bool    `json:"built_in"`
-	Prompt          string  `json:"prompt"`
-	ExpectedText    string  `json:"expected_text,omitempty"`
-	MatchMode       string  `json:"match_mode"`
-	RequireThinking bool    `json:"require_thinking"`
-	MaxOutputTokens int     `json:"max_output_tokens,omitempty"`
-	UpdatedAt       float64 `json:"updated_at,omitempty"`
+	ID                 string  `json:"id"`
+	Name               string  `json:"name"`
+	BuiltIn            bool    `json:"built_in"`
+	Prompt             string  `json:"prompt"`
+	ExpectedText       string  `json:"expected_text,omitempty"`
+	MatchMode          string  `json:"match_mode"`
+	RequireThinking    bool    `json:"require_thinking"`
+	MaxOutputTokens    int     `json:"max_output_tokens,omitempty"`
+	MinOutputTokens    int     `json:"min_output_tokens,omitempty"`
+	MinReasoningTokens int     `json:"min_reasoning_tokens,omitempty"`
+	UpdatedAt          float64 `json:"updated_at,omitempty"`
 }
 
 type probeProfileFile struct {
@@ -45,13 +48,16 @@ type probeProfileFile struct {
 func builtinProbeProfiles() []probeProfile {
 	return []probeProfile{
 		{
-			ID:              profileQualityMarker,
-			Name:            "预期标记",
-			BuiltIn:         true,
-			Prompt:          "先用三点总结为什么天空呈蓝色，最后一行只输出 QUALITY_OK。",
-			ExpectedText:    "QUALITY_OK",
-			MatchMode:       egressapp.MatchLastLine,
-			RequireThinking: true,
+			ID:                 profileQualityMarker,
+			Name:               "预期标记",
+			BuiltIn:            true,
+			Prompt:             infraqualityguard.ProbePrompt,
+			ExpectedText:       "QUALITY_OK",
+			MatchMode:          egressapp.MatchLastLine,
+			RequireThinking:    true,
+			MaxOutputTokens:    768,
+			MinOutputTokens:    64,
+			MinReasoningTokens: 8,
 		},
 		{
 			ID:        profileThroughput,
@@ -96,6 +102,8 @@ func seedProbeProfileFile(data *probeProfileFile) {
 		existing.MatchMode = builtin.MatchMode
 		existing.RequireThinking = builtin.RequireThinking
 		existing.MaxOutputTokens = builtin.MaxOutputTokens
+		existing.MinOutputTokens = builtin.MinOutputTokens
+		existing.MinReasoningTokens = builtin.MinReasoningTokens
 		data.Profiles[builtin.ID] = existing
 	}
 	if data.ActiveProfileID == "" {
@@ -173,12 +181,15 @@ func (data probeProfileFile) summaries() []map[string]any {
 	out := make([]map[string]any, 0, len(data.Profiles))
 	for _, profile := range data.Profiles {
 		out = append(out, map[string]any{
-			"id":               profile.ID,
-			"name":             profile.Name,
-			"built_in":         profile.BuiltIn,
-			"match_mode":       profile.MatchMode,
-			"has_expected":     strings.TrimSpace(profile.ExpectedText) != "",
-			"require_thinking": profile.RequireThinking,
+			"id":                   profile.ID,
+			"name":                 profile.Name,
+			"built_in":             profile.BuiltIn,
+			"match_mode":           profile.MatchMode,
+			"has_expected":         strings.TrimSpace(profile.ExpectedText) != "",
+			"require_thinking":     profile.RequireThinking,
+			"max_output_tokens":    profile.MaxOutputTokens,
+			"min_output_tokens":    profile.MinOutputTokens,
+			"min_reasoning_tokens": profile.MinReasoningTokens,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -219,8 +230,17 @@ func validateProbeProfile(profile *probeProfile, creating bool) error {
 			return fmt.Errorf("正则预期标记无效")
 		}
 	}
-	if profile.MaxOutputTokens < 0 || profile.MaxOutputTokens > egressapp.MaxQualityProbeOutputTokens {
-		return fmt.Errorf("方案最大输出需在 0 到 %d Token 之间", egressapp.MaxQualityProbeOutputTokens)
+	if profile.MaxOutputTokens != 0 && (profile.MaxOutputTokens < 32 || profile.MaxOutputTokens > egressapp.MaxQualityProbeOutputTokens) {
+		return fmt.Errorf("方案最大输出需留空，或在 32 到 %d Token 之间", egressapp.MaxQualityProbeOutputTokens)
+	}
+	if profile.MinOutputTokens < 0 || profile.MinOutputTokens > egressapp.MaxQualityProbeOutputTokens {
+		return fmt.Errorf("方案最低输出需在 0 到 %d Token 之间", egressapp.MaxQualityProbeOutputTokens)
+	}
+	if profile.MinReasoningTokens < 0 || profile.MinReasoningTokens > 100000 {
+		return errors.New("方案最低推理 Token 无效")
+	}
+	if profile.MinOutputTokens > 0 && profile.MaxOutputTokens > 0 && profile.MaxOutputTokens < profile.MinOutputTokens {
+		return errors.New("方案最大输出不能低于最低输出")
 	}
 	if creating && profile.BuiltIn {
 		return errors.New("不能新建内置方案")
@@ -262,13 +282,15 @@ func (h *Handler) listQualityGuardProfiles(c *gin.Context) {
 }
 
 type probeProfileWriteRequest struct {
-	Name            string `json:"name"`
-	Prompt          string `json:"prompt"`
-	ExpectedText    string `json:"expectedText"`
-	MatchMode       string `json:"matchMode"`
-	RequireThinking bool   `json:"requireThinking"`
-	MaxOutputTokens int    `json:"maxOutputTokens"`
-	Active          bool   `json:"active"`
+	Name               string `json:"name"`
+	Prompt             string `json:"prompt"`
+	ExpectedText       string `json:"expectedText"`
+	MatchMode          string `json:"matchMode"`
+	RequireThinking    bool   `json:"requireThinking"`
+	MaxOutputTokens    int    `json:"maxOutputTokens"`
+	MinOutputTokens    int    `json:"minOutputTokens"`
+	MinReasoningTokens int    `json:"minReasoningTokens"`
+	Active             bool   `json:"active"`
 }
 
 func (h *Handler) createQualityGuardProfile(c *gin.Context) {
@@ -302,6 +324,7 @@ func (h *Handler) createQualityGuardProfile(c *gin.Context) {
 	profile := probeProfile{
 		Name: request.Name, Prompt: request.Prompt, ExpectedText: request.ExpectedText,
 		MatchMode: request.MatchMode, RequireThinking: request.RequireThinking, MaxOutputTokens: request.MaxOutputTokens,
+		MinOutputTokens: request.MinOutputTokens, MinReasoningTokens: request.MinReasoningTokens,
 	}
 	if err := validateProbeProfile(&profile, true); err != nil {
 		response.Error(c, http.StatusBadRequest, "invalidRequest", err.Error())
@@ -364,6 +387,8 @@ func (h *Handler) updateQualityGuardProfile(c *gin.Context) {
 	existing.MatchMode = request.MatchMode
 	existing.RequireThinking = request.RequireThinking
 	existing.MaxOutputTokens = request.MaxOutputTokens
+	existing.MinOutputTokens = request.MinOutputTokens
+	existing.MinReasoningTokens = request.MinReasoningTokens
 	if err := validateProbeProfile(&existing, false); err != nil {
 		response.Error(c, http.StatusBadRequest, "invalidRequest", err.Error())
 		return

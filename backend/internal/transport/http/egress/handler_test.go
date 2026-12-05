@@ -457,7 +457,7 @@ func TestQualityGuardReservedProfilesAreCanonicalized(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := data.Profiles[profileQualityMarker]
-	if !marker.BuiltIn || marker.ExpectedText != "QUALITY_OK" || marker.MatchMode != egressapp.MatchLastLine || !marker.RequireThinking {
+	if !marker.BuiltIn || marker.ExpectedText != "QUALITY_OK" || marker.MatchMode != egressapp.MatchLastLine || !marker.RequireThinking || marker.MaxOutputTokens != 768 || marker.MinOutputTokens != 64 || marker.MinReasoningTokens != 8 || !strings.Contains(marker.Prompt, "16 numbered") {
 		t.Fatalf("quality marker was not canonicalized: %#v", marker)
 	}
 	throughput := data.Profiles[profileThroughput]

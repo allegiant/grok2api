@@ -48,6 +48,12 @@ INTERNAL_API_PREFIX = "/api/internal/v1/quality-guard"
 QUALITY_MARKER_PROFILE_ID = "quality-marker"
 THROUGHPUT_PROFILE_ID = "throughput"
 THINKING_GUARD_MIN_OUTPUT_TOKENS = 64
+DEFAULT_PROBE_MIN_OUTPUT_TOKENS = 32
+QUALITY_MARKER_PROMPT = (
+    "Write exactly 16 numbered lines about reliable distributed systems. "
+    "Each line must be one complete English sentence, with no markdown heading. "
+    "The final line must end with the exact marker QUALITY_OK."
+)
 LEASE_PAGE_SIZE = 1000
 LEASE_SCAN_MAX_PAGES = 1000
 LEASE_RECOVERY_MAX_PER_CYCLE = 8
@@ -448,15 +454,24 @@ def classify_result(result: dict[str, Any], config: Config, profile: dict[str, A
         )
     # QUALITY_OK is a content marker, not a quality proof. Apply the same
     # token / window / TPS rules used for user-traffic audits.
-    if output_tokens < 32:
+    min_output = _profile_int(profile, "min_output_tokens")
+    output_floor = min_output if min_output > 0 else DEFAULT_PROBE_MIN_OUTPUT_TOKENS
+    if output_tokens < output_floor:
+        # An explicit profile floor is a hard miss. The unset default stays a
+        # single soft strike so short throughput samples are not isolated once.
+        if min_output > 0:
+            return "hard", "insufficient_output_tokens"
         return "soft", "insufficient_output_tokens"
     if "thinkingRequired" in result:
         require_thinking = bool(result.get("thinkingRequired"))
     else:
         # Rolling-upgrade compatibility with an older main service.
         require_thinking = bool(profile and profile.get("require_thinking"))
-    if require_thinking and output_tokens >= THINKING_GUARD_MIN_OUTPUT_TOKENS and reasoning_tokens <= 0:
-        return "hard", "missing_thinking"
+    if require_thinking:
+        thinking_floor = min_output if min_output > 0 else THINKING_GUARD_MIN_OUTPUT_TOKENS
+        min_reasoning = _profile_int(profile, "min_reasoning_tokens") or 1
+        if output_tokens >= thinking_floor and reasoning_tokens < min_reasoning:
+            return "hard", "missing_thinking"
     if config.fail_closed and generation_ms < config.min_generation_ms and speed >= config.soft_tps:
         return "hard", "buffered_burst"
     if config.fail_closed and generation_ms < config.min_generation_ms:
@@ -468,14 +483,27 @@ def classify_result(result: dict[str, Any], config: Config, profile: dict[str, A
     return "healthy", "within_threshold"
 
 
+def _profile_int(profile: dict[str, Any] | None, key: str) -> int:
+    if not profile:
+        return 0
+    try:
+        return max(0, int(profile.get(key) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def builtin_probe_profiles() -> dict[str, dict[str, Any]]:
     return {
         QUALITY_MARKER_PROFILE_ID: {
             "id": QUALITY_MARKER_PROFILE_ID,
             "built_in": True,
+            "prompt": QUALITY_MARKER_PROMPT,
             "expected_text": "QUALITY_OK",
             "match_mode": "last_line",
             "require_thinking": True,
+            "max_output_tokens": 768,
+            "min_output_tokens": 64,
+            "min_reasoning_tokens": 8,
         },
         THROUGHPUT_PROFILE_ID: {
             "id": THROUGHPUT_PROFILE_ID,
@@ -483,6 +511,9 @@ def builtin_probe_profiles() -> dict[str, dict[str, Any]]:
             "expected_text": "",
             "match_mode": "contains",
             "require_thinking": False,
+            "max_output_tokens": 0,
+            "min_output_tokens": 0,
+            "min_reasoning_tokens": 0,
         },
     }
 
@@ -894,7 +925,7 @@ class Guard:
             self._hold_deferred_lease(node, lease, key, now, previous["retry_at"])
             return
         deferrals.pop(key, None)
-        profile_id, profile = resolve_probe_profile(self.config.profiles_file, QUALITY_MARKER_PROFILE_ID)
+        profile_id, profile = resolve_probe_profile(self.config.profiles_file)
         self._bump_statistic("active", "total")
         try:
             result = self.api.quality_test(node_id, profile_id, account_id)
@@ -1215,7 +1246,7 @@ class Guard:
                 connectivity_status = "error"
                 log_event("recovery_connectivity_probe_failed", node_id=node_id, node_name=node.get("name"), error_type=type(exc).__name__)
             self._bump_statistic("active", "total")
-            profile_id, profile = resolve_probe_profile(self.config.profiles_file, QUALITY_MARKER_PROFILE_ID)
+            profile_id, profile = resolve_probe_profile(self.config.profiles_file)
             result = self.api.quality_test(node_id, profile_id)
             classification, reason = classify_result(result, self.config, profile)
             self._record_probe(node, result, classification, reason, now)
@@ -1278,8 +1309,8 @@ class Guard:
             return
         reason = str(state.get("last_reason") or "")
         passive = self._is_passive_quarantine(state)
-        # Dual probe: user traffic isolates immediately; after the hold a
-        # QUALITY_OK probe must come back healthy before restore. Passive
+        # Dual probe: user traffic isolates immediately; after the hold the
+        # active probe profile must come back healthy before restore. Passive
         # isolate already rotated, so only rotate again if the probe fails.
         self._recover_quarantined(
             node,
