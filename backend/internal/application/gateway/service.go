@@ -1020,8 +1020,8 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	// nor new evidence and can multiply a slow/failing probe.
 	holdCfg := s.qualityRetryConfig()
 	qualityHoldEnabled := shouldHoldQualityStream(input, ownership, route, operation, holdCfg)
-	requestTools := inspectQualityRequestTools(input.Body)
-	qualityCrossAccountReplay := requestTools.canReplay(ownership)
+	qualityInput := inspectQualityRequest(input.Body, holdCfg.MinOutputTokens)
+	qualityCrossAccountReplay := qualityInput.canReplay(ownership)
 	attemptPolicy := newRequestRoutingAttemptPolicy(int(s.maxAttempts.Load()), ownership != nil || input.ForcedAccountID != 0)
 	idempotencyID, _ := security.NewOpaqueToken(18)
 	pricingModel := s.providers.PricingModel(route.Provider, route.UpstreamModel)
@@ -1039,7 +1039,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	// Count accounts that actually reached the upstream. Credential-only skips
 	// do not consume the quality retry budget; refreshes stay on the same account.
 	qualityAccountAttempts := 0
-	seenLateShortText := false
+	retriedShortText := false
 	quotaMode := s.providers.QuotaMode(route.Provider, route.UpstreamModel)
 	quotaProbeAttempted := false
 	selection := preselectedSession
@@ -1343,7 +1343,7 @@ attemptLoop:
 			}
 			// The failed response is safe to retry on another account only when
 			// doing so cannot repeat an upstream-hosted tool side effect.
-			if responseFailure && requestTools.hosted {
+			if responseFailure && qualityInput.hosted {
 				break attemptLoop
 			}
 			if shouldStopForNonAccountFingerprint(failureFingerprints, lastFailure) {
@@ -1608,7 +1608,8 @@ attemptLoop:
 					protocol:               qualityProtocolForOperation(operation),
 					reasoningEffort:        normalizedMetadata.ReasoningEffort,
 					defaultReasoningEffort: normalizedMetadata.DefaultReasoningEffort,
-					localShell:             requestTools.localShell && !requestTools.hostedShell,
+					localShell:             qualityInput.localShell && !qualityInput.hostedShell,
+					replyMatch:             qualityReplyMatch{previous: qualityInput.previousReply},
 				}
 				replay, verdict, observation, _, peekErr := scan.peekQualityStream(ctx, response.Body, holdCfg, responseStartedAt)
 				if peekErr != nil {
@@ -1648,9 +1649,9 @@ attemptLoop:
 				response.Body = replay
 				heldObservation = observation
 				hasNextAccount := qualityCrossAccountReplay && attemptPolicy.hasNext(attempt) && qualityAccountAttempts < holdCfg.MaxAttempts
-				if observation.rule == qualityLateShortTextRule {
-					hasNextAccount = hasNextAccount && !seenLateShortText
-					seenLateShortText = true
+				if observation.isShortTextRetry() {
+					hasNextAccount = hasNextAccount && !retriedShortText
+					retriedShortText = true
 				}
 				if hasNextAccount {
 					hasNextAccount = selection != nil && selection.hasAvailableCandidate(excluded, !quotaProbeAttempted)

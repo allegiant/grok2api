@@ -1502,14 +1502,19 @@ func TestLateShortResponsesText(t *testing.T) {
 	}
 }
 
-func TestLateShortTextWaitsForSplitCompletion(t *testing.T) {
+func TestShortTextWaitsForSplitCompletion(t *testing.T) {
 	const terminal = `data: {"type":"response.completed","response":{"usage":{"input_tokens":114482,"input_tokens_details":{"cached_tokens":114432},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}}`
+	const shortTerminal = `data: {"type":"response.completed","response":{"usage":{"input_tokens":47656,"input_tokens_details":{"cached_tokens":47616},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}}`
 	for _, tc := range []struct {
-		name, finalFrames string
-		want              QualityVerdict
+		name, previous, finalFrames string
+		firstDelay, tail            time.Duration
+		want                        QualityVerdict
 	}{
-		{"explicit zero", sse(terminal), QualityWithhold},
-		{"reasoning arrives after text", sse(`data: {"type":"response.reasoning_summary_text.delta","delta":"plan"}`, terminal), QualityDeliver},
+		{"late with explicit zero", "", sse(terminal), 32200 * time.Millisecond, 4 * time.Millisecond, QualityWithhold},
+		{"reasoning arrives after late text", "", sse(`data: {"type":"response.reasoning_summary_text.delta","delta":"plan"}`, terminal), 32200 * time.Millisecond, 4 * time.Millisecond, QualityDeliver},
+		{"repeated answer at 10.3s", " OK", sse(shortTerminal), 10297 * time.Millisecond, 3 * time.Millisecond, QualityWithhold},
+		{"different answer at 10.3s", " Another reply", sse(shortTerminal), 10297 * time.Millisecond, 3 * time.Millisecond, QualityDeliver},
+		{"matching prefix crosses hold deadline", " OK!", sse(`data: {"type":"response.output_text.delta","delta":"!"}`, shortTerminal), 29999 * time.Millisecond, 3 * time.Millisecond, QualityWithhold},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1519,7 +1524,7 @@ func TestLateShortTextWaitsForSplitCompletion(t *testing.T) {
 				done := make(chan qualityOpenPeekResult, 1)
 				start := time.Now()
 				go func() {
-					scan := qualityScanState{protocol: qualityProtocolResponses, reasoningEffort: "medium"}
+					scan := qualityScanState{protocol: qualityProtocolResponses, reasoningEffort: "medium", replyMatch: qualityReplyMatch{previous: tc.previous}}
 					replay, verdict, _, _, err := scan.peekQualityStream(t.Context(), reader, QualityRetryRuntime{}, start)
 					done <- qualityOpenPeekResult{replay, verdict, err}
 				}()
@@ -1532,7 +1537,7 @@ func TestLateShortTextWaitsForSplitCompletion(t *testing.T) {
 				}
 				preamble := sse(`data: {"type":"response.output_text.delta","delta":" "}`)
 				write(preamble)
-				time.Sleep(32200 * time.Millisecond)
+				time.Sleep(tc.firstDelay)
 				firstText := sse(`data: {"type":"response.output_text.delta","delta":"OK"}`)
 				write(firstText)
 				select {
@@ -1541,7 +1546,7 @@ func TestLateShortTextWaitsForSplitCompletion(t *testing.T) {
 					t.Fatalf("released first visible text before final evidence: %s, %v", got.verdict, got.err)
 				default:
 				}
-				time.Sleep(4 * time.Millisecond)
+				time.Sleep(tc.tail)
 				write(tc.finalFrames)
 				writer.Close()
 				got := <-done
@@ -1690,7 +1695,7 @@ func TestShouldHoldQualityStreamGates(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			request := input
 			request.Body = []byte(test.body)
-			if !inspectQualityRequestTools(request.Body).hosted {
+			if !inspectQualityRequest(request.Body, defaultQualityMinOutput).hosted {
 				t.Fatal("fixture must be classified as replay-unsafe hosted tooling")
 			}
 			if !shouldHoldQualityStream(request, nil, route, audit.OperationChat, cfg) {
@@ -1703,7 +1708,7 @@ func TestShouldHoldQualityStreamGates(t *testing.T) {
 		`{"mcp_servers":[]}`,
 		`{"web_search_options":null}`,
 	} {
-		if inspectQualityRequestTools([]byte(body)).hosted {
+		if inspectQualityRequest([]byte(body), defaultQualityMinOutput).hosted {
 			t.Fatalf("safe or empty tool metadata classified as hosted: %s", body)
 		}
 	}
@@ -1718,19 +1723,19 @@ func TestShouldHoldQualityStreamGates(t *testing.T) {
 func TestCanReplayQualityHoldAcrossAccounts(t *testing.T) {
 	t.Parallel()
 	plain := Input{Body: []byte(`{"input":"hello"}`)}
-	if !inspectQualityRequestTools(plain.Body).canReplay(nil) {
+	if !inspectQualityRequest(plain.Body, defaultQualityMinOutput).canReplay(nil) {
 		t.Fatal("stateless text request should allow account retry")
 	}
 	owned := inferencedomain.ResponseOwnership{ResponseID: "resp_1", AccountID: 1}
-	if inspectQualityRequestTools(plain.Body).canReplay(&owned) {
+	if inspectQualityRequest(plain.Body, defaultQualityMinOutput).canReplay(&owned) {
 		t.Fatal("stored response must remain pinned to its owner account")
 	}
 	hosted := Input{Body: []byte(`{"tools":[{"type":"web_search"}],"input":"hello"}`)}
-	if inspectQualityRequestTools(hosted.Body).canReplay(nil) {
+	if inspectQualityRequest(hosted.Body, defaultQualityMinOutput).canReplay(nil) {
 		t.Fatal("hosted tool must not be replayed across accounts")
 	}
 	clientTool := Input{Body: []byte(`{"tools":[{"type":"function","name":"read_file"}],"input":"hello"}`)}
-	if !inspectQualityRequestTools(clientTool.Body).canReplay(nil) {
+	if !inspectQualityRequest(clientTool.Body, defaultQualityMinOutput).canReplay(nil) {
 		t.Fatal("client-executed tool declaration is safe to retry before delivery")
 	}
 }
@@ -1980,6 +1985,7 @@ func newQualityAttemptFixture(t *testing.T, responses ...scriptedBuildResponse) 
 func TestLateShortTextOnlyRetriesOnceWithoutAccountPenalty(t *testing.T) {
 	const request = `{"model":"grok-4.6","input":"hello","reasoning":{"effort":"low"},"stream":true}`
 	const hosted = `{"model":"grok-4.6","input":"hello","reasoning":{"effort":"low"},"stream":true,"tools":[{"type":"web_search"}]}`
+	const followup = `{"model":"grok-4.6","input":[{"role":"assistant","content":"Prior reply"},{"role":"user","content":"Continue"}],"reasoning":{"effort":"low"},"stream":true}`
 	short := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "low", headerDelay: 12 * time.Millisecond, body: sse(
 		`data: {"type":"response.output_text.delta","delta":"OK"}`,
 		`data: {"type":"response.completed","response":{"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}}`,
@@ -1987,6 +1993,10 @@ func TestLateShortTextOnlyRetriesOnceWithoutAccountPenalty(t *testing.T) {
 	good := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "low", body: sse(
 		`data: {"type":"response.output_text.delta","delta":"Hello"}`,
 		`data: {"type":"response.completed","response":{"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":3}}}}`,
+	)}
+	repeated := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "low", body: sse(
+		`data: {"type":"response.output_text.delta","delta":"Prior reply"}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}}`,
 	)}
 	for _, tc := range []struct {
 		name, body, policy string
@@ -1996,6 +2006,7 @@ func TestLateShortTextOnlyRetriesOnceWithoutAccountPenalty(t *testing.T) {
 	}{
 		{"healthy retry", request, qualityRetryFailClosed, good, 2, good.body},
 		{"strict after second short reply", request, qualityRetryFailClosed, short, 2, ""},
+		{"late and repeated share one retry", followup, qualityRetryFailClosed, repeated, 2, ""},
 		{"fail open after second short reply", request, qualityRetryFailOpen, short, 2, short.body},
 		{"hosted tools cannot be replayed", hosted, qualityRetryFailClosed, good, 1, ""},
 	} {
@@ -2031,6 +2042,121 @@ func TestLateShortTextOnlyRetriesOnceWithoutAccountPenalty(t *testing.T) {
 				credential, err := f.accounts.Get(t.Context(), id)
 				if err != nil || id != f.credentials[i].ID || !credential.Enabled || credential.CooldownUntil != nil || credential.LastError == lastErrorMissingThinking {
 					t.Fatalf("unexpected account after attempt %d: id=%d, enabled=%t, cooldown=%v, last error=%q, err=%v", i+1, id, credential.Enabled, credential.CooldownUntil, credential.LastError, err)
+				}
+			}
+		})
+	}
+}
+
+func TestPreviousShortReply(t *testing.T) {
+	const previous = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checks "},{"type":"output_text","text":"complete."}]}`
+	const user = `{"role":"user","content":"Continue."}`
+	for _, tc := range []struct{ name, items, want string }{
+		{"multipart", previous + "," + user, "Checks complete."},
+		{"text content", `{"role":"assistant","content":"Done"},` + user, "Done"},
+		{"trailing reminders", previous + "," + user + `,{"role":"developer","content":"Reminder"}`, "Checks complete."},
+		{"no new user turn", previous, ""},
+		{"no earlier assistant", user, ""},
+		{"intervening tool", previous + `,{"type":"function_call_output","output":"ok"},` + user, ""},
+		{"unfinished previous answer", `{"role":"assistant","status":"incomplete","content":"Done"},` + user, ""},
+		{"newer answer", previous + "," + user + `,{"role":"assistant","content":"Other"},` + user, "Other"},
+		{"refusal", `{"role":"assistant","content":[{"type":"refusal","refusal":"No"}]},` + user, ""},
+		{"oversize", `{"role":"assistant","content":"` + strings.Repeat("a", 1024) + `"},` + user, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := inspectQualityRequest([]byte(`{"input":[`+tc.items+`]}`), defaultQualityMinOutput).previousReply
+			if got != tc.want {
+				t.Fatalf("previous reply = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRepeatedShortTextEvidence(t *testing.T) {
+	const delta = `data: {"type":"response.output_text.delta","delta":"Done"}`
+	const done = `data: {"type":"response.output_text.done","text":"Done"}`
+	const message = `{"type":"message","content":[{"type":"output_text","text":"Done"}]}`
+	const item = `data: {"type":"response.output_item.done","item":` + message + `}`
+	const usage = `"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}`
+	complete := func(fields string) string { return `data: {"type":"response.completed","response":{` + fields + `}}` }
+	for _, tc := range []struct {
+		name, effort, wire string
+		want               QualityVerdict
+	}{
+		{"parts only", "low", sse(done, complete(usage)), QualityWithhold},
+		{"content part only", "low", sse(`data: {"type":"response.content_part.done","part":{"type":"output_text","text":"Done"}}`, complete(usage)), QualityWithhold},
+		{"item only", "low", sse(item, complete(usage)), QualityWithhold},
+		{"final snapshot only", "low", sse(complete(usage + `,"output":[` + message + `]`)), QualityWithhold},
+		{"overlapping representations", "low", sse(delta, done, item, complete(usage+`,"output":[`+message+`]`)), QualityWithhold},
+		{"longer final snapshot", "low", sse(delta, complete(usage+`,"output":[{"type":"message","content":[{"type":"output_text","text":"Done today"}]}]`)), QualityDeliver},
+		{"prefix only", "low", sse(`data: {"type":"response.output_text.delta","delta":"Do"}`, complete(usage)), QualityDeliver},
+		{"real reasoning", "low", sse(delta, `data: {"type":"response.reasoning_text.delta","delta":"reviewed"}`, complete(usage)), QualityDeliver},
+		{"missing reasoning count", "low", sse(delta, complete(`"usage":{"output_tokens":7}`)), QualityDeliver},
+		{"below floor", "low", sse(delta, complete(`"usage":{"output_tokens":3,"output_tokens_details":{"reasoning_tokens":0}}`)), QualityDeliver},
+		{"reasoning disabled", "none", sse(delta, complete(usage)), QualityDeliver},
+		{"tool in final output", "low", sse(delta, complete(usage+`,"output":[`+message+`,{"type":"function_call","name":"check","arguments":"{}"}]`)), QualityDeliver},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scan := qualityScanState{protocol: qualityProtocolResponses, reasoningEffort: tc.effort, replyMatch: qualityReplyMatch{previous: "Done"}}
+			replay, verdict, obs, _, err := scan.peekQualityStream(t.Context(), io.NopCloser(strings.NewReader(tc.wire)), QualityRetryRuntime{}, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer replay.Close()
+			if verdict != tc.want || verdict == QualityWithhold && (obs.rule != qualityRepeatedShortTextRule || obs.hasTextForPenalty()) {
+				t.Fatalf("verdict=%s, rule=%s, want %s", verdict, obs.rule, tc.want)
+			}
+		})
+	}
+}
+
+func TestRepeatedShortResponsesFollowup(t *testing.T) {
+	const request = `{"model":"grok-4.7","reasoning":{"effort":"%s"},"stream":true,"input":[{"role":"assistant","content":[{"type":"output_text","text":"Checks complete."}]},{"role":"user","content":"Continue."}]}`
+	const reply = `data: {"type":"response.output_text.delta","delta":"Checks complete."}`
+	const zero = `data: {"type":"response.completed","response":{"usage":{"input_tokens":47656,"input_tokens_details":{"cached_tokens":47616},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}}`
+	bad := sse(reply, zero)
+	good := sse(`data: {"type":"response.output_text.delta","delta":"Next check."}`, zero)
+	for _, tc := range []struct {
+		name, effort, first, second, policy string
+		wantAttempts                        int
+		wantBody                            string
+	}{
+		{"retry before hold timeout", "xhigh", bad, good, qualityRetryFailClosed, 2, good},
+		{"second repeat on low effort", "low", bad, bad, qualityRetryFailClosed, 2, ""},
+		{"fail open after one retry", "medium", bad, bad, qualityRetryFailOpen, 2, bad},
+		{"different short answer", "high", good, bad, qualityRetryFailClosed, 1, good},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := func(wire string) scriptedBuildResponse {
+				return scriptedBuildResponse{status: http.StatusOK, reasoningEffort: tc.effort, body: wire}
+			}
+			f := newQualityAttemptFixture(t, response(tc.first), response(tc.second), response(good))
+			f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, AutoDisable: true, MaxAttempts: 6, OnExhausted: tc.policy})
+			result, err := f.service.CreateResponse(t.Context(), Input{RequestID: "short-followup", ClientKey: f.key, PublicModel: "grok-4.7", Streaming: true, Body: []byte(fmt.Sprintf(request, tc.effort))})
+			if tc.wantBody == "" {
+				var failure *UpstreamFailure
+				if result != nil || !errors.As(err, &failure) || failure.HTTPStatus != http.StatusServiceUnavailable || failure.Code != ErrorQualityDegraded {
+					t.Fatalf("expected quality rejection, result present=%t, err=%v", result != nil, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer result.Body.Close()
+				wire, err := io.ReadAll(result.Body)
+				result.Finalize(Usage{Reported: true, OutputTokens: 7}, "", "")
+				if err != nil || result.StatusCode != http.StatusOK || string(wire) != tc.wantBody {
+					t.Fatalf("status=%d, body=%s, err=%v", result.StatusCode, wire, err)
+				}
+			}
+			attempts := f.adapter.Attempts()
+			if len(attempts) != tc.wantAttempts {
+				t.Fatalf("attempts=%v, want %d", attempts, tc.wantAttempts)
+			}
+			for _, id := range attempts {
+				account, err := f.accounts.Get(t.Context(), id)
+				if err != nil || !account.Enabled || account.CooldownUntil != nil {
+					t.Fatalf("unexpected account penalty for %d, err=%v", id, err)
 				}
 			}
 		})

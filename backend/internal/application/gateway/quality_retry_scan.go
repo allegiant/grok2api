@@ -28,6 +28,7 @@ const (
 	qualityEmptyOutputRule             = "empty_output"
 	qualityZeroReasoningToolRule       = "tool_call_zero_reasoning"
 	qualityLateShortTextRule           = "late_short_text_zero_reasoning"
+	qualityRepeatedShortTextRule       = "repeated_short_text_zero_reasoning"
 )
 
 type qualityScanState struct {
@@ -35,6 +36,7 @@ type qualityScanState struct {
 	reasoningEffort                 string
 	defaultReasoningEffort          string
 	textDeadline                    time.Time // Set only for native Responses with a known reasoning effort.
+	replyMatch                      qualityReplyMatch
 	finalZeroReasoningOutput        *int64
 	nonTextOutput                   bool // Non-text evidence other than a client tool call or its arguments.
 	clientToolOutput                bool
@@ -77,7 +79,11 @@ func (o qualityObservation) hasCompletedText() bool {
 }
 
 func (o qualityObservation) hasTextForPenalty() bool {
-	return o.hasCompletedText() && o.rule != qualityZeroReasoningToolRule && o.rule != qualityLateShortTextRule
+	return o.hasCompletedText() && o.rule != qualityZeroReasoningToolRule && !o.isShortTextRetry()
+}
+
+func (o qualityObservation) isShortTextRetry() bool {
+	return o.rule == qualityLateShortTextRule || o.rule == qualityRepeatedShortTextRule
 }
 
 func (o qualityObservation) LogValue() slog.Value {
@@ -107,11 +113,11 @@ func (o qualityObservation) LogValue() slog.Value {
 
 func (s *qualityScanState) classify(sig QualityStreamSignals, cfg QualityRetryRuntime) (QualityVerdict, qualityObservation) {
 	verdict, rule := classifyQualityHold(sig, cfg.MinOutputTokens, cfg.LateTextMinOutputTokens)
-	minOutput := cfg.MinOutputTokens
-	if rule == qualityLateShortTextRule {
-		minOutput = cfg.LateTextMinOutputTokens
+	observation := qualityObservation{Usage: s.usage, rule: rule, minOutputTokens: cfg.MinOutputTokens, signals: sig}
+	if observation.isShortTextRetry() {
+		observation.minOutputTokens = cfg.LateTextMinOutputTokens
 	}
-	return verdict, qualityObservation{Usage: s.usage, rule: rule, minOutputTokens: minOutput, signals: sig}
+	return verdict, observation
 }
 
 type qualityReadResult struct {
@@ -240,6 +246,7 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		VisibleTokens:          visible,
 		ReportedTextTokens:     reportedText,
 		LatePlainText:          checkPlainText && s.hasVisibleText && !s.firstVisibleAt.Before(s.textDeadline),
+		MatchesPreviousReply:   checkPlainText && s.replyMatch.matches(s.terminal),
 		ExplicitZeroReasoning:  s.finalZeroReasoningOutput != nil,
 		CheckZeroReasoningTool: s.checkZeroReasoningTool && s.clientToolOutput && !s.nonTextOutput && (!s.completed || s.completedClientTool),
 		ReasoningEffort:        s.reasoningEffort,
@@ -427,6 +434,60 @@ type qualityResponsesOutputItem struct {
 	Content          []qualityResponsesContent `json:"content"`
 }
 
+// Responses can carry the same text in deltas, completed text parts, and message
+// snapshots. Compare each representation independently without retaining a second
+// copy of the reply or counting a snapshot twice.
+type qualityReplyMatch struct {
+	previous     string
+	deltas       int
+	parts        int
+	contentParts int
+	items        int
+}
+
+func (m *qualityReplyMatch) advance(offset int, fragment string) int {
+	if offset < 0 || !strings.HasPrefix(m.previous[offset:], fragment) {
+		return -1
+	}
+	return offset + len(fragment)
+}
+
+func (m *qualityReplyMatch) message(offset int, item qualityResponsesOutputItem) int {
+	if item.Type == "message" {
+		for _, part := range item.Content {
+			offset = m.advance(offset, part.Text)
+		}
+	}
+	return offset
+}
+
+func (m *qualityReplyMatch) complete(output []qualityResponsesOutputItem) {
+	if m.previous == "" || m.items < 0 || len(output) == 0 {
+		return
+	}
+	final := 0
+	for _, item := range output {
+		final = m.message(final, item)
+	}
+	if final != len(m.previous) {
+		m.items = -1
+		return
+	}
+	m.items = final
+}
+
+func (m *qualityReplyMatch) matches(terminal bool) bool {
+	if m.previous == "" || min(m.deltas, m.parts, m.contentParts, m.items) < 0 {
+		return false
+	}
+	for _, matched := range [...]int{m.items, m.contentParts, m.parts, m.deltas} {
+		if matched > 0 {
+			return !terminal || matched == len(m.previous)
+		}
+	}
+	return false
+}
+
 func noteEncryptedBytes(state *qualityScanState, blob string) {
 	if n := len(strings.TrimSpace(blob)); n > state.encryptedBytes {
 		state.encryptedBytes = n
@@ -518,18 +579,29 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 			state.hasReasoningSnapshot = true
 		}
 	case "response.content_part.added", "response.content_part.done":
+		if event.Type == "response.content_part.done" && state.replyMatch.previous != "" {
+			state.replyMatch.contentParts = state.replyMatch.advance(state.replyMatch.contentParts, event.Part.Text)
+		}
 		state.noteAggregateRunes(state.contentPartRunes(event.Part))
 	case "response.output_item.added", "response.output_item.done":
 		noteResponsesReasoningItem(state, event.Item)
+		if event.Type == "response.output_item.done" && state.replyMatch.previous != "" {
+			state.replyMatch.items = state.replyMatch.message(state.replyMatch.items, event.Item)
+		}
 		state.noteAggregateRunes(observeQualityResponsesOutputItem(state, event.Item, event.Type))
 	case "response.output_text.delta", "response.refusal.delta":
 		if event.Type == "response.refusal.delta" {
 			state.nonTextOutput = true
+		} else if state.replyMatch.previous != "" {
+			state.replyMatch.deltas = state.replyMatch.advance(state.replyMatch.deltas, event.Delta)
 		}
 		if event.Delta != "" {
 			noteVisibleContent(state, event.Delta)
 		}
 	case "response.output_text.done":
+		if state.replyMatch.previous != "" {
+			state.replyMatch.parts = state.replyMatch.advance(state.replyMatch.parts, event.Text)
+		}
 		state.noteAggregateRunes(state.textRunes(event.Text))
 	case "response.refusal.done":
 		state.nonTextOutput = true
@@ -558,6 +630,9 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		state.nonTextOutput = true
 	}
 	if event.Response != nil {
+		if event.Type == "response.completed" {
+			state.replyMatch.complete(event.Response.Output)
+		}
 		if state.responseID == "" {
 			state.responseID = event.Response.ID
 		}

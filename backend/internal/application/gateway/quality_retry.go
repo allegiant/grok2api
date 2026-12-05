@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
@@ -77,6 +78,7 @@ type QualityStreamSignals struct {
 	VisibleTokens          int64
 	ReportedTextTokens     int64 // Final, explicitly zero-reasoning usage attributable to text on a reasoning request.
 	LatePlainText          bool  // The first text arrived after the upstream attempt's observation window.
+	MatchesPreviousReply   bool  // A matching prefix while streaming, an exact match at completion.
 	ExplicitZeroReasoning  bool  // The completed Responses usage included reasoning_tokens: 0.
 	CheckZeroReasoningTool bool  // The selected effort requires reasoning evidence on this client tool turn.
 	ReasoningEffort        string
@@ -237,8 +239,8 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 		}
 		return QualityWait, ""
 	}
-	// A late first delta may precede either real reasoning or final usage.
-	if sig.LatePlainText && !sig.Terminal {
+	// Keep a possible repeat until its text diverges, reasoning arrives, or usage is final.
+	if !sig.Terminal && (sig.LatePlainText || (sig.MatchesPreviousReply && sig.VisibleTokens < minOutput)) {
 		return QualityWait, ""
 	}
 	output := sig.VisibleTokens
@@ -249,8 +251,13 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 		return QualityWait, ""
 	}
 	if output < minOutput {
-		if sig.LatePlainText && sig.Completed && sig.ExplicitZeroReasoning && sig.ReportedTextTokens >= lateTextMinOutput {
-			return QualityWithhold, qualityLateShortTextRule
+		if sig.Completed && sig.ExplicitZeroReasoning && sig.ReportedTextTokens >= lateTextMinOutput {
+			if sig.MatchesPreviousReply {
+				return QualityWithhold, qualityRepeatedShortTextRule
+			}
+			if sig.LatePlainText {
+				return QualityWithhold, qualityLateShortTextRule
+			}
 		}
 		return QualityDeliver, "short_output"
 	}
@@ -390,47 +397,105 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 	return modeldomain.SupportsReasoningForProvider(route.Provider, route.UpstreamModel)
 }
 
-type qualityRequestTools struct {
-	hosted      bool
-	localShell  bool
-	hostedShell bool
+type qualityRequest struct {
+	hosted        bool
+	localShell    bool
+	hostedShell   bool
+	previousReply string
 }
 
-func (tools qualityRequestTools) canReplay(ownership *inferencedomain.ResponseOwnership) bool {
+func (tools qualityRequest) canReplay(ownership *inferencedomain.ResponseOwnership) bool {
 	return ownership == nil && !tools.hosted
 }
 
-func inspectQualityRequestTools(body []byte) qualityRequestTools {
-	var tools qualityRequestTools
+func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
+	var request qualityRequest
 	var payload map[string]any
 	if json.Unmarshal(body, &payload) != nil || payload == nil {
-		return tools
+		return request
 	}
 	if raw, exists := payload["web_search_options"]; exists && raw != nil {
-		tools.hosted = true
+		request.hosted = true
 	}
 	if raw, exists := payload["mcp_servers"]; exists && raw != nil {
 		servers, ok := raw.([]any)
 		if !ok || len(servers) > 0 {
-			tools.hosted = true
+			request.hosted = true
 		}
 	}
-	tools.observe(payload["tools"])
+	request.observeTools(payload["tools"])
+	items, _ := payload["input"].([]any)
+	request.previousReply = previousShortReply(items, minOutput)
 	// Responses Tool Search can load declarations later in the request. Only
 	// inspect additional_tools items; arbitrary user/schema objects may also
 	// contain a field named "tools" and must not affect the retry policy.
-	items, _ := payload["input"].([]any)
 	for _, rawItem := range items {
 		item, ok := rawItem.(map[string]any)
 		if !ok || jsonNodeString(item["type"]) != "additional_tools" {
 			continue
 		}
-		tools.observe(item["tools"])
+		request.observeTools(item["tools"])
 	}
-	return tools
+	return request
 }
 
-func (tools *qualityRequestTools) observe(value any) {
+// Compare only the last assistant text followed by a new user turn. A tool
+// result or another output item in between changes the context of that reply.
+func previousShortReply(items []any, minOutput int64) string {
+	// Longer text already meets the regular floor of one token per four runes.
+	maxBytes := minOutput * 4 * utf8.UTFMax
+	sawUser := false
+	for i := len(items) - 1; i >= 0; i-- {
+		item, _ := items[i].(map[string]any)
+		switch jsonNodeString(item["type"]) {
+		case "additional_tools":
+			continue
+		case "", "message":
+		default:
+			return ""
+		}
+		switch jsonNodeString(item["role"]) {
+		case "system", "developer":
+			continue
+		case "user":
+			sawUser = true
+			continue
+		case "assistant":
+			calls, _ := item["tool_calls"].([]any)
+			refusal, _ := item["refusal"].(string)
+			if !sawUser || len(calls) > 0 || item["function_call"] != nil || refusal != "" {
+				return ""
+			}
+			if status := jsonNodeString(item["status"]); status != "" && status != "completed" {
+				return ""
+			}
+		default:
+			return ""
+		}
+		if content, ok := item["content"].(string); ok && int64(len(content)) <= maxBytes {
+			return content
+		}
+		parts, _ := item["content"].([]any)
+		var text strings.Builder
+		for _, raw := range parts {
+			part, _ := raw.(map[string]any)
+			switch jsonNodeString(part["type"]) {
+			case "text", "input_text", "output_text":
+			default:
+				return ""
+			}
+			value, ok := part["text"].(string)
+			if !ok || int64(len(value))+int64(text.Len()) > maxBytes {
+				return ""
+			}
+			text.WriteString(value)
+		}
+		return text.String()
+	}
+	return ""
+}
+
+func (tools *qualityRequest) observeTools(value any) {
 	declared, _ := value.([]any)
 	for _, rawTool := range declared {
 		tool, ok := rawTool.(map[string]any)
@@ -452,7 +517,7 @@ func (tools *qualityRequestTools) observe(value any) {
 				tools.hosted = true
 			}
 		case "namespace":
-			tools.observe(tool["tools"])
+			tools.observeTools(tool["tools"])
 		default:
 			// Default to no replay for every server/native tool, including types
 			// added by future protocol versions that this gateway does not know yet.
