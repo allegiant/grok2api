@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -168,7 +169,9 @@ type Manager struct {
 	clearanceVersion       uint64
 	clearances             map[string]clearanceState
 	lastClearanceCleanup   time.Time
+	clearanceResumeIndex   int
 	solver                 clearanceSolver
+	solverSlot             sync.Mutex
 	clearanceLock          repository.DistributedLock
 	newBuildClient         func(string, time.Duration) (requestClient, error)
 	newBuildEnvClient      func(time.Duration) (requestClient, error)
@@ -409,9 +412,8 @@ func isolationAccountIdentity(ctx context.Context, scope domain.Scope, affinity 
 	return "shared"
 }
 
-// SetClearanceLock enables cross-instance coordination for shared, fixed egress
-// nodes. Account-bound Resin clearances remain process-local because they must
-// never be persisted into the node-wide cookie fields.
+// SetClearanceLock shares browser capacity across replicas. Fixed nodes also use
+// per-node locks to share persisted results. Account-bound results stay local.
 func (m *Manager) SetClearanceLock(value repository.DistributedLock) {
 	m.clearanceMu.Lock()
 	m.clearanceLock = value
@@ -1838,7 +1840,7 @@ func (m *Manager) ensureClearance(ctx context.Context, node domain.Node, proxyUR
 	m.clearanceMu.Unlock()
 
 	result, err, _ := m.clearanceLoads.Do(key, func() (any, error) {
-		return m.refreshNode(ctx, node, proxyURL, key, persist, forceRefresh, !fallbackAllowed, refreshAfter)
+		return m.refreshNode(ctx, node, proxyURL, key, persist, forceRefresh, refreshAfter)
 	})
 	if err != nil {
 		if fallbackAllowed {
@@ -1850,7 +1852,7 @@ func (m *Manager) ensureClearance(ctx context.Context, node domain.Node, proxyUR
 	return solution.Cookies, solution.UserAgent, nil
 }
 
-func (m *Manager) refreshNode(ctx context.Context, node domain.Node, proxyURL, key string, persist, force, waitForPeer bool, refreshAfter time.Time) (clearanceSolution, error) {
+func (m *Manager) refreshNode(ctx context.Context, node domain.Node, proxyURL, key string, persist, force bool, refreshAfter time.Time) (clearanceSolution, error) {
 	m.clearanceMu.Lock()
 	cfg := m.clearanceConfig
 	solveVersion := m.clearanceVersion
@@ -1870,24 +1872,11 @@ func (m *Manager) refreshNode(ctx context.Context, node domain.Node, proxyURL, k
 	if persist && node.ID != 0 && lock != nil {
 		release, acquired, err := lock.Acquire(ctx, "egress-clearance:"+strconv.FormatUint(node.ID, 10), timeout+clearanceLockGrace)
 		if err != nil {
-			return clearanceSolution{}, fmt.Errorf("协调 Clearance 刷新: %w", err)
+			return clearanceSolution{}, fmt.Errorf("%w: 协调 Clearance 刷新: %w", domain.ErrClearanceBusy, err)
 		}
-		if !acquired {
-			if !force {
-				if solution, refreshedAt, ok := m.loadPersistedClearance(ctx, node.ID, fingerprint, bindingFingerprint, interval); ok {
-					m.cacheClearance(key, solution, refreshedAt, solveVersion, fingerprint, bindingFingerprint, interval)
-					return solution, nil
-				}
-			}
-			if waitForPeer {
-				if solution, refreshedAt, ok := m.waitPersistedClearance(ctx, node.ID, fingerprint, bindingFingerprint, interval, timeout, refreshAfter); ok {
-					m.cacheClearance(key, solution, refreshedAt, solveVersion, fingerprint, bindingFingerprint, interval)
-					return solution, nil
-				}
-			}
-			return clearanceSolution{}, errors.New("另一个实例正在刷新 Cloudflare Clearance")
+		if acquired {
+			defer release()
 		}
-		defer release()
 		if solution, refreshedAt, ok := m.loadPersistedClearance(ctx, node.ID, fingerprint, bindingFingerprint, interval); ok {
 			// A peer may have refreshed the rejected Clearance immediately before
 			// this instance acquired the distributed lock. Reuse that newer result
@@ -1898,11 +1887,41 @@ func (m *Manager) refreshNode(ctx context.Context, node domain.Node, proxyURL, k
 				return solution, nil
 			}
 		}
+		if !acquired {
+			// A pending peer may itself be busy. Avoid polling the database for its result.
+			return clearanceSolution{}, domain.ErrClearanceBusy
+		}
 	}
+	// Cache hits and other replicas' completed results do not need a browser slot.
+	slotTTL := timeout + clearanceLockGrace
+	releaseSlot, err := m.acquireSolverSlot(ctx, lock, slotTTL)
+	if err != nil {
+		return clearanceSolution{}, err
+	}
+	var releaseAt time.Time
+	defer func() {
+		if delay := time.Until(releaseAt); delay > 0 {
+			time.AfterFunc(delay, releaseSlot)
+		} else {
+			releaseSlot()
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return clearanceSolution{}, err
+	}
+	cfg.Timeout = timeout
+	started := time.Now()
 	solveCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	solution, err := solver.Solve(solveCtx, cfg, proxyURL)
 	if err != nil {
+		if !errors.Is(err, errSolverNotSubmitted) {
+			releaseAt = time.Now().Add(clearanceLockGrace)
+			if solveCtx.Err() != nil || errors.Is(err, errSolverUnconfirmed) {
+				// Closing the HTTP connection cannot confirm that remote Chromium exited.
+				releaseAt = started.Add(slotTTL)
+			}
+		}
 		m.recordClearanceError(ctx, node, persist)
 		return clearanceSolution{}, fmt.Errorf("刷新出口 %q 的 Cloudflare Clearance: %w", node.Name, err)
 	}
@@ -1937,22 +1956,30 @@ func (m *Manager) refreshNode(ctx context.Context, node domain.Node, proxyURL, k
 	return solution, nil
 }
 
-func (m *Manager) waitPersistedClearance(ctx context.Context, nodeID uint64, fingerprint, bindingFingerprint string, interval, timeout time.Duration, refreshAfter time.Time) (clearanceSolution, time.Time, bool) {
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-waitCtx.Done():
-			return clearanceSolution{}, time.Time{}, false
-		case <-ticker.C:
-			if solution, refreshedAt, ok := m.loadPersistedClearance(waitCtx, nodeID, fingerprint, bindingFingerprint, interval); ok &&
-				(refreshAfter.IsZero() || refreshedAt.After(refreshAfter)) {
-				return solution, refreshedAt, true
-			}
-		}
+// Web, Console, background maintenance and manual refreshes use one slot.
+// Reject new work immediately, including when the shared lock store is unavailable.
+func (m *Manager) acquireSolverSlot(ctx context.Context, lock repository.DistributedLock, ttl time.Duration) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	if !m.solverSlot.TryLock() {
+		return nil, domain.ErrClearanceBusy
+	}
+	if lock == nil {
+		return m.solverSlot.Unlock, nil
+	}
+	release, acquired, err := lock.Acquire(ctx, "egress-clearance:browser", ttl)
+	if err != nil || !acquired {
+		m.solverSlot.Unlock()
+		if err != nil {
+			return nil, fmt.Errorf("%w: 协调浏览器刷新名额: %w", domain.ErrClearanceBusy, err)
+		}
+		return nil, domain.ErrClearanceBusy
+	}
+	return func() {
+		release()
+		m.solverSlot.Unlock()
+	}, nil
 }
 
 func (m *Manager) loadPersistedClearance(ctx context.Context, nodeID uint64, fingerprint, bindingFingerprint string, interval time.Duration) (clearanceSolution, time.Time, bool) {
@@ -2076,7 +2103,7 @@ func (m *Manager) recordClearanceError(ctx context.Context, node domain.Node, pe
 func (m *Manager) RefreshClearance(ctx context.Context, nodeID uint64) error {
 	if nodeID == 0 {
 		_, err, _ := m.clearanceLoads.Do("direct", func() (any, error) {
-			return m.refreshNode(ctx, domain.Node{Name: "direct", Scope: domain.ScopeWeb, Enabled: true}, "", "direct", false, true, true, time.Time{})
+			return m.refreshNode(ctx, domain.Node{Name: "direct", Scope: domain.ScopeWeb, Enabled: true}, "", "direct", false, true, time.Time{})
 		})
 		return err
 	}
@@ -2100,7 +2127,7 @@ func (m *Manager) RefreshClearance(ctx context.Context, nodeID uint64) error {
 	}
 	key := clearanceCacheKey(node.ID, proxyURL, false)
 	_, err, _ = m.clearanceLoads.Do(key, func() (any, error) {
-		return m.refreshNode(ctx, node, proxyURL, key, true, true, true, time.Time{})
+		return m.refreshNode(ctx, node, proxyURL, key, true, true, time.Time{})
 	})
 	return err
 }
@@ -2214,7 +2241,8 @@ func (m *Manager) invalidateClearanceKey(key string, client requestClient) {
 func (m *Manager) RefreshDueClearances(ctx context.Context, force bool) error {
 	m.clearanceMu.Lock()
 	cfg := m.clearanceConfig
-	direct := m.clearances["direct"]
+	directUsed := m.clearances["direct"].used
+	resumeIndex := m.clearanceResumeIndex
 	version := m.clearanceVersion
 	m.clearanceMu.Unlock()
 	if cfg.Mode != "flaresolverr" {
@@ -2226,13 +2254,17 @@ func (m *Manager) RefreshDueClearances(ctx context.Context, force bool) error {
 	if err != nil {
 		return err
 	}
+	eligible := func(node domain.Node) bool { return node.Enabled && isGrokWebScope(node.Scope) }
+	if directUsed || force && !slices.ContainsFunc(nodes, eligible) {
+		nodes = append(slices.Clip(nodes), domain.Node{Name: "direct", Scope: domain.ScopeWeb, Enabled: true})
+	}
 	var refreshErrors []error
-	webNodeCount := 0
-	for _, node := range nodes {
-		if !node.Enabled || !isGrokWebScope(node.Scope) {
+	for offset := range nodes {
+		index := (resumeIndex + offset) % len(nodes)
+		node := nodes[index]
+		if !eligible(node) {
 			continue
 		}
-		webNodeCount++
 		proxyURL, decryptErr := m.cipher.Decrypt(node.EncryptedProxyURL)
 		if decryptErr != nil {
 			refreshErrors = append(refreshErrors, decryptErr)
@@ -2253,7 +2285,7 @@ func (m *Manager) RefreshDueClearances(ctx context.Context, force bool) error {
 		state, known := m.clearances[key]
 		m.clearanceMu.Unlock()
 		fingerprint := clearanceFingerprint(cfg, proxyURL)
-		memoryFresh := known && !state.invalid && state.version == version && state.fingerprint == fingerprint && now.Sub(state.refreshedAt) < interval
+		memoryFresh := known && !state.invalid && state.userAgent != "" && state.version == version && state.fingerprint == fingerprint && now.Sub(state.refreshedAt) < interval
 		persistedFresh := (!known || !state.invalid) && node.ClearanceRefreshedAt != nil && node.ClearanceFingerprint == fingerprint && now.Sub(*node.ClearanceRefreshedAt) < interval
 		if !force && (memoryFresh || persistedFresh) {
 			continue
@@ -2264,19 +2296,17 @@ func (m *Manager) RefreshDueClearances(ctx context.Context, force bool) error {
 			refreshAfter = state.refreshedAt
 		}
 		_, refreshErr, _ := m.clearanceLoads.Do(key, func() (any, error) {
-			return m.refreshNode(ctx, node, proxyURL, key, true, refreshForce, false, refreshAfter)
+			return m.refreshNode(ctx, node, proxyURL, key, node.ID != 0, refreshForce, refreshAfter)
 		})
 		if refreshErr != nil {
 			refreshErrors = append(refreshErrors, refreshErr)
-		}
-	}
-	shouldUseDirect := direct.used || force && webNodeCount == 0
-	if shouldUseDirect && (force || direct.invalid || direct.userAgent == "" || direct.version != version || now.Sub(direct.refreshedAt) >= interval) {
-		_, err, _ := m.clearanceLoads.Do("direct", func() (any, error) {
-			return m.refreshNode(ctx, domain.Node{Name: "direct", Scope: domain.ScopeWeb, Enabled: true}, "", "direct", false, force, false, time.Time{})
-		})
-		if err != nil {
-			refreshErrors = append(refreshErrors, err)
+			if errors.Is(refreshErr, domain.ErrClearanceBusy) {
+				// Resume here so a failing earlier node cannot starve the rest of the list.
+				m.clearanceMu.Lock()
+				m.clearanceResumeIndex = index
+				m.clearanceMu.Unlock()
+				return errors.Join(refreshErrors...)
+			}
 		}
 	}
 	return errors.Join(refreshErrors...)

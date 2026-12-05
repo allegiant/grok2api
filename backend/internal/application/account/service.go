@@ -19,6 +19,7 @@ import (
 
 	egressapp "github.com/chenyme/grok2api/backend/internal/application/egress"
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
+	egressdomain "github.com/chenyme/grok2api/backend/internal/domain/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
 	"github.com/chenyme/grok2api/backend/internal/pkg/batch"
@@ -3128,7 +3129,7 @@ func (s *Service) ReconcileRateLimit(ctx context.Context, id uint64, mode string
 				}
 				// Keep the last known snapshot. The adapter reports binding conflicts
 				// at the source. The worker can retry transient failures.
-				if !errors.Is(err, provider.ErrQuotaBinding) && !IsQuotaAccountUnavailable(err) {
+				if shouldQueueFailedQuotaRefresh(err) {
 					s.QueueQuotaRefresh(id, mode)
 					s.logger.Warn("console_rate_limit_quota_probe_failed", "account_id", id, "mode", mode, "error", err)
 				}
@@ -3667,14 +3668,17 @@ func (s *Service) runQuotaRefresh(parent context.Context, request quotaRefreshRe
 		} else if IsQuotaAccountUnavailable(refreshErr) {
 			refreshOutcome = "account_unavailable"
 		} else if refreshErr != nil || !acquired {
-			if errors.Is(refreshErr, provider.ErrEgressBlocked) {
+			retryAfter := provider.ErrorRetryAfter(refreshErr)
+			if errors.Is(refreshErr, egressdomain.ErrClearanceBusy) {
+				retryAfter = quotaRefreshBackoffMax
+			} else if errors.Is(refreshErr, provider.ErrEgressBlocked) {
 				// The adapter already logged the egress block once; every
 				// account behind it waits for the shared cool-down.
-				s.logger.Debug("quota_refresh_egress_blocked", "account_id", request.accountID, "mode", refreshMode, "retry_after", provider.ErrorRetryAfter(refreshErr))
+				s.logger.Debug("quota_refresh_egress_blocked", "account_id", request.accountID, "mode", refreshMode, "retry_after", retryAfter)
 			} else if refreshErr != nil && !errors.Is(refreshErr, context.Canceled) {
 				s.logger.Warn("quota_refresh_failed", "account_id", request.accountID, "mode", refreshMode, "error", refreshErr)
 			}
-			s.deferQuotaRefreshAfter(request.key, provider.ErrorRetryAfter(refreshErr))
+			s.deferQuotaRefreshAfter(request.key, retryAfter)
 			perfmetrics.Default.Add("quota_refresh_events", perfmetrics.Labels{Subsystem: "quota", Stage: "refresh", Outcome: "retry"}, 1)
 			return
 		}
@@ -4094,11 +4098,16 @@ func (s *Service) syncConsoleQuotaAccounts(ctx context.Context, operation string
 			// queuing the same account locally only creates a trailing duplicate probe.
 			return nil
 		}
-		if refreshErr != nil && !errors.Is(refreshErr, provider.ErrQuotaBinding) && !IsQuotaAccountUnavailable(refreshErr) && workCtx.Err() == nil {
+		if shouldQueueFailedQuotaRefresh(refreshErr) && workCtx.Err() == nil {
 			s.QueueQuotaRefresh(id, "console")
 		}
 		return refreshErr
 	})
+}
+
+func shouldQueueFailedQuotaRefresh(err error) bool {
+	return err != nil && !errors.Is(err, egressdomain.ErrClearanceBusy) &&
+		!errors.Is(err, provider.ErrQuotaBinding) && !IsQuotaAccountUnavailable(err)
 }
 
 func (s *Service) refreshConsoleQuotaModeLocked(ctx context.Context, id uint64, mode string) (accountdomain.QuotaWindow, error) {

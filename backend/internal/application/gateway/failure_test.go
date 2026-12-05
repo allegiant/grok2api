@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
+	egressdomain "github.com/chenyme/grok2api/backend/internal/domain/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/pkg/neterror"
 )
@@ -20,6 +21,19 @@ func (responseHeaderTimeoutTestError) Error() string {
 
 func (responseHeaderTimeoutTestError) Timeout() bool   { return true }
 func (responseHeaderTimeoutTestError) Temporary() bool { return true }
+
+func TestClearanceBusyDoesNotRotateOrBlameAccounts(t *testing.T) {
+	err := errors.Join(egressdomain.ErrClearanceBusy, errors.New("private lock store details"))
+	failure := newTransportUpstreamFailure(err, 42, "test")
+	if failure.HTTPStatus != http.StatusServiceUnavailable || failure.Code != "egress_clearance_busy" || failure.PublicMessage != egressdomain.ErrClearanceBusy.Error() || failure.AccountScoped {
+		t.Fatalf("failure = %#v", failure)
+	}
+	for _, p := range []accountdomain.Provider{accountdomain.ProviderWeb, accountdomain.ProviderConsole} {
+		if isRetryableTransportFailure(p, err) {
+			t.Fatalf("%s would switch accounts while the browser is busy", p)
+		}
+	}
+}
 
 func TestTransportUpstreamFailureClassifiesProviderStreamIdleTimeout(t *testing.T) {
 	failure := newTransportUpstreamFailure(neterror.ErrUpstreamStreamIdleTimeout, 42, "web")

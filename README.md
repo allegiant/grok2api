@@ -443,6 +443,10 @@ Then use `http://flaresolverr:8191` under **Runtime Settings → Media & Network
 
 `Manual` never invokes FlareSolverr. The on-demand mode can make the first request without a managed Clearance; if Cloudflare rejects it, the next lease performs one deduplicated solve.
 
+Web, Console, manual refreshes and scheduled maintenance share one browser slot. Gateway replicas using the same Redis runtime share that slot as well. While it is occupied, other bindings can serve a usable cached result. Inference requests that need a new browser receive HTTP 503. A failed browser refresh backs off for 30 seconds. If the connection ends before the gateway can confirm completion, the slot stays reserved until the original refresh timeout plus 30 seconds.
+
+If disk I/O stalls, switch to **Manual** to stop new browser work. FlareSolverr still owns tasks already in progress. The optional Compose service limits the container to one CPU and 256 processes or threads. For a separately deployed FlareSolverr, apply those limits in its own Compose service and redeploy it.
+
 The egress layer retries only connection failures known to occur before request submission. It does not replay submitted generation requests, authentication failures, exhausted quotas, or upstream rate limits.
 
 When a fixed proxy enters cooldown after a transport failure, grok2api starts an independent connectivity probe immediately. Concurrent failures share one probe. A later request bound to that node waits for at most five seconds, reloads persisted node state after a healthy probe, and continues without waiting for the full cooldown. An unhealthy probe preserves the cooldown. Proxy-pool leases use fresh tunnels, so one rotating exit failure never cools the whole pool. See [Immediate egress failure probe and bounded retry](./backend/internal/infra/egress/FAILURE_RETRY.md) for the design and safety invariants.

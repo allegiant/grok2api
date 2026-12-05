@@ -1,6 +1,9 @@
 package egress
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 type Mode string
 
@@ -11,6 +14,9 @@ const (
 )
 
 const LastErrorTransport = "transport error"
+
+// ErrClearanceBusy means the gateway did not start another browser refresh.
+var ErrClearanceBusy = errors.New("出口浏览器刷新繁忙，请稍后重试")
 
 type Scope string
 

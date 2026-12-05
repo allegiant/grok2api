@@ -20,6 +20,8 @@ import (
 const maxFlareSolverrResponseBytes = 2 << 20
 
 var (
+	errSolverNotSubmitted   = errors.New("FlareSolverr 请求未发送")
+	errSolverUnconfirmed    = errors.New("无法确认 FlareSolverr 的浏览器任务已结束")
 	proxyCredentialPattern  = regexp.MustCompile(`(?i)\b(https?|socks4a?|socks5h?)://[^\s/@:]+:[^\s/@]+@`)
 	tunnelCredentialPattern = regexp.MustCompile(`(?i)\b(?:trojan|vless)://[^\s/@]+@|\b(?:ss|vmess)://[^\s,;]+`)
 	bearerCredentialPattern = regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._~+/=-]+`)
@@ -47,11 +49,11 @@ type flaresolverrSolver struct{}
 
 func (flaresolverrSolver) Solve(ctx context.Context, cfg ClearanceConfig, proxyURL string) (clearanceSolution, error) {
 	if parsedProxy, parseErr := url.Parse(proxyURL); parseErr == nil && tunnelproxy.IsSupportedScheme(parsedProxy.Scheme) {
-		return clearanceSolution{}, errors.New("FlareSolverr 暂不支持 Trojan、VLESS、SS 或 VMess 隧道代理")
+		return clearanceSolution{}, fmt.Errorf("%w: FlareSolverr 暂不支持 Trojan、VLESS、SS 或 VMess 隧道代理", errSolverNotSubmitted)
 	}
 	endpoint, err := flaresolverrEndpoint(cfg.FlareSolverrURL)
 	if err != nil {
-		return clearanceSolution{}, err
+		return clearanceSolution{}, fmt.Errorf("%w: %w", errSolverNotSubmitted, err)
 	}
 	target := strings.TrimSpace(cfg.TargetURL)
 	if target == "" {
@@ -67,11 +69,11 @@ func (flaresolverrSolver) Solve(ctx context.Context, cfg ClearanceConfig, proxyU
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return clearanceSolution{}, fmt.Errorf("编码 FlareSolverr 请求: %w", err)
+		return clearanceSolution{}, fmt.Errorf("%w: 编码 FlareSolverr 请求: %w", errSolverNotSubmitted, err)
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return clearanceSolution{}, fmt.Errorf("创建 FlareSolverr 请求: %w", err)
+		return clearanceSolution{}, fmt.Errorf("%w: 创建 FlareSolverr 请求: %w", errSolverNotSubmitted, err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 	client := &http.Client{
@@ -82,12 +84,12 @@ func (flaresolverrSolver) Solve(ctx context.Context, cfg ClearanceConfig, proxyU
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return clearanceSolution{}, fmt.Errorf("调用 FlareSolverr: %w", err)
+		return clearanceSolution{}, fmt.Errorf("调用 FlareSolverr: %w: %w", errSolverUnconfirmed, err)
 	}
 	defer response.Body.Close()
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxFlareSolverrResponseBytes+1))
 	if err != nil {
-		return clearanceSolution{}, fmt.Errorf("读取 FlareSolverr 响应: %w", err)
+		return clearanceSolution{}, fmt.Errorf("读取 FlareSolverr 响应: %w: %w", errSolverUnconfirmed, err)
 	}
 	if len(responseBody) > maxFlareSolverrResponseBytes {
 		return clearanceSolution{}, errors.New("FlareSolverr 响应过大")

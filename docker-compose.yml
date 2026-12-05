@@ -46,6 +46,8 @@ services:
   #   container_name: flaresolverr
   #   image: ghcr.io/flaresolverr/flaresolverr:latest
   #   profiles: ["flaresolverr"]
+  #   cpus: 1.0
+  #   pids_limit: 256
   #   environment:
   #     TZ: Asia/Shanghai
   #     LOG_LEVEL: info

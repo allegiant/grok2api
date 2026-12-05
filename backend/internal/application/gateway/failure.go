@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	egressdomain "github.com/chenyme/grok2api/backend/internal/domain/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	neterrorpkg "github.com/chenyme/grok2api/backend/internal/pkg/neterror"
 )
@@ -215,7 +216,9 @@ func ClassifyUpstreamHTTPError(status int, body []byte) (string, string) {
 func newTransportUpstreamFailure(err error, accountID uint64, accountName string) *UpstreamFailure {
 	code, message := "upstream_network_error", "连接上游服务失败"
 	status := http.StatusBadGateway
-	if neterrorpkg.IsResponseHeaderTimeout(err) {
+	if errors.Is(err, egressdomain.ErrClearanceBusy) {
+		status, code, message = http.StatusServiceUnavailable, "egress_clearance_busy", egressdomain.ErrClearanceBusy.Error()
+	} else if neterrorpkg.IsResponseHeaderTimeout(err) {
 		status, code, message = http.StatusGatewayTimeout, "upstream_header_timeout", "等待上游响应头超时"
 	} else if neterrorpkg.IsUpstreamStreamIdleTimeout(err) {
 		status, code, message = http.StatusGatewayTimeout, "upstream_stream_idle_timeout", "上游响应长时间无数据"

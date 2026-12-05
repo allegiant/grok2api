@@ -1549,6 +1549,8 @@ func (h *Handler) writeError(c *gin.Context, err error) {
 		response.Error(c, http.StatusServiceUnavailable, "egressOperationsUnavailable", "代理运营功能暂不可用")
 	case errors.Is(err, egressapp.ErrSubscriptionSync):
 		response.Error(c, http.StatusBadGateway, "egressSubscriptionSyncFailed", "代理订阅同步失败")
+	case errors.Is(err, egressdomain.ErrClearanceBusy):
+		response.Error(c, http.StatusServiceUnavailable, "clearanceRefreshBusy", egressdomain.ErrClearanceBusy.Error())
 	case errors.Is(err, egressapp.ErrClearanceUnavailable):
 		response.Error(c, http.StatusConflict, "clearanceRefreshUnavailable", err.Error())
 	case errors.Is(err, egressapp.ErrQualityProbeUnavailable):

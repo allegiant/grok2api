@@ -16,6 +16,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/domain/clientkey"
+	egressdomain "github.com/chenyme/grok2api/backend/internal/domain/egress"
 	"github.com/chenyme/grok2api/backend/internal/domain/media"
 	"github.com/chenyme/grok2api/backend/internal/domain/model"
 	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
@@ -649,6 +650,14 @@ func (s *Service) runVideoJob(parent context.Context, job media.Job, route model
 		captureVideoAttempt(failureAttempts, lease.Credential, attemptStarted, err)
 		if parent.Err() != nil {
 			s.deferVideoJob(parent, job)
+			return
+		}
+
+		if errors.Is(err, egressdomain.ErrClearanceBusy) {
+			lease.Release()
+			applyMediaJobEgress(&job, egressTrace, route.Provider)
+			failure := newTransportUpstreamFailure(err, credential.ID, credential.Name)
+			s.failVideoJob(parent, job, failure.Code, egressdomain.ErrClearanceBusy, 0, failureAttempts.snapshot())
 			return
 		}
 

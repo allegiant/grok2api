@@ -25,6 +25,7 @@ import (
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/domain/clientkey"
+	egressdomain "github.com/chenyme/grok2api/backend/internal/domain/egress"
 	inferencedomain "github.com/chenyme/grok2api/backend/internal/domain/inference"
 	mediadomain "github.com/chenyme/grok2api/backend/internal/domain/media"
 	modeldomain "github.com/chenyme/grok2api/backend/internal/domain/model"
@@ -1851,6 +1852,9 @@ func auditRequestSucceeded(statusCode int, errorCode string) bool {
 }
 
 func isRetryableTransportFailure(providerValue accountdomain.Provider, err error) bool {
+	if errors.Is(err, egressdomain.ErrClearanceBusy) {
+		return false
+	}
 	return providerValue != accountdomain.ProviderBuild || !neterrorpkg.IsResponseHeaderTimeout(err)
 }
 

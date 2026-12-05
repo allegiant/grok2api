@@ -17,6 +17,7 @@ import (
 	accountapp "github.com/chenyme/grok2api/backend/internal/application/account"
 	accountsyncapp "github.com/chenyme/grok2api/backend/internal/application/accountsync"
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
+	egressdomain "github.com/chenyme/grok2api/backend/internal/domain/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/repository"
 	"github.com/chenyme/grok2api/backend/internal/shared/response"
@@ -1188,6 +1189,9 @@ func (h *Handler) writeQuotaRefreshError(c *gin.Context, err error, snapshotSave
 	switch {
 	case snapshotSaved:
 		code, message = "quotaRefreshFollowUpFailed", "额度已更新，但后续状态同步失败。请检查账号状态。"
+	case errors.Is(err, egressdomain.ErrClearanceBusy):
+		response.Error(c, http.StatusServiceUnavailable, "clearanceRefreshBusy", egressdomain.ErrClearanceBusy.Error())
+		return
 	case errors.Is(err, provider.ErrQuotaBinding):
 		code, message = "quotaRefreshBindingConflict", "当前节点的作用域不匹配。请在「代理配置」中为此账号绑定 Grok Web 节点，再同步额度。"
 	case errors.Is(err, provider.ErrConsoleUnlinked):
