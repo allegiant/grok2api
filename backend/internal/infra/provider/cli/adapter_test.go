@@ -416,6 +416,38 @@ func TestGrokTurnIndexRequiresStableSession(t *testing.T) {
 	}
 }
 
+func TestClearReasoningReplayDropsCachedPlanes(t *testing.T) {
+	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewAdapter(Config{BaseURL: "https://build.test/v1", FallbackBaseURL: "https://xai.test/v1"}, cipher)
+	replay := reasoningreplay.New(memory.NewReasoningReplayStore(8), reasoningreplay.Config{Enabled: true, TTL: time.Hour}, nil)
+	adapter.SetReasoningReplay(replay)
+	raw := make([]byte, 256)
+	for index := range raw {
+		raw[index] = byte(index)
+	}
+	payload := []byte(`{"output":[{"type":"reasoning","encrypted_content":"` + base64.RawStdEncoding.EncodeToString(raw) + `"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}`)
+	request := provider.ResponseResourceRequest{ReasoningReplayKey: "client-session"}
+	body := []byte(`{"input":[{"type":"message","role":"user","content":"next"}]}`)
+	var keys []string
+	for _, base := range []string{adapter.primaryBaseURL(), adapter.fallbackBaseURL()} {
+		key := adapter.scopedReasoningReplayKey(request, base)
+		keys = append(keys, key)
+		replay.StoreFromCompleted(t.Context(), "grok-4.5", key, payload)
+		if updated := replay.Apply(t.Context(), "grok-4.5", key, body); !bytes.Contains(updated, []byte(`"type":"reasoning"`)) {
+			t.Fatalf("plane %s did not store replay: %s", base, updated)
+		}
+	}
+	adapter.ClearReasoningReplay(t.Context(), "grok-4.5", "client-session")
+	for _, key := range keys {
+		if updated := replay.Apply(t.Context(), "grok-4.5", key, body); bytes.Contains(updated, []byte(`"type":"reasoning"`)) {
+			t.Fatalf("replay survived clear: %s", updated)
+		}
+	}
+}
+
 func TestForwardResponseReplaysReasoningAcrossAccountsAndMessagesTurns(t *testing.T) {
 	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	if err != nil {

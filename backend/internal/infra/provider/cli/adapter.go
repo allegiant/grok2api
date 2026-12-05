@@ -528,6 +528,27 @@ func recoveredAttempts(primary *provider.RecoveredAttempt, recovery reasoningRec
 	return attempts
 }
 
+// ClearReasoningReplay drops reasoning cached for both inference planes.
+// A withheld degraded completion must not be injected into the next account.
+func (a *Adapter) ClearReasoningReplay(ctx context.Context, model, replaySeed string) {
+	if a == nil || a.replay == nil || strings.TrimSpace(model) == "" || strings.TrimSpace(replaySeed) == "" {
+		return
+	}
+	request := provider.ResponseResourceRequest{ReasoningReplayKey: replaySeed}
+	seen := make(map[string]struct{}, 2)
+	for _, base := range []string{a.primaryBaseURL(), a.fallbackBaseURL()} {
+		key := a.scopedReasoningReplayKey(request, base)
+		if key == "" {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		a.replay.Clear(ctx, model, key)
+	}
+}
+
 func (a *Adapter) shouldCaptureReplay(request provider.ResponseResourceRequest, resp *http.Response, replayKey string) bool {
 	if a.replay == nil || !a.replay.Enabled() || resp == nil {
 		return false

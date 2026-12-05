@@ -710,6 +710,12 @@ type ResponseAdapter interface {
 	ForwardResponse(ctx context.Context, request ResponseResourceRequest) (*Response, error)
 }
 
+// ReasoningReplayCleaner drops cached reasoning that a withheld response must
+// not inject into the next account.
+type ReasoningReplayCleaner interface {
+	ClearReasoningReplay(ctx context.Context, model, replaySeed string)
+}
+
 type ModelCatalogAdapter interface {
 	Adapter
 	ListModels(ctx context.Context, credential account.Credential) ([]string, error)
@@ -977,6 +983,23 @@ func NewRegistry(adapters ...Adapter) *Registry {
 func (r *Registry) Get(value account.Provider) (Adapter, bool) {
 	adapter, ok := r.adapters[value]
 	return adapter, ok
+}
+
+// ClearReasoningReplay removes one session's cached reasoning when the
+// adapter supports it. Adapters without a replay cache are a no-op.
+func (r *Registry) ClearReasoningReplay(ctx context.Context, value account.Provider, model, replaySeed string) {
+	if r == nil {
+		return
+	}
+	adapter, ok := r.Get(value)
+	if !ok {
+		return
+	}
+	cleaner, ok := adapter.(ReasoningReplayCleaner)
+	if !ok {
+		return
+	}
+	cleaner.ClearReasoningReplay(ctx, model, replaySeed)
 }
 
 // ResolveModelAlias returns the canonical internal route for a hidden compatibility model name.

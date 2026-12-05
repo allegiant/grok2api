@@ -4317,8 +4317,8 @@ func TestQualityProbeSelectionFailureOmitsRequestAudit(t *testing.T) {
 
 	_, err = service.CreateChatCompletion(ctx, Input{
 		RequestID: "quality-probe-pinned-missing", ClientKey: clientKey, PublicModel: model,
-		Body:               []byte(`{"model":"grok-probe-audit","messages":[{"role":"user","content":"probe"}]}`),
-		Streaming:          true, ForcedEgressNodeID: 7, ForcedAccountID: 13088,
+		Body:      []byte(`{"model":"grok-probe-audit","messages":[{"role":"user","content":"probe"}]}`),
+		Streaming: true, ForcedEgressNodeID: 7, ForcedAccountID: 13088,
 	})
 	var unavailable *SelectionUnavailableError
 	if !errors.As(err, &unavailable) || unavailable.Reason != SelectionPinnedUnavailable {
@@ -4488,6 +4488,8 @@ type scriptedBuildAdapter struct {
 	mu               sync.Mutex
 	attempts         []uint64
 	transientRetries []int
+	promptCacheKeys  []string
+	idempotencyIDs   []string
 	responses        map[uint64][]scriptedBuildResponse
 	refreshes        atomic.Int64
 	lastRateLimit    *provider.RateLimitMetadata
@@ -4505,6 +4507,8 @@ func (a *scriptedBuildAdapter) ForwardResponse(_ context.Context, request provid
 	defer a.mu.Unlock()
 	a.attempts = append(a.attempts, request.Credential.ID)
 	a.transientRetries = append(a.transientRetries, request.TransientRetry)
+	a.promptCacheKeys = append(a.promptCacheKeys, request.PromptCacheKey)
+	a.idempotencyIDs = append(a.idempotencyIDs, request.IdempotencyID)
 	queue := a.responses[request.Credential.ID]
 	if len(queue) == 0 {
 		return &provider.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"resp-default"}`))}, nil
@@ -4546,6 +4550,16 @@ func (a *scriptedBuildAdapter) TransientRetries() []int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]int(nil), a.transientRetries...)
+}
+func (a *scriptedBuildAdapter) PromptCacheKeys() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.promptCacheKeys...)
+}
+func (a *scriptedBuildAdapter) IdempotencyIDs() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.idempotencyIDs...)
 }
 
 type systemicForbiddenAdapter struct {

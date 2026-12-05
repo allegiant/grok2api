@@ -23,6 +23,19 @@ func TestResolveBuildSessionIdentityIsStableAndTenantIsolated(t *testing.T) {
 	}
 }
 
+func TestQualityRetrySessionChangesPerAttempt(t *testing.T) {
+	first := nextQualityRetrySession("session-a", 1)
+	if first == "" || first == "session-a" || first != nextQualityRetrySession("session-a", 1) {
+		t.Fatalf("retry session = %q", first)
+	}
+	if second := nextQualityRetrySession("session-a", 2); second == first {
+		t.Fatalf("attempts shared session %q", second)
+	}
+	if other := nextQualityRetrySession("session-b", 1); other == first {
+		t.Fatalf("sessions shared retry identity %q", other)
+	}
+}
+
 func TestEnsureBuildComposerSessionIdentityIsRequestStable(t *testing.T) {
 	empty := buildSessionIdentity{}
 	first := ensureBuildComposerSessionIdentity(empty, 7, accountdomain.ProviderBuild, modeldomain.GrokComposer25Fast, "request-1")

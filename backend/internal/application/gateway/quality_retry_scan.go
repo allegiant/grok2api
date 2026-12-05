@@ -904,12 +904,60 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 	var held bytes.Buffer
 	holdTimer := time.NewTimer(holdTimeout)
 	defer holdTimer.Stop()
+	var switchTimer *time.Timer
+	var switchFired <-chan time.Time
+	defer func() {
+		if switchTimer != nil {
+			switchTimer.Stop()
+		}
+	}()
+	disarmDegradedSwitch := func() {
+		if switchTimer == nil {
+			return
+		}
+		sig := state.signals()
+		if !sig.HasThinking && !sig.HasReasoningDelta && !sig.HasReasoningSnapshot && sig.ReasoningTokens == 0 && !state.clientToolOutput && !state.nonTextOutput && !state.otherOutput {
+			return
+		}
+		switchTimer.Stop()
+		switchTimer = nil
+		switchFired = nil
+	}
+	// Arm once the answer has passed the floor with no reasoning evidence.
+	// The timer stays disarmed for tools and for replies that are still short.
+	armDegradedSwitch := func() {
+		if switchTimer != nil || state.clientToolOutput || state.nonTextOutput || state.otherOutput {
+			return
+		}
+		sig := state.signals()
+		if sig.HasThinking || sig.HasReasoningDelta || sig.HasReasoningSnapshot || sig.ReasoningTokens > 0 || sig.VisibleTokens < cfg.MinOutputTokens {
+			return
+		}
+		grace := qualityDegradedSwitchGrace
+		if holdTimeout > 0 && grace > holdTimeout {
+			grace = holdTimeout
+		}
+		switchTimer = time.NewTimer(grace)
+		switchFired = switchTimer.C
+	}
+	expireHold := func() (io.ReadCloser, QualityVerdict, qualityObservation, string, error, bool) {
+		state.holdExpired = true
+		sig := state.signals()
+		sig.HoldExpired = true
+		verdict, observation := state.classify(sig, cfg)
+		if verdict == QualityWait {
+			return nil, QualityWait, qualityObservation{}, "", nil, false
+		}
+		return newPrefixReplay(&held, pump), verdict, observation, state.responseID, nil, true
+	}
 	for {
 		sig := state.signals()
 		verdict, observation := state.classify(sig, cfg)
 		if verdict != QualityWait {
 			return newPrefixReplay(&held, pump), verdict, observation, state.responseID, nil
 		}
+		disarmDegradedSwitch()
+		armDegradedSwitch()
 		// A completed empty stream must rotate immediately. Waiting for idle
 		// timeout after response.completed / [DONE] surfaces HTTP 200 with 0
 		// tokens and makes Grok TUI retry for 50–120s.
@@ -930,10 +978,38 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 			_ = pump.Close()
 			return io.NopCloser(bytes.NewReader(held.Bytes())), QualityWait, qualityObservation{Usage: state.usage}, state.responseID, qualityPeekAbortError(ctx, ctx.Err())
 		case <-holdTimer.C:
-			state.holdExpired = true
-			sig.HoldExpired = true
-			if verdict, observation := state.classify(sig, cfg); verdict != QualityWait {
-				return newPrefixReplay(&held, pump), verdict, observation, state.responseID, nil
+			if replay, verdict, observation, responseID, err, done := expireHold(); done {
+				return replay, verdict, observation, responseID, err
+			}
+		case <-switchFired:
+			switchTimer = nil
+			switchFired = nil
+			// A reasoning or tool frame already queued beats the switch.
+			// More plain text does not: the degraded answer is ready to rotate.
+			select {
+			case result, ok := <-pump.results:
+				if !ok {
+					return finishQualityPeek(&held, pump, &state, cfg)
+				}
+				if len(result.data) > 0 {
+					_, _ = held.Write(result.data)
+					ObserveQualityChunk(&state, result.data)
+				}
+				if result.err == io.EOF {
+					return finishQualityPeek(&held, pump, &state, cfg)
+				}
+				if result.err != nil {
+					_ = pump.Close()
+					return io.NopCloser(bytes.NewReader(held.Bytes())), QualityWait, qualityObservation{Usage: state.usage}, state.responseID, qualityPeekAbortError(ctx, result.err)
+				}
+			default:
+			}
+			sig = state.signals()
+			if sig.HasThinking || sig.HasReasoningDelta || sig.HasReasoningSnapshot || sig.ReasoningTokens > 0 || state.clientToolOutput || state.nonTextOutput || state.otherOutput {
+				continue
+			}
+			if replay, verdict, observation, responseID, err, done := expireHold(); done {
+				return replay, verdict, observation, responseID, err
 			}
 		case result, ok := <-pump.results:
 			if !ok {

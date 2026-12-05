@@ -1213,8 +1213,17 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		credential        accountdomain.Credential
 		observation       qualityObservation
 		upstreamStartedAt time.Time
+		promptCacheKey    string
 	}
 	var fallback *qualityFallback
+	takeFallback := func() *qualityFallback {
+		selected := fallback
+		fallback = nil
+		if selected != nil && selected.promptCacheKey != "" {
+			ownershipPromptCacheKey = selected.promptCacheKey
+		}
+		return selected
+	}
 	discardFallback := func(recordDegraded bool) {
 		if fallback == nil {
 			return
@@ -1317,6 +1326,7 @@ attemptLoop:
 		}
 		if qualityHoldEnabled {
 			qualityAccountAttempts++
+			ownershipPromptCacheKey = input.PromptCacheKey
 		}
 		response, err := forwardResponse(lease, credential, lease.Billing)
 		if err != nil {
@@ -1691,12 +1701,22 @@ attemptLoop:
 				case QualityActionRetry:
 					if deferFailOpenAudit {
 						discardFallback(true)
-						fallback = &qualityFallback{response: response, lease: lease, credential: credential, observation: observation, upstreamStartedAt: responseStartedAt}
+						fallback = &qualityFallback{response: response, lease: lease, credential: credential, observation: observation, upstreamStartedAt: responseStartedAt, promptCacheKey: input.PromptCacheKey}
 						lease.completeSelectorObservation(true)
 						lease.Release()
 					} else {
 						_ = response.Body.Close()
 						lease.Release()
+					}
+					// The withheld body may already have been stored as reasoning
+					// replay. Drop it before the next account, and do not resume
+					// the upstream session or idempotent generation that produced it.
+					if s.providers != nil {
+						s.providers.ClearReasoningReplay(ctx, route.Provider, route.UpstreamModel, reasoningReplayKey)
+					}
+					input.PromptCacheKey = nextQualityRetrySession(input.PromptCacheKey, qualityAccountAttempts)
+					if nextID, err := security.NewOpaqueToken(18); err == nil {
+						idempotencyID = nextID
 					}
 					s.logger.Info("quality_degraded_retry", "request_id", input.RequestID, "account_id", credential.ID, "quality_attempt", qualityAccountAttempts, "output_tokens", observation.OutputTokens, "quality", observation)
 					continue
@@ -1734,8 +1754,7 @@ attemptLoop:
 			_ = response.Body.Close()
 			lease.completeSelectorObservation(false)
 			lease.Release()
-			selected := fallback
-			fallback = nil
+			selected := takeFallback()
 			s.logger.Info("quality_degraded_fallback", "request_id", input.RequestID, "account_id", selected.credential.ID, "quality_attempts", qualityAccountAttempts, "quality", selected.observation)
 			return handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt, selected.observation), nil
 		}
@@ -1743,8 +1762,7 @@ attemptLoop:
 	}
 	if fallback != nil {
 		if ctx.Err() == nil && holdCfg.OnExhausted == qualityRetryFailOpen {
-			selected := fallback
-			fallback = nil
+			selected := takeFallback()
 			s.logger.Info("quality_degraded_fallback", "request_id", input.RequestID, "account_id", selected.credential.ID, "quality_attempts", qualityAccountAttempts, "quality", selected.observation)
 			return handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt, selected.observation), nil
 		}

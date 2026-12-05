@@ -96,6 +96,12 @@ func ensureBuildComposerSessionIdentity(identity buildSessionIdentity, clientKey
 	return identity
 }
 
+// nextQualityRetrySession isolates a withheld attempt from the upstream
+// conversation and idempotent generation the previous account already started.
+func nextQualityRetrySession(current string, attempt int) string {
+	return digestUUID(fmt.Sprintf("grok2api:quality-retry:v1:%s:%d", current, attempt))
+}
+
 func digestUUID(source string) string {
 	digest := sha256.Sum256([]byte(source))
 	hexID := hex.EncodeToString(digest[:16])

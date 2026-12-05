@@ -998,6 +998,77 @@ func TestPeekQualityStreamHoldTimeoutInterruptsBlockedReadAndPreservesRemainder(
 	}
 }
 
+func TestPeekQualityStreamSwitchesOnceAnswerHasNoReasoning(t *testing.T) {
+	content := strings.Repeat("abcd", 40)
+	first := sse(`data: {"type":"response.output_text.delta","delta":"` + content + `"}`)
+	dump := sse(
+		`data: {"type":"response.output_text.delta","delta":"`+strings.Repeat("z", 2000)+`"}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":500,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)
+	chatFirst := sse(`data: {"choices":[{"delta":{"content":"` + content + `"}}]}`)
+	chatDump := sse(
+		`data: {"choices":[{"delta":{"content":"`+strings.Repeat("z", 2000)+`"}}]}`,
+		"data: [DONE]",
+	)
+	reasoning := sse(
+		`data: {"type":"response.reasoning_summary_text.delta","delta":"reviewed"}`,
+		`data: {"type":"response.output_text.delta","delta":"answer"}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":40,"output_tokens_details":{"reasoning_tokens":12}}}}`,
+	)
+	cfg := QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: 30 * time.Second}
+	for _, tc := range []struct {
+		name     string
+		protocol string
+		prefix   string
+		wait     time.Duration
+		tail     string
+		want     QualityVerdict
+		rule     string
+	}{
+		{name: "responses dump switches at grace", protocol: qualityProtocolResponses, prefix: first, wait: qualityDegradedSwitchGrace + time.Second, tail: dump, want: QualityWithhold, rule: "observation_timeout"},
+		{name: "chat dump switches at grace", protocol: qualityProtocolChat, prefix: chatFirst, wait: qualityDegradedSwitchGrace + time.Second, tail: chatDump, want: QualityWithhold, rule: "observation_timeout"},
+		{name: "reasoning inside grace stays", protocol: qualityProtocolResponses, prefix: first, wait: qualityDegradedSwitchGrace / 2, tail: reasoning, want: QualityDeliver, rule: "reasoning_delta"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reader, writer := io.Pipe()
+				writeErr := make(chan error, 1)
+				go func() {
+					if _, err := io.WriteString(writer, tc.prefix); err != nil {
+						writeErr <- err
+						return
+					}
+					time.Sleep(tc.wait)
+					_, err := io.WriteString(writer, tc.tail)
+					if err == nil {
+						err = writer.Close()
+					}
+					writeErr <- err
+				}()
+				started := time.Now()
+				replay, verdict, observation, _, err := peekQualityStream(t.Context(), reader, tc.protocol, "high", cfg)
+				elapsed := time.Since(started)
+				if replay != nil {
+					_ = replay.Close()
+				}
+				if writeErr := <-writeErr; writeErr != nil && verdict == QualityDeliver {
+					t.Fatal(writeErr)
+				}
+				if err != nil || verdict != tc.want || observation.rule != tc.rule {
+					t.Fatalf("verdict=%s rule=%s elapsed=%s err=%v", verdict, observation.rule, elapsed, err)
+				}
+				limit := qualityDegradedSwitchGrace
+				if tc.want == QualityDeliver {
+					limit = tc.wait
+				}
+				if elapsed != limit {
+					t.Fatalf("decided after %s, want %s", elapsed, limit)
+				}
+			})
+		})
+	}
+}
+
 func TestPeekQualityStreamHoldTimeoutWithholdsUnconfirmedTextAndPreservesRemainder(t *testing.T) {
 	t.Parallel()
 	reader, writer := io.Pipe()
@@ -2251,6 +2322,45 @@ func TestDeliveredShortResponsesLogDecision(t *testing.T) {
 			}
 			t.Fatalf("missing short-response decision for %s", tc.name)
 		})
+	}
+}
+
+func TestQualityRetryIsolatesUpstreamSession(t *testing.T) {
+	const request = `{"model":"grok-4.7","reasoning":{"effort":"high"},"stream":true,"input":"explain the change"}`
+	degraded := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "high", body: sse(
+		`data: {"type":"response.output_text.delta","delta":"`+strings.Repeat("abcd", 40)+`"}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":40,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)}
+	healthy := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "high", body: sse(
+		`data: {"type":"response.reasoning_summary_text.delta","delta":"checked"}`,
+		`data: {"type":"response.output_text.delta","delta":"healthy answer"}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":20,"output_tokens_details":{"reasoning_tokens":8}}}}`,
+	)}
+	f := newQualityAttemptFixture(t, degraded, healthy)
+	f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, MaxAttempts: 2, MinOutputTokens: 8, OnExhausted: qualityRetryFailClosed})
+	result, err := f.service.CreateResponse(t.Context(), Input{
+		RequestID: "req-rotate-session", ClientKey: f.key, PublicModel: "grok-4.7", Streaming: true,
+		PromptCacheSeed: "client-session", Body: []byte(request),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer result.Body.Close()
+	if _, err := io.Copy(io.Discard, result.Body); err != nil {
+		t.Fatal(err)
+	}
+	result.Finalize(Usage{Reported: true, OutputTokens: 20, ReasoningTokens: 8}, "resp-healthy", "")
+	keys := f.adapter.PromptCacheKeys()
+	idempotency := f.adapter.IdempotencyIDs()
+	attempts := f.adapter.Attempts()
+	if len(attempts) != 2 || attempts[0] == attempts[1] {
+		t.Fatalf("attempts=%v", attempts)
+	}
+	if len(keys) != 2 || keys[0] == "" || keys[1] != nextQualityRetrySession(keys[0], 1) {
+		t.Fatalf("prompt cache keys=%v", keys)
+	}
+	if len(idempotency) != 2 || idempotency[0] == "" || idempotency[0] == idempotency[1] {
+		t.Fatalf("idempotency keys=%v", idempotency)
 	}
 }
 

@@ -20,11 +20,16 @@ import (
 )
 
 const (
-	ErrorQualityDegraded                   = "quality_degraded"
-	qualityRetryFailOpen                   = "fail_open"
-	qualityRetryFailClosed                 = "fail_closed"
-	defaultQualityMaxAttempts              = 6
-	defaultQualityHoldTimeout              = 30 * time.Second
+	ErrorQualityDegraded      = "quality_degraded"
+	qualityRetryFailOpen      = "fail_open"
+	qualityRetryFailClosed    = "fail_closed"
+	defaultQualityMaxAttempts = 6
+	defaultQualityHoldTimeout = 30 * time.Second
+	// Once a reasoning request has already streamed a full answer with no
+	// reasoning evidence, switch accounts without waiting out the rest of the
+	// dump or the full hold window. Late reasoning that arrives inside this
+	// grace still commits the original attempt.
+	qualityDegradedSwitchGrace             = time.Second
 	defaultQualityMinOutput                = int64(8)
 	defaultLateTextMinOutput               = int64(4)
 	defaultMinEncryptedBytes               = 256
