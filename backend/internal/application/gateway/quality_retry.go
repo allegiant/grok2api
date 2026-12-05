@@ -439,16 +439,32 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	return request
 }
 
-// Compare only the last assistant text followed by a new user turn. A tool
-// result or another output item in between changes the context of that reply.
+// Find the assistant answer immediately before the current user turn. The
+// current turn can span several model calls as the client returns tool results.
 func previousShortReply(items []any, minOutput int64) string {
 	// Longer text already meets the regular floor of one token per four runes.
 	maxBytes := minOutput * 4 * utf8.UTFMax
 	sawUser := false
+	toolContinuation := false
 	for i := len(items) - 1; i >= 0; i-- {
 		item, _ := items[i].(map[string]any)
 		switch jsonNodeString(item["type"]) {
 		case "additional_tools":
+			continue
+		case "function_call_output", "custom_tool_call_output", "apply_patch_call_output",
+			"local_shell_call_output", "shell_call_output", "tool_search_output", "mcp_tool_call_output":
+			if sawUser {
+				return ""
+			}
+			toolContinuation = true
+			continue
+		case "reasoning", "function_call", "custom_tool_call", "apply_patch_call",
+			"local_shell_call", "shell_call", "tool_search_call", "file_search_call", "web_search_call",
+			"code_interpreter_call", "image_generation_call", "mcp_call", "mcp_list_tools",
+			"mcp_approval_request", "mcp_approval_response":
+			if sawUser || !toolContinuation {
+				return ""
+			}
 			continue
 		case "", "message":
 		default:
@@ -461,6 +477,9 @@ func previousShortReply(items []any, minOutput int64) string {
 			sawUser = true
 			continue
 		case "assistant":
+			if !sawUser && toolContinuation && jsonNodeString(item["phase"]) != "final_answer" {
+				continue
+			}
 			calls, _ := item["tool_calls"].([]any)
 			refusal, _ := item["refusal"].(string)
 			if !sawUser || len(calls) > 0 || item["function_call"] != nil || refusal != "" {

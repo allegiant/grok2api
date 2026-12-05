@@ -2051,6 +2051,7 @@ func TestLateShortTextOnlyRetriesOnceWithoutAccountPenalty(t *testing.T) {
 func TestPreviousShortReply(t *testing.T) {
 	const previous = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checks "},{"type":"output_text","text":"complete."}]}`
 	const user = `{"role":"user","content":"Continue."}`
+	const toolRound = `{"type":"reasoning","id":"rs_1"},{"type":"function_call","name":"lookup","call_id":"c1","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"result"}`
 	for _, tc := range []struct{ name, items, want string }{
 		{"multipart", previous + "," + user, "Checks complete."},
 		{"text content", `{"role":"assistant","content":"Done"},` + user, "Done"},
@@ -2058,6 +2059,16 @@ func TestPreviousShortReply(t *testing.T) {
 		{"no new user turn", previous, ""},
 		{"no earlier assistant", user, ""},
 		{"intervening tool", previous + `,{"type":"function_call_output","output":"ok"},` + user, ""},
+		{"tool result in the current user turn", previous + "," + user + "," + toolRound, "Checks complete."},
+		{"custom tool result", previous + "," + user + `,{"type":"custom_tool_call","call_id":"c2","name":"edit","input":"x"},{"type":"custom_tool_call_output","call_id":"c2","output":"ok"}`, "Checks complete."},
+		{"no preceding answer", user + "," + toolRound, ""},
+		{"current progress message", previous + "," + user + `,{"type":"message","role":"assistant","phase":"commentary","content":"Looking."},` + toolRound, "Checks complete."},
+		{"hosted search before a client result", previous + "," + user + `,{"type":"web_search_call","status":"completed"},` + toolRound, "Checks complete."},
+		{"pending call", previous + "," + user + `,{"type":"function_call","call_id":"pending","name":"lookup","arguments":"{}"}`, ""},
+		{"compacted history", previous + "," + user + `,{"type":"compaction","encrypted_content":"opaque"},` + toolRound, ""},
+		{"current final answer", previous + "," + user + "," + toolRound + `,{"role":"assistant","content":"A new final answer."}`, ""},
+		{"explicit final answer before tools", previous + "," + user + `,{"role":"assistant","phase":"final_answer","content":"Already finished."},` + toolRound, ""},
+		{"unrecognized item", previous + "," + user + `,{"type":"unknown","content":"opaque"},` + toolRound, ""},
 		{"unfinished previous answer", `{"role":"assistant","status":"incomplete","content":"Done"},` + user, ""},
 		{"newer answer", previous + "," + user + `,{"role":"assistant","content":"Other"},` + user, "Other"},
 		{"refusal", `{"role":"assistant","content":[{"type":"refusal","refusal":"No"}]},` + user, ""},
@@ -2111,20 +2122,36 @@ func TestRepeatedShortTextEvidence(t *testing.T) {
 }
 
 func TestRepeatedShortResponsesFollowup(t *testing.T) {
-	const request = `{"model":"grok-4.7","reasoning":{"effort":"%s"},"stream":true,"input":[{"role":"assistant","content":[{"type":"output_text","text":"Checks complete."}]},{"role":"user","content":"Continue."}]}`
+	const start = `{"model":"grok-4.7","reasoning":{"effort":"%s"},"stream":true,"input":[{"role":"assistant","content":[{"type":"output_text","text":"Checks complete."}]},{"role":"user","content":"Continue."}`
+	const request = start + `]}`
+	const afterTools = start + `,
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"Find the entry"}]},
+		{"type":"function_call","call_id":"one","name":"find","arguments":"{}"},
+		{"type":"function_call_output","call_id":"one","output":"entry"},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"Read the entry"}]},
+		{"type":"function_call","call_id":"two","name":"read","arguments":"{}"},
+		{"type":"function_call_output","call_id":"two","output":"data"}]`
+	const clientTools = afterTools + `,"tools":[{"type":"function","name":"find"},{"type":"function","name":"read"}]}`
 	const reply = `data: {"type":"response.output_text.delta","delta":"Checks complete."}`
 	const zero = `data: {"type":"response.completed","response":{"usage":{"input_tokens":47656,"input_tokens_details":{"cached_tokens":47616},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}}`
 	bad := sse(reply, zero)
+	afterToolsRepeat := sse(reply, `data: {"type":"response.completed","response":{"usage":{"input_tokens":48559,"input_tokens_details":{"cached_tokens":45568},"output_tokens":6,"output_tokens_details":{"reasoning_tokens":0}}}}`)
+	reasoned := sse(reply, `data: {"type":"response.completed","response":{"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":1}}}}`)
 	good := sse(`data: {"type":"response.output_text.delta","delta":"Next check."}`, zero)
 	for _, tc := range []struct {
-		name, effort, first, second, policy string
-		wantAttempts                        int
-		wantBody                            string
+		name, request, effort, first, second, policy string
+		wantAttempts                                 int
+		wantBody                                     string
 	}{
-		{"retry before hold timeout", "xhigh", bad, good, qualityRetryFailClosed, 2, good},
-		{"second repeat on low effort", "low", bad, bad, qualityRetryFailClosed, 2, ""},
-		{"fail open after one retry", "medium", bad, bad, qualityRetryFailOpen, 2, bad},
-		{"different short answer", "high", good, bad, qualityRetryFailClosed, 1, good},
+		{"retry before hold timeout", request, "xhigh", bad, good, qualityRetryFailClosed, 2, good},
+		{"second repeat on low effort", request, "low", bad, bad, qualityRetryFailClosed, 2, ""},
+		{"fail open after one retry", request, "medium", bad, bad, qualityRetryFailOpen, 2, bad},
+		{"different short answer", request, "high", good, bad, qualityRetryFailClosed, 1, good},
+		{"six-token repeat after two tool rounds", clientTools, "xhigh", afterToolsRepeat, good, qualityRetryFailClosed, 2, good},
+		{"second six-token repeat after tools", clientTools, "low", afterToolsRepeat, afterToolsRepeat, qualityRetryFailClosed, 2, ""},
+		{"fresh answer after tools", clientTools, "low", good, bad, qualityRetryFailClosed, 1, good},
+		{"reasoning on the current call", clientTools, "xhigh", reasoned, bad, qualityRetryFailClosed, 1, reasoned},
+		{"hosted tools remain pinned", afterTools + `,"tools":[{"type":"web_search"}]}`, "medium", afterToolsRepeat, good, qualityRetryFailClosed, 1, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			response := func(wire string) scriptedBuildResponse {
@@ -2132,7 +2159,7 @@ func TestRepeatedShortResponsesFollowup(t *testing.T) {
 			}
 			f := newQualityAttemptFixture(t, response(tc.first), response(tc.second), response(good))
 			f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, AutoDisable: true, MaxAttempts: 6, OnExhausted: tc.policy})
-			result, err := f.service.CreateResponse(t.Context(), Input{RequestID: "short-followup", ClientKey: f.key, PublicModel: "grok-4.7", Streaming: true, Body: []byte(fmt.Sprintf(request, tc.effort))})
+			result, err := f.service.CreateResponse(t.Context(), Input{RequestID: "short-followup", ClientKey: f.key, PublicModel: "grok-4.7", Streaming: true, Body: []byte(fmt.Sprintf(tc.request, tc.effort))})
 			if tc.wantBody == "" {
 				var failure *UpstreamFailure
 				if result != nil || !errors.As(err, &failure) || failure.HTTPStatus != http.StatusServiceUnavailable || failure.Code != ErrorQualityDegraded {
