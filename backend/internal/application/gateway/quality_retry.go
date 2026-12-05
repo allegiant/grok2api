@@ -77,6 +77,7 @@ type QualityStreamSignals struct {
 	ReasoningStarted       bool
 	VisibleTokens          int64
 	ReportedTextTokens     int64 // Final, explicitly zero-reasoning usage attributable to text on a reasoning request.
+	CheckPlainText         bool  // Native Responses text from a turn with an active reasoning effort.
 	LatePlainText          bool  // The first text arrived after the upstream attempt's observation window.
 	MatchesPreviousReply   bool  // A matching prefix while streaming, an exact match at completion.
 	ExplicitZeroReasoning  bool  // The completed Responses usage included reasoning_tokens: 0.
@@ -239,8 +240,9 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 		}
 		return QualityWait, ""
 	}
-	// Keep a possible repeat until its text diverges, reasoning arrives, or usage is final.
-	if !sig.Terminal && (sig.LatePlainText || (sig.MatchesPreviousReply && sig.VisibleTokens < minOutput)) {
+	// A few visible tokens cannot settle a reasoning request. Its usage or
+	// reasoning may arrive in a separate frame after the observation timeout.
+	if !sig.Terminal && (sig.LatePlainText || (sig.CheckPlainText && sig.VisibleTokens < minOutput)) {
 		return QualityWait, ""
 	}
 	output := sig.VisibleTokens
@@ -258,6 +260,7 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 			if sig.LatePlainText {
 				return QualityWithhold, qualityLateShortTextRule
 			}
+			return QualityWithhold, qualityShortTextRule
 		}
 		return QualityDeliver, "short_output"
 	}

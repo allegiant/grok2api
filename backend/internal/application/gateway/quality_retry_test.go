@@ -1379,8 +1379,12 @@ func TestQualityHoldReportedShortResponsesText(t *testing.T) {
 	}{
 		{"xhigh explicit zero", xhigh, textDelta, completion(usage16), 8, QualityWithhold, "missing_reasoning"},
 		{"configured threshold inclusive", xhigh, textDelta, completion(usage16), 16, QualityWithhold, "missing_reasoning"},
-		{"configured threshold above count", xhigh, textDelta, completion(usage16), 17, QualityDeliver, "short_output"},
-		{"seven reported tokens", xhigh, textDelta, completion(`"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}`), 8, QualityDeliver, "short_output"},
+		{"reported below the regular floor", xhigh, textDelta, completion(usage16), 17, QualityWithhold, qualityShortTextRule},
+		{"seven reported tokens", xhigh, textDelta, completion(`"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}`), 8, QualityWithhold, qualityShortTextRule},
+		{"top-level final usage", "high", textDelta, `data: {"type":"response.completed","response":{"id":"r"},"usage":{"input_tokens":53870,"input_tokens_details":{"cached_tokens":53824},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}`, 8, QualityWithhold, qualityShortTextRule},
+		{"explicit alternate final count", "low", textDelta, completion(`"usage":{"outputTokens":7,"completion_tokens_details":{"reasoning_tokens":0}}`), 8, QualityWithhold, qualityShortTextRule},
+		{"both envelopes preserve positive reasoning", "high", textDelta, `data: {"type":"response.completed","response":{"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":2}}},"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}`, 8, QualityDeliver, "reported_reasoning"},
+		{"top-level missing reasoning", "high", textDelta, `data: {"type":"response.completed","usage":{"output_tokens":7}}`, 8, QualityDeliver, "short_output"},
 		{"high effort", "high", textDelta, completion(usage16), 8, QualityWithhold, "missing_reasoning"},
 		{"effort unspecified", "", textDelta, completion(usage16), 8, QualityDeliver, "short_output"},
 		{"missing details", xhigh, textDelta, completion(`"usage":{"output_tokens":16}`), 8, QualityDeliver, "short_output"},
@@ -1414,7 +1418,7 @@ func TestQualityHoldReportedShortResponsesText(t *testing.T) {
 		{"reported audio", xhigh, textDelta, completion(`"usage":{"output_tokens":16,"output_tokens_details":{"audio_tokens":12,"reasoning_tokens":0}}`), 8, QualityDeliver, "short_output"},
 		{"alternate thinking count", xhigh, textDelta, completion(`"usage":{"output_tokens":16,"output_tokens_details":{"thinking_tokens":12,"reasoning_tokens":0}}`), 8, QualityDeliver, "reported_reasoning"},
 		{"legacy completion reasoning count", "low", textDelta, completion(`"usage":{"output_tokens":1070,"completion_tokens_details":{"reasoning_tokens":1069}}`), 8, QualityDeliver, "reported_reasoning"},
-		{"five-token text", xhigh, `data: {"type":"response.output_text.done","text":"好的"}`, completion(`"usage":{"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0}}`), 8, QualityDeliver, "short_output"},
+		{"five-token text", xhigh, `data: {"type":"response.output_text.done","text":"好的"}`, completion(`"usage":{"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0}}`), 8, QualityWithhold, qualityShortTextRule},
 		{"whitespace-only text", xhigh, `data: {"type":"response.output_text.delta","delta":" \t\n"}`, completion(usage16 + `,"output":[{"type":"message","content":[{"type":"output_text","text":"  "}]}]`), 8, QualityWithhold, qualityEmptyOutputRule},
 		{"whitespace-only reasoning summary", xhigh, "", completion(usage16 + `,"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"   "}]}]`), 8, QualityWithhold, qualityEmptyOutputRule},
 		{"snapshot-only refusal", xhigh, `data: {"type":"response.refusal.done","refusal":"No"}`, completion(usage16), 8, QualityDeliver, "short_output"},
@@ -1456,7 +1460,11 @@ func TestLateShortResponsesText(t *testing.T) {
 		if verdict != want {
 			t.Fatalf("verdict = %s, rule = %s, want %s", verdict, observation.rule, want)
 		}
-		if want == QualityWithhold && (observation.rule != qualityLateShortTextRule || observation.hasTextForPenalty()) {
+		wantRule := qualityLateShortTextRule
+		if headerDelay < defaultQualityHoldTimeout {
+			wantRule = qualityShortTextRule
+		}
+		if want == QualityWithhold && (observation.rule != wantRule || observation.hasTextForPenalty()) {
 			t.Fatalf("unexpected account penalty or rule: %+v", observation)
 		}
 	}
@@ -1485,7 +1493,7 @@ func TestLateShortResponsesText(t *testing.T) {
 		floor                  int64
 		want                   QualityVerdict
 	}{
-		{"early first text", text, complete(usage), time.Second, 0, QualityDeliver},
+		{"early first text", text, complete(usage), time.Second, 0, QualityWithhold},
 		{"configured floor inclusive", text, complete(usage), late, 7, QualityWithhold},
 		{"configured floor above count", text, complete(usage), late, 8, QualityDeliver},
 		{"below default floor", text, complete(`"usage":{"output_tokens":3,"output_tokens_details":{"reasoning_tokens":0}}`), late, 0, QualityDeliver},
@@ -1505,6 +1513,7 @@ func TestLateShortResponsesText(t *testing.T) {
 func TestShortTextWaitsForSplitCompletion(t *testing.T) {
 	const terminal = `data: {"type":"response.completed","response":{"usage":{"input_tokens":114482,"input_tokens_details":{"cached_tokens":114432},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}}`
 	const shortTerminal = `data: {"type":"response.completed","response":{"usage":{"input_tokens":47656,"input_tokens_details":{"cached_tokens":47616},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}}`
+	const longContextTerminal = `data: {"type":"response.completed","response":{"usage":{"input_tokens":53870,"input_tokens_details":{"cached_tokens":53824},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}}`
 	for _, tc := range []struct {
 		name, previous, finalFrames string
 		firstDelay, tail            time.Duration
@@ -1513,7 +1522,8 @@ func TestShortTextWaitsForSplitCompletion(t *testing.T) {
 		{"late with explicit zero", "", sse(terminal), 32200 * time.Millisecond, 4 * time.Millisecond, QualityWithhold},
 		{"reasoning arrives after late text", "", sse(`data: {"type":"response.reasoning_summary_text.delta","delta":"plan"}`, terminal), 32200 * time.Millisecond, 4 * time.Millisecond, QualityDeliver},
 		{"repeated answer at 10.3s", " OK", sse(shortTerminal), 10297 * time.Millisecond, 3 * time.Millisecond, QualityWithhold},
-		{"different answer at 10.3s", " Another reply", sse(shortTerminal), 10297 * time.Millisecond, 3 * time.Millisecond, QualityDeliver},
+		{"different answer at 10.3s", " Another reply", sse(shortTerminal), 10297 * time.Millisecond, 3 * time.Millisecond, QualityWithhold},
+		{"first text before deadline, final usage at 39.6s", "", sse(longContextTerminal), 29 * time.Second, 10600 * time.Millisecond, QualityWithhold},
 		{"matching prefix crosses hold deadline", " OK!", sse(`data: {"type":"response.output_text.delta","delta":"!"}`, shortTerminal), 29999 * time.Millisecond, 3 * time.Millisecond, QualityWithhold},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1547,6 +1557,12 @@ func TestShortTextWaitsForSplitCompletion(t *testing.T) {
 				default:
 				}
 				time.Sleep(tc.tail)
+				select {
+				case got := <-done:
+					got.replay.Close()
+					t.Fatalf("released before the terminal frame: %s, %v", got.verdict, got.err)
+				default:
+				}
 				write(tc.finalFrames)
 				writer.Close()
 				got := <-done
@@ -2091,21 +2107,20 @@ func TestRepeatedShortTextEvidence(t *testing.T) {
 	const usage = `"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}`
 	complete := func(fields string) string { return `data: {"type":"response.completed","response":{` + fields + `}}` }
 	for _, tc := range []struct {
-		name, effort, wire string
-		want               QualityVerdict
+		name, effort, wire, wantRule string
 	}{
-		{"parts only", "low", sse(done, complete(usage)), QualityWithhold},
-		{"content part only", "low", sse(`data: {"type":"response.content_part.done","part":{"type":"output_text","text":"Done"}}`, complete(usage)), QualityWithhold},
-		{"item only", "low", sse(item, complete(usage)), QualityWithhold},
-		{"final snapshot only", "low", sse(complete(usage + `,"output":[` + message + `]`)), QualityWithhold},
-		{"overlapping representations", "low", sse(delta, done, item, complete(usage+`,"output":[`+message+`]`)), QualityWithhold},
-		{"longer final snapshot", "low", sse(delta, complete(usage+`,"output":[{"type":"message","content":[{"type":"output_text","text":"Done today"}]}]`)), QualityDeliver},
-		{"prefix only", "low", sse(`data: {"type":"response.output_text.delta","delta":"Do"}`, complete(usage)), QualityDeliver},
-		{"real reasoning", "low", sse(delta, `data: {"type":"response.reasoning_text.delta","delta":"reviewed"}`, complete(usage)), QualityDeliver},
-		{"missing reasoning count", "low", sse(delta, complete(`"usage":{"output_tokens":7}`)), QualityDeliver},
-		{"below floor", "low", sse(delta, complete(`"usage":{"output_tokens":3,"output_tokens_details":{"reasoning_tokens":0}}`)), QualityDeliver},
-		{"reasoning disabled", "none", sse(delta, complete(usage)), QualityDeliver},
-		{"tool in final output", "low", sse(delta, complete(usage+`,"output":[`+message+`,{"type":"function_call","name":"check","arguments":"{}"}]`)), QualityDeliver},
+		{"parts only", "low", sse(done, complete(usage)), qualityRepeatedShortTextRule},
+		{"content part only", "low", sse(`data: {"type":"response.content_part.done","part":{"type":"output_text","text":"Done"}}`, complete(usage)), qualityRepeatedShortTextRule},
+		{"item only", "low", sse(item, complete(usage)), qualityRepeatedShortTextRule},
+		{"final snapshot only", "low", sse(complete(usage + `,"output":[` + message + `]`)), qualityRepeatedShortTextRule},
+		{"overlapping representations", "low", sse(delta, done, item, complete(usage+`,"output":[`+message+`]`)), qualityRepeatedShortTextRule},
+		{"longer final snapshot", "low", sse(delta, complete(usage+`,"output":[{"type":"message","content":[{"type":"output_text","text":"Done today"}]}]`)), qualityShortTextRule},
+		{"prefix only", "low", sse(`data: {"type":"response.output_text.delta","delta":"Do"}`, complete(usage)), qualityShortTextRule},
+		{"real reasoning", "low", sse(delta, `data: {"type":"response.reasoning_text.delta","delta":"reviewed"}`, complete(usage)), ""},
+		{"missing reasoning count", "low", sse(delta, complete(`"usage":{"output_tokens":7}`)), ""},
+		{"below floor", "low", sse(delta, complete(`"usage":{"output_tokens":3,"output_tokens_details":{"reasoning_tokens":0}}`)), ""},
+		{"reasoning disabled", "none", sse(delta, complete(usage)), ""},
+		{"tool in final output", "low", sse(delta, complete(usage+`,"output":[`+message+`,{"type":"function_call","name":"check","arguments":"{}"}]`)), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scan := qualityScanState{protocol: qualityProtocolResponses, reasoningEffort: tc.effort, replyMatch: qualityReplyMatch{previous: "Done"}}
@@ -2114,8 +2129,12 @@ func TestRepeatedShortTextEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer replay.Close()
-			if verdict != tc.want || verdict == QualityWithhold && (obs.rule != qualityRepeatedShortTextRule || obs.hasTextForPenalty()) {
-				t.Fatalf("verdict=%s, rule=%s, want %s", verdict, obs.rule, tc.want)
+			want := QualityDeliver
+			if tc.wantRule != "" {
+				want = QualityWithhold
+			}
+			if verdict != want || want == QualityWithhold && (obs.rule != tc.wantRule || obs.hasTextForPenalty()) {
+				t.Fatalf("verdict=%s, rule=%s, want %s %s", verdict, obs.rule, want, tc.wantRule)
 			}
 		})
 	}
@@ -2137,7 +2156,9 @@ func TestRepeatedShortResponsesFollowup(t *testing.T) {
 	bad := sse(reply, zero)
 	afterToolsRepeat := sse(reply, `data: {"type":"response.completed","response":{"usage":{"input_tokens":48559,"input_tokens_details":{"cached_tokens":45568},"output_tokens":6,"output_tokens_details":{"reasoning_tokens":0}}}}`)
 	reasoned := sse(reply, `data: {"type":"response.completed","response":{"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":1}}}}`)
-	good := sse(`data: {"type":"response.output_text.delta","delta":"Next check."}`, zero)
+	distinctShort := sse(`data: {"type":"response.output_text.delta","delta":"Next check."}`,
+		`data: {"type":"response.completed","response":{"usage":{"input_tokens":53870,"input_tokens_details":{"cached_tokens":53824},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}}`)
+	good := sse(`data: {"type":"response.reasoning_summary_text.delta","delta":"reviewed"}`, `data: {"type":"response.output_text.delta","delta":"Next check."}`, zero)
 	for _, tc := range []struct {
 		name, request, effort, first, second, policy string
 		wantAttempts                                 int
@@ -2146,7 +2167,8 @@ func TestRepeatedShortResponsesFollowup(t *testing.T) {
 		{"retry before hold timeout", request, "xhigh", bad, good, qualityRetryFailClosed, 2, good},
 		{"second repeat on low effort", request, "low", bad, bad, qualityRetryFailClosed, 2, ""},
 		{"fail open after one retry", request, "medium", bad, bad, qualityRetryFailOpen, 2, bad},
-		{"different short answer", request, "high", good, bad, qualityRetryFailClosed, 1, good},
+		{"different short answer", request, "high", distinctShort, good, qualityRetryFailClosed, 2, good},
+		{"distinct short replies exhaust one retry", request, "xhigh", distinctShort, bad, qualityRetryFailClosed, 2, ""},
 		{"six-token repeat after two tool rounds", clientTools, "xhigh", afterToolsRepeat, good, qualityRetryFailClosed, 2, good},
 		{"second six-token repeat after tools", clientTools, "low", afterToolsRepeat, afterToolsRepeat, qualityRetryFailClosed, 2, ""},
 		{"fresh answer after tools", clientTools, "low", good, bad, qualityRetryFailClosed, 1, good},
@@ -2186,6 +2208,48 @@ func TestRepeatedShortResponsesFollowup(t *testing.T) {
 					t.Fatalf("unexpected account penalty for %d, err=%v", id, err)
 				}
 			}
+		})
+	}
+}
+
+func TestDeliveredShortResponsesLogDecision(t *testing.T) {
+	const request = `{"model":"grok-4.7","reasoning":{"effort":"high"},"stream":true,"input":"go on"}`
+	short := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "high", body: sse(
+		`data: {"type":"response.output_text.delta","delta":"Private reply"}`,
+		`data: {"type":"response.completed","response":{"usage":{"input_tokens":53870,"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)}
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		floor   int64
+		rule    string
+	}{
+		{"guard disabled", false, 4, ""},
+		{"exhaustion permits delivery", true, 4, qualityShortTextRule},
+		{"below configured short floor", true, 8, "short_output"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQualityAttemptFixture(t, short)
+			var logs strings.Builder
+			f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
+			f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: tc.enabled, LateTextMinOutputTokens: tc.floor, OnExhausted: qualityRetryFailOpen})
+			result, err := f.service.CreateResponse(t.Context(), Input{RequestID: "short-200", ClientKey: f.key, PublicModel: "grok-4.7", Streaming: true, Body: []byte(request)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer result.Body.Close()
+			if _, err := io.Copy(io.Discard, result.Body); err != nil {
+				t.Fatal(err)
+			}
+			result.Finalize(Usage{Reported: true, OutputTokens: 7}, "", "")
+			for line := range strings.SplitSeq(logs.String(), "\n") {
+				if strings.Contains(line, `"msg":"quality_short_response_delivered"`) &&
+					strings.Contains(line, `"request_id":"short-200"`) && strings.Contains(line, fmt.Sprintf(`"hold_applied":%t`, tc.enabled)) &&
+					strings.Contains(line, fmt.Sprintf(`"rule":%q`, tc.rule)) && !strings.Contains(line, "Private reply") {
+					return
+				}
+			}
+			t.Fatalf("missing short-response decision for %s", tc.name)
 		})
 	}
 }

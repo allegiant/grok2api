@@ -171,9 +171,9 @@ qualityGuard:
     # For native Responses with a requested or model-default reasoning effort,
     # a completed text reply with explicitly zero reasoning uses its reported output count.
     minOutputTokens: 8
-    # Minimum reported output for a short plain-text reply with explicit zero reasoning.
-    # A late first text (after holdTimeout) or an exact repeat of the previous assistant
-    # reply in the request history can trigger one safe retry without an account penalty.
+    # A completed plain-text reply with explicit zero reasoning between this floor and
+    # minOutputTokens (exclusive) can trigger one safe retry without an account penalty.
+    # This includes early, late and repeated replies at any active reasoning effort.
     # Valid range is 1-256.
     lateTextMinOutputTokens: 4
     # For completed Responses client tool calls, require reasoning evidence at these efforts

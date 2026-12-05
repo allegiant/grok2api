@@ -27,6 +27,7 @@ const (
 	qualityBufferLimitRule             = "observation_buffer_limit"
 	qualityEmptyOutputRule             = "empty_output"
 	qualityZeroReasoningToolRule       = "tool_call_zero_reasoning"
+	qualityShortTextRule               = "short_text_zero_reasoning"
 	qualityLateShortTextRule           = "late_short_text_zero_reasoning"
 	qualityRepeatedShortTextRule       = "repeated_short_text_zero_reasoning"
 )
@@ -83,7 +84,7 @@ func (o qualityObservation) hasTextForPenalty() bool {
 }
 
 func (o qualityObservation) isShortTextRetry() bool {
-	return o.rule == qualityLateShortTextRule || o.rule == qualityRepeatedShortTextRule
+	return o.rule == qualityShortTextRule || o.rule == qualityLateShortTextRule || o.rule == qualityRepeatedShortTextRule
 }
 
 func (o qualityObservation) LogValue() slog.Value {
@@ -97,6 +98,7 @@ func (o qualityObservation) LogValue() slog.Value {
 		slog.Int64("output_tokens", o.signals.OutputTokens),
 		slog.Int64("reasoning_tokens", o.signals.ReasoningTokens),
 		slog.Bool("explicit_zero_reasoning", o.signals.ExplicitZeroReasoning),
+		slog.Bool("plain_text_checked", o.signals.CheckPlainText),
 		slog.Bool("late_plain_text", o.signals.LatePlainText),
 		slog.Int64("estimated_visible_tokens", o.signals.VisibleTokens),
 		slog.Int64("reported_text_tokens", o.signals.ReportedTextTokens),
@@ -245,6 +247,7 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		ReasoningStarted:       s.reasoningStarted || hasThinking,
 		VisibleTokens:          visible,
 		ReportedTextTokens:     reportedText,
+		CheckPlainText:         checkPlainText,
 		LatePlainText:          checkPlainText && s.hasVisibleText && !s.firstVisibleAt.Before(s.textDeadline),
 		MatchesPreviousReply:   checkPlainText && s.replyMatch.matches(s.terminal),
 		ExplicitZeroReasoning:  s.finalZeroReasoningOutput != nil,
@@ -521,6 +524,58 @@ func noteResponsesReasoningItem(state *qualityScanState, item qualityResponsesOu
 	}
 }
 
+type qualityResponsesUsage struct {
+	InputTokens            int64 `json:"input_tokens"`
+	InputTokensCamel       int64 `json:"inputTokens"`
+	OutputTokens           int64 `json:"output_tokens"`
+	OutputTokensCamel      int64 `json:"outputTokens"`
+	CompletionTokens       int64 `json:"completion_tokens"`
+	TotalTokens            int64 `json:"total_tokens"`
+	TotalTokensCamel       int64 `json:"totalTokens"`
+	NumSourcesUsed         int64 `json:"num_sources_used"`
+	NumServerSideToolsUsed int64 `json:"num_server_side_tools_used"`
+	OutputTokensDetails    struct {
+		ReasoningTokens *int64 `json:"reasoning_tokens"`
+		ThinkingTokens  *int64 `json:"thinking_tokens"`
+		AudioTokens     int64  `json:"audio_tokens"`
+	} `json:"output_tokens_details"`
+	CompletionTokensDetails struct {
+		ReasoningTokens *int64 `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
+}
+
+func (state *qualityScanState) observeResponsesUsage(u *qualityResponsesUsage, completed bool) {
+	if u == nil {
+		return
+	}
+	output := u.OutputTokens
+	if output == 0 {
+		output = u.OutputTokensCamel
+	}
+	if output == 0 {
+		output = u.CompletionTokens
+	}
+	state.usage.Reported = true
+	state.usage.InputTokens = max(u.InputTokens, u.InputTokensCamel)
+	state.usage.TotalTokens = max(u.TotalTokens, u.TotalTokensCamel)
+	state.usage.OutputTokens = output
+	state.outputTokens = output
+	hasZero := false
+	for _, count := range [...]*int64{u.OutputTokensDetails.ReasoningTokens, u.OutputTokensDetails.ThinkingTokens, u.CompletionTokensDetails.ReasoningTokens} {
+		if count != nil {
+			hasZero = hasZero || *count == 0
+			state.reasoningTokens = max(state.reasoningTokens, *count)
+		}
+	}
+	state.usage.ReasoningTokens = state.reasoningTokens
+	if u.NumServerSideToolsUsed > 0 || u.NumSourcesUsed > 0 || u.OutputTokensDetails.AudioTokens > 0 || state.reasoningTokens > 0 {
+		state.nonTextOutput = true
+	}
+	if completed && hasZero && state.reasoningTokens == 0 {
+		state.finalZeroReasoningOutput = &output
+	}
+}
+
 func observeQualityResponses(state *qualityScanState, payload []byte) {
 	var event struct {
 		Type      string                     `json:"type"`
@@ -532,25 +587,12 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		Input     *json.RawMessage           `json:"input"`
 		Part      qualityResponsesContent    `json:"part"`
 		Item      qualityResponsesOutputItem `json:"item"`
+		Usage     *qualityResponsesUsage     `json:"usage"`
 		Response  *struct {
 			ID     string                       `json:"id"`
 			Model  string                       `json:"model"`
 			Output []qualityResponsesOutputItem `json:"output"`
-			Usage  *struct {
-				OutputTokens           int64 `json:"output_tokens"`
-				NumSourcesUsed         int64 `json:"num_sources_used"`
-				NumServerSideToolsUsed int64 `json:"num_server_side_tools_used"`
-				InputTokens            int64 `json:"input_tokens"`
-				TotalTokens            int64 `json:"total_tokens"`
-				OutputTokensDetails    struct {
-					ReasoningTokens *int64 `json:"reasoning_tokens"`
-					ThinkingTokens  int64  `json:"thinking_tokens"`
-					AudioTokens     int64  `json:"audio_tokens"`
-				} `json:"output_tokens_details"`
-				CompletionTokensDetails struct {
-					ReasoningTokens int64 `json:"reasoning_tokens"`
-				} `json:"completion_tokens_details"`
-			} `json:"usage"`
+			Usage  *qualityResponsesUsage       `json:"usage"`
 		} `json:"response"`
 	}
 	if json.Unmarshal(payload, &event) != nil {
@@ -639,36 +681,18 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		for _, item := range event.Response.Output {
 			noteResponsesReasoningItem(state, item)
 		}
-		if event.Response.Usage != nil {
-			usage := event.Response.Usage
-			state.usage.Reported = true
-			state.usage.InputTokens = usage.InputTokens
-			state.usage.OutputTokens = usage.OutputTokens
-			state.usage.ReasoningTokens = max(usage.OutputTokensDetails.ThinkingTokens, usage.CompletionTokensDetails.ReasoningTokens)
-			if usage.NumServerSideToolsUsed > 0 || usage.NumSourcesUsed > 0 || usage.OutputTokensDetails.AudioTokens > 0 ||
-				usage.OutputTokensDetails.ThinkingTokens > 0 || usage.CompletionTokensDetails.ReasoningTokens > 0 {
-				state.nonTextOutput = true
-			}
-			if reasoning := usage.OutputTokensDetails.ReasoningTokens; reasoning != nil {
-				state.usage.ReasoningTokens = max(state.usage.ReasoningTokens, *reasoning)
-				if *reasoning > 0 {
-					state.nonTextOutput = true
-				}
-				if event.Type == "response.completed" && *reasoning == 0 {
-					state.finalZeroReasoningOutput = &usage.OutputTokens
-				}
-			}
-			state.usage.TotalTokens = usage.TotalTokens
+		if event.Response.Model != "" {
 			state.usage.ResponseModel = event.Response.Model
-			state.outputTokens = usage.OutputTokens
-			state.reasoningTokens = max(state.reasoningTokens, state.usage.ReasoningTokens)
 		}
+		state.observeResponsesUsage(event.Response.Usage, event.Type == "response.completed" && event.Usage == nil)
 		aggregateRunes := 0
 		for _, item := range event.Response.Output {
 			aggregateRunes += observeQualityResponsesOutputItem(state, item, event.Type)
 		}
 		state.noteAggregateRunes(aggregateRunes)
 	}
+	// The audit reader prefers usage on the event when both envelopes are present.
+	state.observeResponsesUsage(event.Usage, event.Type == "response.completed")
 }
 
 func observeQualityResponsesOutputItem(state *qualityScanState, item qualityResponsesOutputItem, eventType string) int {

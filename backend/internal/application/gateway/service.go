@@ -1079,6 +1079,13 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				// 决定最终结果，避免把协议状态与业务结果混为一谈。
 				successful := auditRequestSucceeded(response.StatusCode, errorCode)
 				lease.completeSelectorObservation(successful)
+				if successful && input.Streaming && operation == audit.OperationResponses && usage.Reported &&
+					(route.Provider == accountdomain.ProviderBuild || route.Provider == accountdomain.ProviderConsole) &&
+					usage.ReasoningTokens == 0 && usage.OutputTokens > 0 && usage.OutputTokens < holdCfg.MinOutputTokens {
+					s.logger.Info("quality_short_response_delivered", "request_id", input.RequestID,
+						"hold_enabled", holdCfg.Enabled, "hold_applied", qualityHoldEnabled, "on_exhausted", holdCfg.OnExhausted,
+						"short_min_output_tokens", holdCfg.LateTextMinOutputTokens, "output_tokens", usage.OutputTokens, "quality", observation)
+				}
 				budget := newFinalizationBudget(string(operation), string(route.Provider))
 				if isUpstreamStreamFailure(errorCode) {
 					status, retryAfter := streamFailureHealthPenalty(errorCode, usage, s.qualityRetryConfig().IdleAccountCooldown)
