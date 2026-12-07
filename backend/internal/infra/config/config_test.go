@@ -238,7 +238,7 @@ func TestDefaultQualityGuardRequestRetryContract(t *testing.T) {
 	if got.LateTextMinOutputTokens != 4 {
 		t.Fatalf("default late text threshold = %d, want 4", got.LateTextMinOutputTokens)
 	}
-	if !slices.Equal(got.ZeroReasoningToolEfforts, []string{"xhigh"}) {
+	if got.ZeroReasoningToolEfforts == nil || len(got.ZeroReasoningToolEfforts) != 0 {
 		t.Fatalf("default tool reasoning efforts = %v", got.ZeroReasoningToolEfforts)
 	}
 	if got.Enabled || got.AutoDisable || got.MaxAttempts != 6 || got.HoldTimeout.Value() != 30*time.Second || got.MinOutputTokens != 8 || got.OnExhausted != "fail_closed" || got.AccountCooldown.Value() != 12*time.Hour || got.IdleAccountCooldown.Value() != 15*time.Minute || got.MinEncryptedBytes != 256 || got.EncryptedBytesPerReasoningToken != 4 {

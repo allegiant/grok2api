@@ -176,10 +176,11 @@ qualityGuard:
     # This includes early, late and repeated replies at any active reasoning effort.
     # Valid range is 1-256.
     lateTextMinOutputTokens: 4
-    # For completed Responses client tool calls, require reasoning evidence at these efforts
-    # when upstream explicitly reports zero and output reaches minOutputTokens.
-    # Example for Grok 4.7: [low, medium, high, xhigh]. An empty list disables this tool rule.
-    zeroReasoningToolEfforts: [xhigh]
+    # Completed Responses client tool calls are delivered as upstream returned them.
+    # Add efforts here only to withhold a finished tool call that explicitly reports
+    # zero reasoning once output reaches minOutputTokens.
+    # Example: [low, medium, high, xhigh]. An empty list keeps the upstream tool call.
+    zeroReasoningToolEfforts: []
     onExhausted: fail_closed # fail_open | fail_closed
     # Immediately disable an account on its first confirmed missing-thinking
     # or degraded output-speed hit (soft-TPS, hard-TPS, or buffered-burst).

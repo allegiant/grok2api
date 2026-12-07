@@ -976,7 +976,7 @@ func defaultConfig() Config {
 			MinimumGenerationWindow: Duration(time.Second), RotationTimeout: Duration(45 * time.Second),
 			RequestRetry: QualityGuardRequestRetryConfig{
 				MaxAttempts: 6, HoldTimeout: Duration(30 * time.Second), MinOutputTokens: 8, LateTextMinOutputTokens: 4, OnExhausted: "fail_closed",
-				ZeroReasoningToolEfforts: []string{modeldomain.ReasoningEffortXHigh},
+				ZeroReasoningToolEfforts: []string{},
 				AccountCooldown:          Duration(12 * time.Hour), IdleAccountCooldown: Duration(15 * time.Minute),
 				MinEncryptedBytes: 256, EncryptedBytesPerReasoningToken: 4,
 			},

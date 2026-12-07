@@ -1040,7 +1040,7 @@ func TestPeekQualityStreamSwitchesOnceAnswerHasNoReasoning(t *testing.T) {
 		{name: "responses dump switches at grace", protocol: qualityProtocolResponses, effort: "high", prefix: first, wait: qualityDegradedSwitchGrace + time.Second, tail: dump, want: QualityWithhold, rule: "observation_timeout"},
 		{name: "chat dump switches at grace", protocol: qualityProtocolChat, effort: "high", prefix: chatFirst, wait: qualityDegradedSwitchGrace + time.Second, tail: chatDump, want: QualityWithhold, rule: "observation_timeout"},
 		{name: "reasoning inside grace stays", protocol: qualityProtocolResponses, effort: "high", prefix: first, wait: qualityDegradedSwitchGrace / 2, tail: reasoning, want: QualityDeliver, rule: "reasoning_delta"},
-		{name: "xhigh tool switches at grace", protocol: qualityProtocolResponses, effort: "xhigh", prefix: toolStart, wait: qualityDegradedSwitchGrace + time.Second, tail: toolTail, want: QualityWithhold, rule: "observation_timeout"},
+		{name: "xhigh tool follows upstream", protocol: qualityProtocolResponses, effort: "xhigh", prefix: toolStart, wait: qualityDegradedSwitchGrace + time.Second, tail: toolTail, want: QualityDeliver, rule: "tool_call"},
 		{name: "xhigh tool reasoning inside grace stays", protocol: qualityProtocolResponses, effort: "xhigh", prefix: toolStart, wait: qualityDegradedSwitchGrace / 2, tail: toolReasoning, want: QualityDeliver, rule: "tool_call"},
 		{name: "high tool waits for completion", protocol: qualityProtocolResponses, effort: "high", prefix: toolStart, wait: qualityDegradedSwitchGrace + time.Second, tail: toolTail, want: QualityDeliver, rule: "tool_call"},
 	} {
@@ -2457,7 +2457,7 @@ func TestConfiguredZeroReasoningClientToolRequest(t *testing.T) {
 		efforts            []string
 		reject, retry      bool
 	}{
-		{name: "xhigh by default", effort: "xhigh", tool: local, reject: true},
+		{name: "xhigh follows upstream", effort: "xhigh", tool: local},
 		{name: "high by default", effort: "high", tool: local},
 		{name: "configured high retries", effort: "high", tool: local, efforts: []string{"high", "xhigh"}, retry: true},
 		{name: "explicit empty list", effort: "xhigh", tool: local, efforts: []string{}},
