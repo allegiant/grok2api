@@ -44,6 +44,10 @@ __pycache__/
 /frontend/dist/
 /frontend/.cache/
 /frontend/*.tsbuildinfo
+# tsc emit written beside sources (build uses noEmit; Vite writes frontend/dist)
+/frontend/src/**/*.js
+/frontend/vite.config.js
+/frontend/vite.config.d.ts
 
 # Temporary files
 /release/
