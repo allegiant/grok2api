@@ -189,6 +189,7 @@ func New(deps Dependencies) *gin.Engine {
 	}
 	v1.Use(middleware.ClientAuth(deps.ClientKeys))
 	inferenceHandler := inference.NewHandler(deps.Gateway, deps.Models, deps.MaxBodyBytes, deps.PublicAPIBaseURL)
+	inferenceHandler.SetLogger(deps.Logger)
 	if deps.Settings != nil {
 		inferenceHandler.SetPublicAPIBaseURLResolver(deps.Settings.PublicAPIBaseURL)
 	}

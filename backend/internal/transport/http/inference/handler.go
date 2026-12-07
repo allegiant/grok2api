@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"mime"
 	"net/http"
@@ -34,6 +35,7 @@ import (
 type Handler struct {
 	gateway          *gateway.Service
 	models           *modelapp.Service
+	logger           *slog.Logger
 	maxBodyBytes     int64
 	publicAPIBaseURL string
 	publicBaseURL    func() string
@@ -74,6 +76,14 @@ func NewHandler(gatewayService *gateway.Service, models *modelapp.Service, maxBo
 		baseURL = strings.TrimRight(strings.TrimSpace(publicAPIBaseURL[0]), "/")
 	}
 	return &Handler{gateway: gatewayService, models: models, maxBodyBytes: maxBodyBytes, publicAPIBaseURL: baseURL}
+}
+
+// SetLogger 接收应用的 JSON 日志器。请求结构日志只走这条通道。
+func (h *Handler) SetLogger(logger *slog.Logger) {
+	if h == nil {
+		return
+	}
+	h.logger = logger
 }
 
 // SetPublicAPIBaseURLResolver makes video content URLs follow hot-updated runtime settings.
@@ -1153,6 +1163,7 @@ func (h *Handler) handleCreate(c *gin.Context, compact bool) {
 	}
 	requestID, _ := c.Get(middleware.RequestIDKey)
 	requestIDValue, _ := requestID.(string)
+	h.logResponsesRequestShape(requestIDValue, body)
 	input := gateway.Input{
 		RequestID: requestIDValue, ClientKey: clientKey, PublicModel: request.Model,
 		Body: body, Streaming: request.Stream, PromptCacheKey: request.PromptCacheKey,
