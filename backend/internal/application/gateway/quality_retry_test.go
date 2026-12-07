@@ -1015,19 +1015,34 @@ func TestPeekQualityStreamSwitchesOnceAnswerHasNoReasoning(t *testing.T) {
 		`data: {"type":"response.output_text.delta","delta":"answer"}`,
 		`data: {"type":"response.completed","response":{"usage":{"output_tokens":40,"output_tokens_details":{"reasoning_tokens":12}}}}`,
 	)
+	toolStart := sse(`data: {"type":"response.function_call_arguments.delta","delta":"{\"path\":\"README.md\""}`)
+	toolTail := sse(
+		`data: {"type":"response.function_call_arguments.delta","delta":"`+strings.Repeat("x", 2000)+`"}`,
+		`data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","name":"read_file","arguments":"{}","status":"completed"}}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":385,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)
+	toolReasoning := sse(
+		`data: {"type":"response.reasoning_summary_text.delta","delta":"reviewed"}`,
+		`data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","name":"read_file","arguments":"{}","status":"completed"}}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":40,"output_tokens_details":{"reasoning_tokens":12}}}}`,
+	)
 	cfg := QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: 30 * time.Second}
 	for _, tc := range []struct {
 		name     string
 		protocol string
+		effort   string
 		prefix   string
 		wait     time.Duration
 		tail     string
 		want     QualityVerdict
 		rule     string
 	}{
-		{name: "responses dump switches at grace", protocol: qualityProtocolResponses, prefix: first, wait: qualityDegradedSwitchGrace + time.Second, tail: dump, want: QualityWithhold, rule: "observation_timeout"},
-		{name: "chat dump switches at grace", protocol: qualityProtocolChat, prefix: chatFirst, wait: qualityDegradedSwitchGrace + time.Second, tail: chatDump, want: QualityWithhold, rule: "observation_timeout"},
-		{name: "reasoning inside grace stays", protocol: qualityProtocolResponses, prefix: first, wait: qualityDegradedSwitchGrace / 2, tail: reasoning, want: QualityDeliver, rule: "reasoning_delta"},
+		{name: "responses dump switches at grace", protocol: qualityProtocolResponses, effort: "high", prefix: first, wait: qualityDegradedSwitchGrace + time.Second, tail: dump, want: QualityWithhold, rule: "observation_timeout"},
+		{name: "chat dump switches at grace", protocol: qualityProtocolChat, effort: "high", prefix: chatFirst, wait: qualityDegradedSwitchGrace + time.Second, tail: chatDump, want: QualityWithhold, rule: "observation_timeout"},
+		{name: "reasoning inside grace stays", protocol: qualityProtocolResponses, effort: "high", prefix: first, wait: qualityDegradedSwitchGrace / 2, tail: reasoning, want: QualityDeliver, rule: "reasoning_delta"},
+		{name: "xhigh tool switches at grace", protocol: qualityProtocolResponses, effort: "xhigh", prefix: toolStart, wait: qualityDegradedSwitchGrace + time.Second, tail: toolTail, want: QualityWithhold, rule: "observation_timeout"},
+		{name: "xhigh tool reasoning inside grace stays", protocol: qualityProtocolResponses, effort: "xhigh", prefix: toolStart, wait: qualityDegradedSwitchGrace / 2, tail: toolReasoning, want: QualityDeliver, rule: "tool_call"},
+		{name: "high tool waits for completion", protocol: qualityProtocolResponses, effort: "high", prefix: toolStart, wait: qualityDegradedSwitchGrace + time.Second, tail: toolTail, want: QualityDeliver, rule: "tool_call"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1046,7 +1061,7 @@ func TestPeekQualityStreamSwitchesOnceAnswerHasNoReasoning(t *testing.T) {
 					writeErr <- err
 				}()
 				started := time.Now()
-				replay, verdict, observation, _, err := peekQualityStream(t.Context(), reader, tc.protocol, "high", cfg)
+				replay, verdict, observation, _, err := peekQualityStream(t.Context(), reader, tc.protocol, tc.effort, cfg)
 				elapsed := time.Since(started)
 				if replay != nil {
 					_ = replay.Close()

@@ -916,21 +916,27 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 			return
 		}
 		sig := state.signals()
-		if !sig.HasThinking && !sig.HasReasoningDelta && !sig.HasReasoningSnapshot && sig.ReasoningTokens == 0 && !state.clientToolOutput && !state.nonTextOutput && !state.otherOutput {
+		guardedTool := state.checkZeroReasoningTool && state.clientToolOutput
+		if !sig.HasThinking && !sig.HasReasoningDelta && !sig.HasReasoningSnapshot && sig.ReasoningTokens == 0 && !state.nonTextOutput && !state.otherOutput && (!state.clientToolOutput || guardedTool) {
 			return
 		}
 		switchTimer.Stop()
 		switchTimer = nil
 		switchFired = nil
 	}
-	// Arm once the answer has passed the floor with no reasoning evidence.
-	// The timer stays disarmed for tools and for replies that are still short.
+	// Arm once plain text passes the floor, or a guarded client tool starts,
+	// while the stream still has no reasoning evidence. Replies that are still
+	// short, and tools outside the configured efforts, stay untimed.
 	armDegradedSwitch := func() {
-		if switchTimer != nil || state.clientToolOutput || state.nonTextOutput || state.otherOutput {
+		if switchTimer != nil || state.nonTextOutput || state.otherOutput {
 			return
 		}
 		sig := state.signals()
-		if sig.HasThinking || sig.HasReasoningDelta || sig.HasReasoningSnapshot || sig.ReasoningTokens > 0 || sig.VisibleTokens < cfg.MinOutputTokens {
+		if sig.HasThinking || sig.HasReasoningDelta || sig.HasReasoningSnapshot || sig.ReasoningTokens > 0 {
+			return
+		}
+		guardedTool := state.checkZeroReasoningTool && state.clientToolOutput
+		if !guardedTool && (state.clientToolOutput || sig.VisibleTokens < cfg.MinOutputTokens) {
 			return
 		}
 		grace := qualityDegradedSwitchGrace
@@ -1005,7 +1011,8 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 			default:
 			}
 			sig = state.signals()
-			if sig.HasThinking || sig.HasReasoningDelta || sig.HasReasoningSnapshot || sig.ReasoningTokens > 0 || state.clientToolOutput || state.nonTextOutput || state.otherOutput {
+			guardedTool := state.checkZeroReasoningTool && state.clientToolOutput && !state.nonTextOutput && !state.otherOutput
+			if sig.HasThinking || sig.HasReasoningDelta || sig.HasReasoningSnapshot || sig.ReasoningTokens > 0 || state.nonTextOutput || state.otherOutput || (state.clientToolOutput && !guardedTool) {
 				continue
 			}
 			if replay, verdict, observation, responseID, err, done := expireHold(); done {

@@ -210,8 +210,12 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 		minOutput = defaultQualityMinOutput
 	}
 	// A client tool may start emitting arguments before the final usage arrives.
+	// Once that wait expires with no reasoning, rotate instead of reading the rest.
 	if sig.CheckZeroReasoningTool && !sig.HasThinking && sig.ReasoningTokens == 0 && sig.VisibleTokens < minOutput {
 		if !sig.Terminal {
+			if sig.HoldExpired {
+				return QualityWithhold, "observation_timeout"
+			}
 			return QualityWait, ""
 		}
 		if sig.Completed && sig.ToolCall && sig.ExplicitZeroReasoning && sig.OutputTokens >= minOutput {
