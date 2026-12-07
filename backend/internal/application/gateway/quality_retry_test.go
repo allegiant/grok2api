@@ -1040,9 +1040,9 @@ func TestPeekQualityStreamSwitchesOnceAnswerHasNoReasoning(t *testing.T) {
 		{name: "responses dump switches at grace", protocol: qualityProtocolResponses, effort: "high", prefix: first, wait: qualityDegradedSwitchGrace + time.Second, tail: dump, want: QualityWithhold, rule: "observation_timeout"},
 		{name: "chat dump switches at grace", protocol: qualityProtocolChat, effort: "high", prefix: chatFirst, wait: qualityDegradedSwitchGrace + time.Second, tail: chatDump, want: QualityWithhold, rule: "observation_timeout"},
 		{name: "reasoning inside grace stays", protocol: qualityProtocolResponses, effort: "high", prefix: first, wait: qualityDegradedSwitchGrace / 2, tail: reasoning, want: QualityDeliver, rule: "reasoning_delta"},
-		{name: "xhigh tool follows upstream", protocol: qualityProtocolResponses, effort: "xhigh", prefix: toolStart, wait: qualityDegradedSwitchGrace + time.Second, tail: toolTail, want: QualityDeliver, rule: "tool_call"},
+		{name: "xhigh tool switches at grace", protocol: qualityProtocolResponses, effort: "xhigh", prefix: toolStart, wait: qualityDegradedSwitchGrace + time.Second, tail: toolTail, want: QualityWithhold, rule: "observation_timeout"},
 		{name: "xhigh tool reasoning inside grace stays", protocol: qualityProtocolResponses, effort: "xhigh", prefix: toolStart, wait: qualityDegradedSwitchGrace / 2, tail: toolReasoning, want: QualityDeliver, rule: "tool_call"},
-		{name: "high tool waits for completion", protocol: qualityProtocolResponses, effort: "high", prefix: toolStart, wait: qualityDegradedSwitchGrace + time.Second, tail: toolTail, want: QualityDeliver, rule: "tool_call"},
+		{name: "high tool switches at grace", protocol: qualityProtocolResponses, effort: "high", prefix: toolStart, wait: qualityDegradedSwitchGrace + time.Second, tail: toolTail, want: QualityWithhold, rule: "observation_timeout"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1480,8 +1480,8 @@ func TestQualityHoldReportedShortResponsesText(t *testing.T) {
 		{"incomplete response", xhigh, textDelta, `data: {"type":"response.incomplete","response":{` + usage16 + `}}`, 8, QualityDeliver, "short_output"},
 		{"real reasoning delta", xhigh, sse(textDelta, `data: {"type":"response.reasoning_text.delta","delta":"observed thinking"}`), completion(usage16), 8, QualityDeliver, "reasoning_delta"},
 		{"small encrypted stub", xhigh, sse(`data: {"type":"response.output_item.added","item":{"type":"reasoning","id":"r","summary":[],"encrypted_content":"stub"}}`, textDelta), completion(usage16), 8, QualityWithhold, "missing_reasoning"},
-		{"completed tool only", xhigh, tool, completion(usage16), 8, QualityDeliver, "tool_call"},
-		{"tool plus short text", xhigh, sse(tool, textDelta), completion(usage16), 8, QualityDeliver, "short_output"},
+		{"completed tool only", xhigh, tool, completion(usage16), 8, QualityWithhold, qualityZeroReasoningToolRule},
+		{"tool plus short text", xhigh, sse(tool, textDelta), completion(usage16), 8, QualityWithhold, qualityZeroReasoningToolRule},
 		{"tool below configured minimum", xhigh, tool, completion(usage16), 17, QualityDeliver, "tool_call"},
 		{"tool with missing reasoning", xhigh, tool, completion(`"usage":{"output_tokens":43}`), 8, QualityDeliver, "tool_call"},
 		{"tool with null reasoning", xhigh, tool, completion(`"usage":{"output_tokens":43,"output_tokens_details":{"reasoning_tokens":null}}`), 8, QualityDeliver, "tool_call"},
@@ -1491,10 +1491,10 @@ func TestQualityHoldReportedShortResponsesText(t *testing.T) {
 		{"tool with alternate thinking usage", xhigh, tool, completion(`"usage":{"output_tokens":43,"output_tokens_details":{"reasoning_tokens":0,"thinking_tokens":12}}`), 8, QualityDeliver, "tool_call"},
 		{"tool with hosted usage", xhigh, tool, completion(`"usage":{"output_tokens":43,"num_server_side_tools_used":1,"output_tokens_details":{"reasoning_tokens":0}}`), 8, QualityDeliver, "tool_call"},
 		{"mixed client and hosted outputs", xhigh, tool, completion(usage16 + `,"output":[{"type":"web_search_call","id":"ws"}]`), 8, QualityDeliver, "tool_call"},
-		{"custom arguments in chunks", xhigh, sse(`data: {"type":"response.custom_tool_call_input.delta","delta":"argument"}`, `data: {"type":"response.custom_tool_call_input.done","item_id":"c1","input":"argument"}`), completion(usage16), 8, QualityDeliver, "tool_call"},
-		{"argument deltas then complete tool", xhigh, sse(`data: {"type":"response.function_call_arguments.delta","delta":"{}"}`, tool), completion(usage16), 8, QualityDeliver, "tool_call"},
+		{"custom arguments in chunks", xhigh, sse(`data: {"type":"response.custom_tool_call_input.delta","delta":"argument"}`, `data: {"type":"response.custom_tool_call_input.done","item_id":"c1","input":"argument"}`), completion(usage16), 8, QualityWithhold, qualityZeroReasoningToolRule},
+		{"argument deltas then complete tool", xhigh, sse(`data: {"type":"response.function_call_arguments.delta","delta":"{}"}`, tool), completion(usage16), 8, QualityWithhold, qualityZeroReasoningToolRule},
 		{"positive reasoning on tool", xhigh, tool, completion(`"usage":{"output_tokens":43,"output_tokens_details":{"reasoning_tokens":12}}`), 8, QualityDeliver, "tool_call"},
-		{"tool with only a start marker", xhigh, sse(qualityReasoningSSEComment, tool), completion(usage16), 8, QualityDeliver, "tool_call"},
+		{"tool with only a start marker", xhigh, sse(qualityReasoningSSEComment, tool), completion(usage16), 8, QualityWithhold, qualityZeroReasoningToolRule},
 		{"tool announced without completion", xhigh, `data: {"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}`, completion(usage16), 8, QualityDeliver, "tool_call"},
 		{"explicit zero on created only for tool", xhigh, sse(`data: {"type":"response.created","response":{`+usage16+`}}`, tool), completion(`"usage":{"output_tokens":43}`), 8, QualityDeliver, "tool_call"},
 		{"pending tool arguments", xhigh, sse(`data: {"type":"response.function_call_arguments.delta","delta":"args"}`, textDelta), completion(usage16), 8, QualityDeliver, "short_output"},
@@ -2457,8 +2457,8 @@ func TestConfiguredZeroReasoningClientToolRequest(t *testing.T) {
 		efforts            []string
 		reject, retry      bool
 	}{
-		{name: "xhigh follows upstream", effort: "xhigh", tool: local},
-		{name: "high by default", effort: "high", tool: local},
+		{name: "xhigh by default", effort: "xhigh", tool: local, reject: true},
+		{name: "high by default", effort: "high", tool: local, reject: true},
 		{name: "configured high retries", effort: "high", tool: local, efforts: []string{"high", "xhigh"}, retry: true},
 		{name: "explicit empty list", effort: "xhigh", tool: local, efforts: []string{}},
 		{name: "hosted shell", effort: "xhigh", tool: hosted},
@@ -2470,7 +2470,7 @@ func TestConfiguredZeroReasoningClientToolRequest(t *testing.T) {
 			}
 			f := newQualityAttemptFixture(t, responses...)
 			f.service.UpdateQualityRetry(QualityRetryRuntime{
-				Enabled: true, MaxAttempts: 2, OnExhausted: qualityRetryFailClosed, AutoDisable: true,
+				Enabled: true, MaxAttempts: 2, OnExhausted: qualityRetryFailClosed,
 				MinOutputTokens: 8, ZeroReasoningToolEfforts: tc.efforts,
 			})
 			var logs strings.Builder
@@ -2499,8 +2499,9 @@ func TestConfiguredZeroReasoningClientToolRequest(t *testing.T) {
 				t.Fatalf("attempts=%v logs=%s", f.adapter.Attempts(), logs.String())
 			}
 			stored, err := f.accounts.Get(t.Context(), f.credentials[0].ID)
-			if err != nil || !stored.Enabled || stored.CooldownUntil != nil {
-				t.Fatalf("tool-only result penalized account: enabled=%v cooldown=%v err=%v", stored.Enabled, stored.CooldownUntil, err)
+			penalized := tc.retry || tc.reject
+			if err != nil || !stored.Enabled || (stored.CooldownUntil != nil) != penalized {
+				t.Fatalf("tool penalty=%v enabled=%v cooldown=%v err=%v", penalized, stored.Enabled, stored.CooldownUntil, err)
 			}
 		})
 	}

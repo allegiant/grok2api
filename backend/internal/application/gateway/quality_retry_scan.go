@@ -83,6 +83,12 @@ func (o qualityObservation) hasTextForPenalty() bool {
 	return o.hasCompletedText() && o.rule != qualityZeroReasoningToolRule && !o.isShortTextRetry()
 }
 
+// penalizesAccount reports a finished degraded reply. A zero-reasoning client
+// tool has no visible text, so it is covered separately from hasTextForPenalty.
+func (o qualityObservation) penalizesAccount() bool {
+	return o.rule == qualityZeroReasoningToolRule || o.hasTextForPenalty()
+}
+
 func (o qualityObservation) isShortTextRetry() bool {
 	return o.rule == qualityShortTextRule || o.rule == qualityLateShortTextRule || o.rule == qualityRepeatedShortTextRule
 }
@@ -887,12 +893,12 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 		return io.NopCloser(bytes.NewReader(nil)), QualityWait, qualityObservation{}, "", errQualityEmptyStream
 	}
 	pump := newQualityReadPump(body)
-	state.checkZeroReasoningTool = slices.ContainsFunc(cfg.ZeroReasoningToolEfforts, func(effort string) bool {
-		return strings.EqualFold(strings.TrimSpace(effort), state.reasoningEffort)
-	})
 	if state.reasoningEffort == "" || state.reasoningEffort == "auto" {
 		state.reasoningEffort = state.defaultReasoningEffort
 	}
+	state.checkZeroReasoningTool = slices.ContainsFunc(cfg.ZeroReasoningToolEfforts, func(effort string) bool {
+		return strings.EqualFold(strings.TrimSpace(effort), state.reasoningEffort)
+	})
 	holdTimeout := cfg.HoldTimeout
 	expectsReasoning := state.reasoningEffort == "fixed" || (state.reasoningEffort != modeldomain.ReasoningEffortNone && modeldomain.IsKnownReasoningEffort(state.reasoningEffort))
 	if state.protocol == qualityProtocolResponses && expectsReasoning {

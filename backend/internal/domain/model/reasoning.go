@@ -49,6 +49,14 @@ func IsKnownReasoningEffort(value string) bool {
 	return ok
 }
 
+// ReasoningEffortsExceptNone returns every known effort that can request thinking.
+func ReasoningEffortsExceptNone() []string {
+	return []string{
+		ReasoningEffortMinimal, ReasoningEffortLow, ReasoningEffortMedium,
+		ReasoningEffortHigh, ReasoningEffortXHigh, ReasoningEffortMax,
+	}
+}
+
 // grokReasoningCapabilities maps external public model IDs to the reasoning levels
 // generally accepted by the model family. Provider-specific wire restrictions are
 // applied by providerReasoningEffortOverrides:

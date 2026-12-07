@@ -1682,7 +1682,7 @@ attemptLoop:
 					message = errQualityEmptyStream.Error()
 				}
 				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, exhaustion)
-				if verdict == QualityWithhold && observation.hasTextForPenalty() {
+				if verdict == QualityWithhold && observation.penalizesAccount() {
 					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
 				}
 				deferFailOpenAudit := commit.Action == QualityActionRetry && exhaustion == qualityRetryFailOpen

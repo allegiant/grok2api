@@ -176,17 +176,17 @@ qualityGuard:
     # This includes early, late and repeated replies at any active reasoning effort.
     # Valid range is 1-256.
     lateTextMinOutputTokens: 4
-    # Completed Responses client tool calls are delivered as upstream returned them.
-    # Add efforts here only to withhold a finished tool call that explicitly reports
-    # zero reasoning once output reaches minOutputTokens.
-    # Example: [low, medium, high, xhigh]. An empty list keeps the upstream tool call.
-    zeroReasoningToolEfforts: []
+    # Completed Responses client tool calls at these efforts are withheld when
+    # upstream explicitly reports zero reasoning and output reaches minOutputTokens.
+    # The account then takes accountCooldown. An empty list delivers the tool call.
+    zeroReasoningToolEfforts: [minimal, low, medium, high, xhigh, max]
     onExhausted: fail_closed # fail_open | fail_closed
     # Immediately disable an account on its first confirmed missing-thinking
     # or degraded output-speed hit (soft-TPS, hard-TPS, or buffered-burst).
     # Also enables request-path detection independently of enabled above.
-    # With autoDisable off, confirmed degraded text applies accountCooldown
-    # on each hit after expiry. An unfinished observation cannot trigger it.
+    # With autoDisable off, confirmed missing reasoning on completed text or a
+    # finished client tool call applies accountCooldown on each hit after expiry.
+    # An unfinished observation cannot trigger it.
     # Replies with reasoning evidence are exempt from output-speed penalties.
     # Context compaction and forced egress probes remain exempt.
     autoDisable: false

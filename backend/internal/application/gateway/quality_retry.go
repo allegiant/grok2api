@@ -134,7 +134,7 @@ func normalizeQualityRetry(cfg QualityRetryRuntime) QualityRetryRuntime {
 		cfg.LateTextMinOutputTokens = defaultLateTextMinOutput
 	}
 	if cfg.ZeroReasoningToolEfforts == nil {
-		cfg.ZeroReasoningToolEfforts = []string{}
+		cfg.ZeroReasoningToolEfforts = modeldomain.ReasoningEffortsExceptNone()
 	}
 	if cfg.AccountCooldown <= 0 {
 		cfg.AccountCooldown = defaultMissingThinkingCooldown
