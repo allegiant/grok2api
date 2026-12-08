@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
+	clientkeydomain "github.com/chenyme/grok2api/backend/internal/domain/clientkey"
 	"github.com/chenyme/grok2api/backend/internal/domain/model"
 	"github.com/chenyme/grok2api/backend/internal/infra/persistence/relational"
 	"github.com/chenyme/grok2api/backend/internal/infra/runtime/memory"
@@ -158,6 +159,31 @@ func (r *layeredAccountRepository) callCounts(model string) (int, int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.baseCalls, r.overlayCalls[model]
+}
+
+func TestThinkingRecoveryKeepsExpiredStrikeOutOfUserTraffic(t *testing.T) {
+	repo := newLayeredRepositoryFixture()
+	selector := NewSelector(repo, memory.NewConcurrencyLimiter(), memory.NewStickyStore(), nil, time.Hour, time.Second, time.Minute)
+	expired := time.Now().UTC().Add(-time.Minute)
+	selector.ApplyInvalidation(repository.InvalidationEvent{
+		Kind: repository.InvalidationAccountHealthChanged, Provider: account.ProviderBuild, AccountID: 1,
+		CooldownUntil: &expired, HealthMarker: account.LastErrorMissingThinking, PublishedAt: time.Now().UTC(),
+	})
+	lease, err := selector.Acquire(context.Background(), account.ProviderBuild, 0, "model-a", "", "", nil, false)
+	if err != nil {
+		t.Fatalf("expired strike was blocked while recovery was off: %v", err)
+	}
+	lease.Release()
+
+	selector.SetThinkingRecovery(true)
+	if _, err := selector.Acquire(context.Background(), account.ProviderBuild, 0, "model-a", "", "", nil, false); err == nil {
+		t.Fatal("expired missing-thinking account returned to user traffic")
+	}
+	recovered, err := selector.AcquirePinnedForThinkingRecovery(context.Background(), account.ProviderBuild, 1, 0, "model-a", "", clientkeydomain.AccountScope{})
+	if err != nil {
+		t.Fatalf("reasoning probe could not acquire the cooled account: %v", err)
+	}
+	recovered.Release()
 }
 
 func TestSelectorLayeredCacheReusesBaseAcrossModels(t *testing.T) {

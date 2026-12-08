@@ -130,6 +130,9 @@ type Input struct {
 	// ForcedAccountID is paired with ForcedEgressNodeID only by the internal
 	// Quality Guard recovery path. It never accepts public request input.
 	ForcedAccountID uint64
+	// ThinkingRecovery pins one cooled missing-thinking account. The probe is
+	// the only caller, and the account stays out of ordinary selection.
+	ThinkingRecovery bool
 }
 
 type Usage struct {
@@ -229,6 +232,7 @@ type Service struct {
 	modelSyncing                map[uint64]struct{}
 	markBuildChatDeniedAsReauth atomic.Bool
 	qualityRetry                atomic.Pointer[QualityRetryRuntime]
+	thinkingRecoveryKey         atomic.Uint64
 }
 
 type teamModelRateLimit struct {
@@ -1244,7 +1248,9 @@ attemptLoop:
 		var err error
 		selectionStarted := time.Now()
 		if input.ForcedAccountID != 0 {
-			if input.ForcedEgressNodeID == 0 {
+			if input.ThinkingRecovery {
+				lease, err = s.selector.AcquirePinnedForThinkingRecovery(ctx, route.Provider, input.ForcedAccountID, route.ID, route.UpstreamModel, quotaMode, accountScope)
+			} else if input.ForcedEgressNodeID == 0 {
 				err = &SelectionUnavailableError{Reason: SelectionNoAccounts}
 			} else {
 				lease, err = s.selector.AcquirePinnedForQualityProbe(ctx, route.Provider, input.ForcedAccountID, route.ID, route.UpstreamModel, quotaMode, accountScope)

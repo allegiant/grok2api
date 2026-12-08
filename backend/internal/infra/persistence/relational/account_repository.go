@@ -1827,6 +1827,18 @@ func (r *AccountRepository) DeleteMany(ctx context.Context, ids []uint64) (int64
 	return deleted, err
 }
 
+func (r *AccountRepository) ListThinkingRecoveryIDs(ctx context.Context, now time.Time, limit int) ([]uint64, error) {
+	if limit < 1 {
+		limit = 20
+	}
+	var ids []uint64
+	err := r.db.db.WithContext(ctx).Model(&accountModel{}).
+		Where("enabled = ? AND auth_status = ? AND last_error = ?", true, account.AuthStatusActive, account.LastErrorMissingThinking).
+		Where("cooldown_until IS NULL OR cooldown_until <= ?", now.UTC()).
+		Order("id ASC").Limit(limit).Pluck("id", &ids).Error
+	return ids, mapError(err)
+}
+
 func (r *AccountRepository) ListReauthAccountIDsByLastError(ctx context.Context, provider account.Provider, lastError string) ([]uint64, error) {
 	var ids []uint64
 	err := r.db.db.WithContext(ctx).Model(&accountModel{}).

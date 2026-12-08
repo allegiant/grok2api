@@ -165,6 +165,9 @@ func (s *Service) UpdateQualityRetry(cfg QualityRetryRuntime) {
 	normalized := normalizeQualityRetry(cfg)
 	normalized.ZeroReasoningToolEfforts = slices.Clone(normalized.ZeroReasoningToolEfforts)
 	s.qualityRetry.Store(&normalized)
+	if s.selector != nil {
+		s.selector.SetThinkingRecovery(normalized.Enabled)
+	}
 }
 
 func (s *Service) qualityRetryConfig() QualityRetryRuntime {

@@ -86,7 +86,7 @@ func (o qualityObservation) hasTextForPenalty() bool {
 // penalizesAccount reports a finished degraded reply. A zero-reasoning client
 // tool has no visible text, so it is covered separately from hasTextForPenalty.
 func (o qualityObservation) penalizesAccount() bool {
-	return o.rule == qualityZeroReasoningToolRule || o.hasTextForPenalty()
+	return o.rule == qualityZeroReasoningToolRule || o.rule == "observation_timeout" || o.hasTextForPenalty()
 }
 
 func (o qualityObservation) isShortTextRetry() bool {

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
@@ -362,6 +363,7 @@ type Selector struct {
 	quotaMu                sync.RWMutex
 	staleLogMu             sync.Mutex
 	logger                 *slog.Logger
+	thinkingRecovery       atomic.Bool
 	leaseWakeMu            sync.Mutex
 	leaseWake              chan struct{}
 	lastSelectedAt         map[uint64]time.Time
@@ -579,6 +581,12 @@ func (s *Selector) acquire(ctx context.Context, provider account.Provider, model
 		if value.CooldownUntil != nil && now.Before(*value.CooldownUntil) {
 			coolingCandidates++
 			earliestRetry = earlierFuture(earliestRetry, *value.CooldownUntil, now)
+			continue
+		}
+		// A missing-thinking strike stays out of user traffic after its cooldown.
+		// Only the reasoning probe may acquire it, and only after that cooldown.
+		if s.thinkingRecoveryEnabled() && isMissingThinkingStrike(value.LastError) {
+			coolingCandidates++
 			continue
 		}
 		quotaRecovery := candidate.QuotaRecovery
@@ -838,20 +846,26 @@ func isSelectionUnavailable(err error, reason SelectionUnavailableReason) bool {
 
 // AcquirePinned 为 previous_response_id 等账号归属请求获取指定账号租约。
 func (s *Selector) AcquirePinned(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, inference bool) (*accountLease, error) {
-	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, inference, false, clientkeydomain.AccountScope{})
+	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, inference, false, false, clientkeydomain.AccountScope{})
 }
 
 func (s *Selector) AcquirePinnedForKey(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, inference bool, scope clientkeydomain.AccountScope) (*accountLease, error) {
-	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, inference, false, scope)
+	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, inference, false, false, scope)
 }
 
 // AcquirePinnedForQualityProbe keeps every ordinary eligibility check while
 // bypassing only the exact account+node lease block being recovery-tested.
 func (s *Selector) AcquirePinnedForQualityProbe(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, scope clientkeydomain.AccountScope) (*accountLease, error) {
-	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, true, true, scope)
+	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, true, true, false, scope)
 }
 
-func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, inference, ignoreEgressLeaseBlock bool, requestedScope clientkeydomain.AccountScope) (lease *accountLease, err error) {
+// AcquirePinnedForThinkingRecovery checks one cooled missing-thinking account.
+// It bypasses that strike and its cooldown. User traffic uses the normal path.
+func (s *Selector) AcquirePinnedForThinkingRecovery(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, scope clientkeydomain.AccountScope) (*accountLease, error) {
+	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, true, false, true, scope)
+}
+
+func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, inference, ignoreEgressLeaseBlock, allowThinkingRecovery bool, requestedScope clientkeydomain.AccountScope) (lease *accountLease, err error) {
 	accountScope, scopeValid := clientkeydomain.NormalizeAccountScope(requestedScope)
 	defer annotateSelectionAccountScope(&err, accountScope)
 	if !scopeValid || !accountScope.AllowsProvider(provider) {
@@ -878,6 +892,9 @@ func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider,
 		if !value.Enabled || value.AuthStatus != account.AuthStatusActive {
 			return nil, pinnedUnavailableError(accountID, value.Name)
 		}
+		if s.thinkingRecoveryEnabled() && isMissingThinkingStrike(value.LastError) && !allowThinkingRecovery {
+			return nil, &SelectionUnavailableError{Reason: SelectionCooling, AccountID: accountID, AccountName: value.Name}
+		}
 		if inference {
 			if !s.candidateSupportsModel(provider, upstreamModel, quotaMode, candidate) {
 				return nil, &SelectionUnavailableError{Reason: SelectionUnsupportedModel}
@@ -888,7 +905,7 @@ func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider,
 			if !ignoreEgressLeaseBlock && candidateEgressLeaseCooling(candidate, value, now) {
 				return nil, &SelectionUnavailableError{Reason: SelectionCooling, RetryAfter: retryDelay(now, candidate.EgressLeaseBlock.CooldownUntil)}
 			}
-			if value.CooldownUntil != nil && now.Before(*value.CooldownUntil) {
+			if !allowThinkingRecovery && value.CooldownUntil != nil && now.Before(*value.CooldownUntil) {
 				return nil, &SelectionUnavailableError{Reason: SelectionCooling, RetryAfter: retryDelay(now, *value.CooldownUntil)}
 			}
 			if recovery := candidate.QuotaRecovery; recovery != nil && recovery.Status != account.QuotaRecoveryStatusActive {
@@ -1030,6 +1047,19 @@ func (s *Selector) MarkSuccess(ctx context.Context, credential account.Credentia
 
 func isMissingThinkingStrike(lastError string) bool {
 	return lastError == lastErrorMissingThinking || lastError == lastErrorMissingThinkingDisabled
+}
+
+// SetThinkingRecovery keeps cooled missing-thinking accounts out of user traffic
+// until a reasoning probe clears them. Disabled leaves cooldown expiry unchanged.
+func (s *Selector) SetThinkingRecovery(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.thinkingRecovery.Store(enabled)
+}
+
+func (s *Selector) thinkingRecoveryEnabled() bool {
+	return s != nil && s.thinkingRecovery.Load()
 }
 
 type missingThinkingPenaltyResult string
@@ -1262,6 +1292,18 @@ func (s *Selector) markMissingThinking(ctx context.Context, credential account.C
 	return missingThinkingPenaltyCooled, nil
 }
 
+// clearMissingThinking returns an account to user traffic after a reasoning probe.
+func (s *Selector) clearMissingThinking(ctx context.Context, credential account.Credential) error {
+	if err := s.accounts.UpdateHealth(ctx, credential.ID, credential.Provider, 0, nil, "", true); err != nil {
+		return err
+	}
+	s.ApplyInvalidation(repository.InvalidationEvent{
+		Kind: repository.InvalidationAccountHealthChanged, Provider: credential.Provider, AccountID: credential.ID,
+		PublishedAt: time.Now().UTC(),
+	})
+	return nil
+}
+
 func (s *Selector) disableAccount(ctx context.Context, credential account.Credential) error {
 	disabled := false
 	if _, err := s.accounts.UpdateMany(ctx, credential.Provider, []uint64{credential.ID}, repository.AccountUpdates{Enabled: &disabled}); err != nil {
@@ -1334,11 +1376,16 @@ func (s *Selector) markFailure(ctx context.Context, credential account.Credentia
 	}
 	until := time.Now().UTC().Add(cooldown)
 	lastError := fmt.Sprintf("upstream status %d", status)
+	healthMarker := ""
+	if isMissingThinkingStrike(credential.LastError) {
+		lastError = lastErrorMissingThinking
+		healthMarker = lastErrorMissingThinking
+	}
 	healthErr := s.accounts.UpdateHealth(ctx, credential.ID, credential.Provider, effectiveFailureCount, &until, lastError, false)
 	if healthErr == nil {
 		s.ApplyInvalidation(repository.InvalidationEvent{
 			Kind: repository.InvalidationAccountHealthChanged, Provider: credential.Provider, AccountID: credential.ID,
-			FailureCount: effectiveFailureCount, CooldownUntil: &until,
+			FailureCount: effectiveFailureCount, CooldownUntil: &until, HealthMarker: healthMarker,
 		})
 	}
 	if status == 401 || status == 402 || status == 403 || status == 429 {

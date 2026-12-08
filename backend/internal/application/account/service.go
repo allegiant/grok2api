@@ -1051,6 +1051,13 @@ func (s *Service) PreviewCleanup(ctx context.Context, providerValue accountdomai
 	return preview, nil
 }
 
+func (s *Service) ListThinkingRecoveryIDs(ctx context.Context, now time.Time, limit int) ([]uint64, error) {
+	if s == nil || s.accounts == nil {
+		return nil, nil
+	}
+	return s.accounts.ListThinkingRecoveryIDs(ctx, now, limit)
+}
+
 func (s *Service) Get(ctx context.Context, id uint64) (View, error) {
 	value, err := s.accounts.Get(ctx, id)
 	if err != nil {
