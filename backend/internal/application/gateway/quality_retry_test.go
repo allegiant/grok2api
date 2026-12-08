@@ -2721,11 +2721,11 @@ func TestQualityPenaltyRequiresCompletedText(t *testing.T) {
 	text := sse(`data: {"type":"response.output_text.delta","delta":"` + strings.Repeat("a", 32) + `"}`)
 	for _, tc := range []struct {
 		name, wire, onExhausted string
-		open                    bool
+		open, penalize          bool
 		deliveredUsage          *Usage
 	}{
 		{name: "stream cut off", wire: text},
-		{name: "observation deadline", wire: text, open: true},
+		{name: "observation deadline", wire: text, open: true, penalize: true},
 		{name: "incomplete event", wire: text + sse(`data: {"type":"response.incomplete","response":{"usage":{"output_tokens":38}}}`)},
 		{name: "only usage reported", wire: sse(`data: {"type":"response.completed","response":{"usage":{"output_tokens":38}}}`)},
 		{name: "tool arguments billed", wire: sse(`data: {"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"call_1","name":"get_time","arguments":"{}"}],"usage":{"output_tokens":38}}}`), deliveredUsage: &Usage{Reported: true, OutputTokens: 38}},
@@ -2768,8 +2768,15 @@ func TestQualityPenaltyRequiresCompletedText(t *testing.T) {
 				t.Fatalf("fail-closed error = %v", err)
 			}
 			stored, err := fixture.accounts.Get(t.Context(), fixture.credentials[0].ID)
-			if err != nil || !stored.Enabled || stored.CooldownUntil != nil || isMissingThinkingStrike(stored.LastError) {
-				t.Fatalf("account received a quality penalty: %+v, %v", stored, err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			penalized := !stored.Enabled && isMissingThinkingStrike(stored.LastError)
+			if penalized != tc.penalize {
+				t.Fatalf("quality penalty=%v account=%+v", tc.penalize, stored)
+			}
+			if !tc.penalize && stored.CooldownUntil != nil {
+				t.Fatalf("unfinished reply cooled the account: %+v", stored)
 			}
 		})
 	}
