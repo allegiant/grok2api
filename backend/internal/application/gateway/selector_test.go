@@ -456,6 +456,61 @@ func TestSelectorModelQuotaUsesFixedFreeAndUpstreamPaidDelay(t *testing.T) {
 	assertTimeDelay(t, paidCandidates[0].ModelQuotaBlock.CooldownUntil, paidStarted, 2*time.Hour)
 }
 
+func TestDeferredStickyBindClearsFailedSession(t *testing.T) {
+	ctx := context.Background()
+	sticky := memory.NewStickyStore()
+	selector, primary, _ := newStickySelectorFixture(t, sticky, 0, true)
+	key := stickySessionKey("quality-session")
+	if err := sticky.Set(ctx, key, primary.ID, time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	session, err := selector.beginSelectionSession(ctx, account.ProviderBuild, 0, "grok-4.7", "", "quality-session", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.deferStickyBind = true
+	lease, err := session.Acquire(ctx, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.Credential.ID != primary.ID {
+		t.Fatalf("first draw = %d, want sticky %d", lease.Credential.ID, primary.ID)
+	}
+	lease.Release()
+	bound, ok, err := sticky.Get(ctx, key, time.Now().UTC())
+	if err != nil || !ok || bound != primary.ID {
+		t.Fatalf("deferred draw changed binding to %d ok=%v err=%v", bound, ok, err)
+	}
+	if err := session.clearSticky(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := sticky.Get(ctx, key, time.Now().UTC()); err != nil || ok {
+		t.Fatalf("failed quality session kept binding ok=%v err=%v", ok, err)
+	}
+
+	delivered, err := selector.beginSelectionSession(ctx, account.ProviderBuild, 0, "grok-4.7", "", "quality-session", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivered.deferStickyBind = true
+	lease, err = delivered.Acquire(ctx, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chosen := lease.Credential.ID
+	lease.Release()
+	if _, ok, err := sticky.Get(ctx, key, time.Now().UTC()); err != nil || ok {
+		t.Fatalf("selection wrote a binding before delivery ok=%v err=%v", ok, err)
+	}
+	if err := delivered.bindDeliveredAccount(ctx, chosen); err != nil {
+		t.Fatal(err)
+	}
+	bound, ok, err = sticky.Get(ctx, key, time.Now().UTC())
+	if err != nil || !ok || bound != chosen {
+		t.Fatalf("delivered binding = %d ok=%v err=%v", bound, ok, err)
+	}
+}
+
 func TestSelectorModelQuotaPreservesSessionAffinity(t *testing.T) {
 	ctx := context.Background()
 	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "model-quota-sticky.db"))

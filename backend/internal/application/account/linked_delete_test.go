@@ -240,6 +240,7 @@ func (stickyStub) Bind(context.Context, string, uint64, time.Time, time.Time) (u
 	return 0, nil
 }
 func (stickyStub) Set(context.Context, string, uint64, time.Time) error { return nil }
+func (stickyStub) Unbind(context.Context, string) error                 { return nil }
 func (stickyStub) DeleteByAccount(context.Context, uint64) error        { return nil }
 
 type stickyBatchStub struct {
@@ -254,6 +255,7 @@ func (*stickyBatchStub) Bind(context.Context, string, uint64, time.Time, time.Ti
 	return 0, nil
 }
 func (*stickyBatchStub) Set(context.Context, string, uint64, time.Time) error { return nil }
+func (*stickyBatchStub) Unbind(context.Context, string) error                 { return nil }
 func (s *stickyBatchStub) DeleteByAccount(context.Context, uint64) error {
 	s.singleCalls++
 	return nil

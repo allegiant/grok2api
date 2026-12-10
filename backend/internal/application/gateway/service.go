@@ -1048,6 +1048,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	quotaMode := s.providers.QuotaMode(route.Provider, route.UpstreamModel)
 	quotaProbeAttempted := false
 	selection := preselectedSession
+	if qualityHoldEnabled && selection != nil {
+		// Quality retries must not keep a binding that has not produced reasoning.
+		selection.deferStickyBind = true
+	}
 	var lastErr error
 	var lastFailure *UpstreamFailure
 	failureAttempts := newFailureAttemptRecorder(http.MethodPost, path)
@@ -1722,6 +1726,9 @@ attemptLoop:
 					if s.providers != nil {
 						s.providers.ClearReasoningReplay(ctx, route.Provider, route.UpstreamModel, reasoningReplayKey)
 					}
+					if selection != nil {
+						_ = selection.clearSticky(ctx)
+					}
 					input.PromptCacheKey = nextQualityRetrySession(input.PromptCacheKey, qualityAccountAttempts)
 					if nextID, err := security.NewOpaqueToken(18); err == nil {
 						idempotencyID = nextID
@@ -1729,14 +1736,23 @@ attemptLoop:
 					s.logger.Info("quality_degraded_retry", "request_id", input.RequestID, "account_id", credential.ID, "quality_attempt", qualityAccountAttempts, "output_tokens", observation.OutputTokens, "quality", observation)
 					continue
 				case QualityActionReject:
+					if selection != nil {
+						_ = selection.clearSticky(ctx)
+					}
 					_ = response.Body.Close()
 					lease.Release()
 					s.logger.Info("quality_degraded_rejected", "request_id", input.RequestID, "account_id", credential.ID, "quality_attempt", qualityAccountAttempts, "quality", observation)
 					break attemptLoop
 				case QualityActionDeliverLast:
+					if selection != nil {
+						_ = selection.bindDeliveredAccount(ctx, credential.ID)
+					}
 					discardFallback(true)
 					s.logger.Info("quality_degraded_deliver_last", "request_id", input.RequestID, "account_id", credential.ID, "quality_attempt", qualityAccountAttempts, "output_tokens", observation.OutputTokens, "quality", observation)
 				case QualityActionDeliver:
+					if selection != nil {
+						_ = selection.bindDeliveredAccount(ctx, credential.ID)
+					}
 					discardFallback(true)
 					if qualityAccountAttempts > 1 {
 						s.logger.Info("quality_retry_delivered", "request_id", input.RequestID, "account_id", credential.ID, "quality_attempt", qualityAccountAttempts, "verdict", verdict, "quality", observation)
@@ -1759,6 +1775,9 @@ attemptLoop:
 			}
 		}
 		if fallback != nil && holdCfg.OnExhausted == qualityRetryFailOpen {
+			if selection != nil {
+				_ = selection.clearSticky(ctx)
+			}
 			_ = response.Body.Close()
 			lease.completeSelectorObservation(false)
 			lease.Release()
@@ -1770,6 +1789,9 @@ attemptLoop:
 	}
 	if fallback != nil {
 		if ctx.Err() == nil && holdCfg.OnExhausted == qualityRetryFailOpen {
+			if selection != nil {
+				_ = selection.clearSticky(ctx)
+			}
 			selected := takeFallback()
 			s.logger.Info("quality_degraded_fallback", "request_id", input.RequestID, "account_id", selected.credential.ID, "quality_attempts", qualityAccountAttempts, "quality", selected.observation)
 			return handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt, selected.observation), nil

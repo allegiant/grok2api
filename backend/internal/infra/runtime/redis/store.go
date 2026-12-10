@@ -93,6 +93,12 @@ if redis.call('PTTL', accountSetKey) < tonumber(ARGV[2]) then redis.call('PEXPIR
 return selected
 `)
 
+var deleteStickyKeyScript = redisclient.NewScript(`
+local selected = redis.call('GET', KEYS[1])
+if selected then redis.call('ZREM', ARGV[1] .. selected, KEYS[1]) end
+return redis.call('DEL', KEYS[1])
+`)
+
 var deleteStickyByAccountScript = redisclient.NewScript(`
 local members = redis.call('ZRANGE', KEYS[1], 0, -1)
 local deleted = 0
@@ -657,6 +663,13 @@ func (s *Store) Set(ctx context.Context, key string, accountID uint64, expiresAt
 	accountSetKey := accountSetPrefix + id
 	now := time.Now().UTC()
 	return setStickyScript.Run(ctx, s.client, []string{bindingKey, accountSetKey}, id, ttl.Milliseconds(), accountSetPrefix, now.UnixMilli(), expiresAt.UnixMilli(), maxStickyBindingsPerAccount).Err()
+}
+
+func (s *Store) Unbind(ctx context.Context, key string) error {
+	if key == "" {
+		return nil
+	}
+	return deleteStickyKeyScript.Run(ctx, s.client, []string{s.key("sticky", key)}, s.prefix+"sticky-account:").Err()
 }
 
 func (s *Store) DeleteByAccount(ctx context.Context, accountID uint64) error {

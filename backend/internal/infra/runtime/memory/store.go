@@ -276,6 +276,17 @@ func pruneStickyBindingsLocked(shard *stickyShard, now time.Time) {
 	}
 }
 
+func (s *StickyStore) Unbind(_ context.Context, affinityKey string) error {
+	if affinityKey == "" {
+		return nil
+	}
+	shard := &s.shards[shardIndex(affinityKey)]
+	shard.mu.Lock()
+	delete(shard.bindings, affinityKey)
+	shard.mu.Unlock()
+	return nil
+}
+
 func (s *StickyStore) DeleteByAccount(_ context.Context, accountID uint64) error {
 	for index := range s.shards {
 		shard := &s.shards[index]

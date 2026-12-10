@@ -38,6 +38,8 @@ type StickySessionRepository interface {
 	Bind(ctx context.Context, affinityKey string, proposedAccountID uint64, now, expiresAt time.Time) (accountID uint64, err error)
 	// Set 强制替换绑定，仅用于原账号已经确定不再适合当前请求时重新绑定。
 	Set(ctx context.Context, affinityKey string, accountID uint64, expiresAt time.Time) error
+	// Unbind 只删除这一条会话绑定，不影响同一账号上的其他会话。
+	Unbind(ctx context.Context, affinityKey string) error
 	DeleteByAccount(ctx context.Context, accountID uint64) error
 }
 

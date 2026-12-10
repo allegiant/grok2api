@@ -27,6 +27,7 @@ type selectionSession struct {
 	probePlan        *candidatePlan
 	retryAccountID   uint64
 	stickyTried      bool
+	deferStickyBind  bool
 	staleCandidates  map[uint64]bool
 	materialFailures credentialMaterialFailureTracker
 }
@@ -317,6 +318,11 @@ func (session *selectionSession) acquireNormal(ctx context.Context, excluded map
 }
 
 func (session *selectionSession) completeNormalLease(ctx context.Context, lease *accountLease, candidate account.RoutingCandidate, excluded map[uint64]bool) (*accountLease, error) {
+	if session.deferStickyBind {
+		lease.Billing = candidate.Billing
+		lease.QuotaMode = effectiveQuotaMode(candidate, session.quotaMode)
+		return lease, nil
+	}
 	if session.stickyKey != "" && session.selector.sticky != nil {
 		stickyTTL, _, _, _ := session.selector.routingConfig()
 		now := time.Now().UTC()
@@ -354,6 +360,21 @@ func (session *selectionSession) completeNormalLease(ctx context.Context, lease 
 	lease.Billing = candidate.Billing
 	lease.QuotaMode = effectiveQuotaMode(candidate, session.quotaMode)
 	return lease, nil
+}
+
+func (session *selectionSession) bindDeliveredAccount(ctx context.Context, accountID uint64) error {
+	if session == nil || session.stickyKey == "" || session.selector == nil || session.selector.sticky == nil || accountID == 0 {
+		return nil
+	}
+	stickyTTL, _, _, _ := session.selector.routingConfig()
+	return session.selector.sticky.Set(ctx, session.stickyKey, accountID, time.Now().UTC().Add(stickyTTL))
+}
+
+func (session *selectionSession) clearSticky(ctx context.Context) error {
+	if session == nil || session.stickyKey == "" || session.selector == nil || session.selector.sticky == nil {
+		return nil
+	}
+	return session.selector.sticky.Unbind(ctx, session.stickyKey)
 }
 
 func (session *selectionSession) hasUnexcludedNormal(excluded map[uint64]bool) bool {
