@@ -2725,7 +2725,7 @@ func TestQualityPenaltyRequiresCompletedText(t *testing.T) {
 		deliveredUsage          *Usage
 	}{
 		{name: "stream cut off", wire: text},
-		{name: "observation deadline", wire: text, open: true, penalize: true},
+		{name: "observation deadline", wire: text, open: true},
 		{name: "incomplete event", wire: text + sse(`data: {"type":"response.incomplete","response":{"usage":{"output_tokens":38}}}`)},
 		{name: "only usage reported", wire: sse(`data: {"type":"response.completed","response":{"usage":{"output_tokens":38}}}`)},
 		{name: "tool arguments billed", wire: sse(`data: {"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"call_1","name":"get_time","arguments":"{}"}],"usage":{"output_tokens":38}}}`), deliveredUsage: &Usage{Reported: true, OutputTokens: 38}},

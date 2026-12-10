@@ -184,10 +184,11 @@ qualityGuard:
     # Immediately disable an account on its first confirmed missing-thinking
     # or degraded output-speed hit (soft-TPS, hard-TPS, or buffered-burst).
     # Also enables request-path detection independently of enabled above.
-    # With autoDisable off, confirmed missing reasoning applies accountCooldown.
-    # That covers completed text, a finished client tool call, and an observation
-    # that expires without reasoning. The account stays out of the pool until a
-    # reasoning probe succeeds after the cooldown.
+    # With autoDisable off, a completed reply that explicitly reports zero
+    # reasoning applies accountCooldown. That covers finished text and a finished
+    # client tool call. An observation that expires before usage arrives rotates
+    # accounts but does not cool the current one. A cooled account stays out of
+    # the pool until a reasoning probe succeeds.
     # Replies with reasoning evidence are exempt from output-speed penalties.
     # Context compaction and forced egress probes remain exempt.
     autoDisable: false

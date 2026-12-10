@@ -83,10 +83,10 @@ func (o qualityObservation) hasTextForPenalty() bool {
 	return o.hasCompletedText() && o.rule != qualityZeroReasoningToolRule && !o.isShortTextRetry()
 }
 
-// penalizesAccount reports a finished degraded reply. A zero-reasoning client
-// tool has no visible text, so it is covered separately from hasTextForPenalty.
+// penalizesAccount reports a finished reply that explicitly lacked reasoning.
+// An observation timeout has no usage report, so it rotates without a cooldown.
 func (o qualityObservation) penalizesAccount() bool {
-	return o.rule == qualityZeroReasoningToolRule || o.rule == "observation_timeout" || o.hasTextForPenalty()
+	return o.rule == qualityZeroReasoningToolRule || o.hasTextForPenalty()
 }
 
 func (o qualityObservation) isShortTextRetry() bool {
