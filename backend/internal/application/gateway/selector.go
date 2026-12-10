@@ -1327,6 +1327,25 @@ func (s *Selector) MarkFailure(ctx context.Context, credential account.Credentia
 // MarkFailureAfterSuccess records a stream failure from a fresh health baseline.
 // The upstream already returned a successful response header, so failures that
 // preceded this request must not be carried into the new cooldown calculation.
+// pauseAfterObservationTimeout keeps an unfinished reply out of the next draw.
+// It does not record a missing-thinking strike or change the failure count.
+func (s *Selector) pauseAfterObservationTimeout(ctx context.Context, credential account.Credential, pause time.Duration) error {
+	if isMissingThinkingStrike(credential.LastError) || pause <= 0 {
+		return nil
+	}
+	until := time.Now().UTC().Add(pause)
+	const marker = "observation_timeout"
+	if err := s.accounts.UpdateHealth(ctx, credential.ID, credential.Provider, credential.FailureCount, &until, marker, false); err != nil {
+		return err
+	}
+	s.ApplyInvalidation(repository.InvalidationEvent{
+		Kind: repository.InvalidationAccountHealthChanged, Provider: credential.Provider, AccountID: credential.ID,
+		FailureCount: credential.FailureCount, CooldownUntil: &until,
+	})
+	s.evictCandidate(credential.Provider, credential.ID)
+	return nil
+}
+
 func (s *Selector) MarkFailureAfterSuccess(ctx context.Context, credential account.Credential, status int, retryAfter time.Duration) error {
 	return s.markFailure(ctx, credential, 0, 1, status, retryAfter, status == 0)
 }

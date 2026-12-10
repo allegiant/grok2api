@@ -187,7 +187,7 @@ qualityGuard:
     # With autoDisable off, a completed reply that explicitly reports zero
     # reasoning applies accountCooldown. That covers finished text and a finished
     # client tool call. An observation that expires before usage arrives rotates
-    # accounts but does not cool the current one. A cooled account stays out of
+    # accounts and pauses the current one for 3 minutes. A cooled account stays out of
     # the pool until a reasoning probe succeeds.
     # Replies with reasoning evidence are exempt from output-speed penalties.
     # Context compaction and forced egress probes remain exempt.

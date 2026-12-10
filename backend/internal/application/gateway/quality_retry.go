@@ -25,6 +25,9 @@ const (
 	qualityRetryFailClosed    = "fail_closed"
 	defaultQualityMaxAttempts = 6
 	defaultQualityHoldTimeout = 30 * time.Second
+	// An observation timeout has no usage report, so the account only leaves
+	// the current request. A few minutes keeps the next request from drawing it.
+	qualityObservationPause = 3 * time.Minute
 	// Once a reasoning request has already streamed a full answer with no
 	// reasoning evidence, switch accounts without waiting out the rest of the
 	// dump or the full hold window. Late reasoning that arrives inside this
@@ -592,6 +595,16 @@ func qualityRequestDisablesReasoning(body []byte) bool {
 func jsonStringEquals(raw json.RawMessage, want string) bool {
 	var value string
 	return json.Unmarshal(raw, &value) == nil && strings.EqualFold(strings.TrimSpace(value), want)
+}
+
+func (s *Service) pauseAfterObservationTimeout(ctx context.Context, requestID string, credential accountdomain.Credential) {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizationTimeout)
+	defer cancel()
+	if err := s.selector.pauseAfterObservationTimeout(writeCtx, credential, qualityObservationPause); err != nil {
+		s.logger.Warn("quality_observation_pause_failed", "request_id", requestID, "account_id", credential.ID, "error", err)
+		return
+	}
+	s.logger.Info("quality_observation_pause", "request_id", requestID, "account_id", credential.ID, "cooldown", qualityObservationPause.String())
 }
 
 func (s *Service) applyMissingThinkingPenalty(ctx context.Context, requestID string, credential accountdomain.Credential, cooldown time.Duration, autoDisable bool) {

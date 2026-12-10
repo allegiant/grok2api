@@ -1690,6 +1690,8 @@ attemptLoop:
 				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, exhaustion)
 				if verdict == QualityWithhold && observation.penalizesAccount() {
 					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
+				} else if verdict == QualityWithhold && observation.rule == "observation_timeout" {
+					s.pauseAfterObservationTimeout(ctx, input.RequestID, credential)
 				}
 				deferFailOpenAudit := commit.Action == QualityActionRetry && exhaustion == qualityRetryFailOpen
 				if commit.Audit {
