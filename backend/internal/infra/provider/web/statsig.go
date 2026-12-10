@@ -26,15 +26,22 @@ const (
 	defaultStatsigSignerURL = "https://grok.wodf.de/sign"
 	statsigCacheTTL         = time.Hour
 	statsigCacheMaxEntries  = 4096
+	statsigFailureTTL       = 15 * time.Second
 	statsigMetaBodyLimit    = 4 << 20
 	statsigResponseLimit    = 4 << 10
 )
 
 var errStatsigMetaMissing = errors.New("Grok index 缺少 grok-site-verification")
+var errStatsigFailureCached = errors.New("statsig failure cached")
 
 type statsigCacheEntry struct {
 	value     string
 	expiresAt time.Time
+}
+
+type statsigFailureEntry struct {
+	err   error
+	until time.Time
 }
 
 type statsigSignResult struct {
@@ -54,6 +61,7 @@ type statsigSigner struct {
 	now              func() time.Time
 	mu               sync.Mutex
 	entries          map[string]statsigCacheEntry
+	failures         map[string]statsigFailureEntry
 	refreshes        singleflight.Group
 }
 
@@ -67,6 +75,7 @@ func newStatsigSigner() *statsigSigner {
 		validateEndpoint: validateStatsigSignerEndpoint,
 		now:              time.Now,
 		entries:          make(map[string]statsigCacheEntry),
+		failures:         make(map[string]statsigFailureEntry),
 	}
 }
 
@@ -75,21 +84,30 @@ func (s *statsigSigner) Sign(ctx context.Context, baseURL, signerURL, token stri
 	if err != nil {
 		return "", "", err
 	}
-	if value, ok := s.cached(key, s.now().UTC()); ok {
+	now := s.now().UTC()
+	if value, ok := s.cached(key, now); ok {
 		return value, "cache", nil
+	}
+	if failErr, ok := s.recentFailure(key, now); ok {
+		return "", "", fmt.Errorf("%w: %w", errStatsigFailureCached, failErr)
 	}
 	value, err, _ := s.refreshes.Do(key, func() (any, error) {
 		now := s.now().UTC()
 		if cached, ok := s.cached(key, now); ok {
 			return statsigSignResult{value: cached, source: "cache"}, nil
 		}
+		if failErr, ok := s.recentFailure(key, now); ok {
+			return statsigSignResult{}, fmt.Errorf("%w: %w", errStatsigFailureCached, failErr)
+		}
 		fresh, refreshErr := s.freshSignature(ctx, baseURL, signerURL, token, lease, method, path)
 		if refreshErr != nil {
 			if stale, ok := s.stale(key); ok {
 				return statsigSignResult{value: stale, source: "stale"}, nil
 			}
+			s.rememberFailure(key, refreshErr, s.now().UTC().Add(statsigFailureTTL))
 			return statsigSignResult{}, refreshErr
 		}
+		s.clearFailure(key)
 		s.store(key, fresh, now.Add(statsigCacheTTL), now)
 		return statsigSignResult{value: fresh, source: "refresh"}, nil
 	})
@@ -166,12 +184,14 @@ func (s *statsigSigner) Invalidate(baseURL, signerURL, method, target string) {
 	}
 	s.mu.Lock()
 	delete(s.entries, key)
+	delete(s.failures, key)
 	s.mu.Unlock()
 }
 
 func (s *statsigSigner) Clear() {
 	s.mu.Lock()
 	clear(s.entries)
+	clear(s.failures)
 	s.mu.Unlock()
 }
 
@@ -183,6 +203,37 @@ func (s *statsigSigner) cached(key string, now time.Time) (string, bool) {
 		return "", false
 	}
 	return entry.value, true
+}
+
+func (s *statsigSigner) recentFailure(key string, now time.Time) (error, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.failures[key]
+	if !ok || entry.err == nil || !now.Before(entry.until) {
+		return nil, false
+	}
+	return entry.err, true
+}
+
+func (s *statsigSigner) rememberFailure(key string, cause error, until time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failures == nil {
+		s.failures = make(map[string]statsigFailureEntry)
+	}
+	now := s.now().UTC()
+	for existingKey, entry := range s.failures {
+		if !now.Before(entry.until) {
+			delete(s.failures, existingKey)
+		}
+	}
+	s.failures[key] = statsigFailureEntry{err: cause, until: until}
+}
+
+func (s *statsigSigner) clearFailure(key string) {
+	s.mu.Lock()
+	delete(s.failures, key)
+	s.mu.Unlock()
 }
 
 func (s *statsigSigner) stale(key string) (string, bool) {
@@ -418,9 +469,9 @@ func validStatsigID(value string) bool {
 	return err == nil && len(decoded) == 70
 }
 
-func (a *Adapter) applySignedStatsig(ctx context.Context, request *http.Request, token string, lease *infraegress.Lease) {
+func (a *Adapter) applySignedStatsig(ctx context.Context, request *http.Request, token string, lease *infraegress.Lease) error {
 	if request == nil {
-		return
+		return nil
 	}
 	cfg := a.config()
 	request.Header.Del("x-statsig-id")
@@ -428,10 +479,10 @@ func (a *Adapter) applySignedStatsig(ctx context.Context, request *http.Request,
 		if value := strings.TrimSpace(cfg.StatsigManualValue); validStatsigID(value) {
 			request.Header.Set("x-statsig-id", value)
 		}
-		return
+		return nil
 	}
 	if a.statsig == nil {
-		return
+		return nil
 	}
 	value, source, err := a.statsig.Sign(ctx, cfg.BaseURL, cfg.StatsigSignerURL, token, lease, request.Method, request.URL.String())
 	if err == nil {
@@ -441,9 +492,36 @@ func (a *Adapter) applySignedStatsig(ctx context.Context, request *http.Request,
 		} else if source == "stale" {
 			a.log().Warn("web_statsig_refresh_failed_using_stale", "method", request.Method, "path", request.URL.EscapedPath())
 		}
+		return nil
+	}
+	if !errors.Is(err, errStatsigFailureCached) {
+		a.log().Warn("web_statsig_fetch_failed", "method", request.Method, "path", request.URL.EscapedPath(), "error", err)
+	}
+	return err
+}
+
+// statsigFailureFeedback maps a homepage or signer rejection onto egress
+// feedback. A 403 is anti-bot state; connection and certificate failures stay
+// transport errors so a fixed node can cool down.
+func statsigFailureFeedback(err error) (int, error) {
+	if err == nil {
+		return 0, nil
+	}
+	if strings.Contains(err.Error(), "返回 403") {
+		return http.StatusForbidden, nil
+	}
+	return 0, err
+}
+
+// reportStatsigFailure records a fresh homepage or signer failure against the
+// egress node. A cached failure has already been recorded by the request that
+// populated the cache, so later accounts only back off.
+func (a *Adapter) reportStatsigFailure(ctx context.Context, nodeID uint64, err error) {
+	if a == nil || a.egress == nil || err == nil || errors.Is(err, errStatsigFailureCached) {
 		return
 	}
-	a.log().Warn("web_statsig_fetch_failed", "method", request.Method, "path", request.URL.EscapedPath(), "error", err)
+	status, transportErr := statsigFailureFeedback(err)
+	a.egress.Feedback(context.WithoutCancel(ctx), nodeID, status, transportErr)
 }
 
 // WarmStatsig 只使用一个 Web 账号和一个出口租约预热共享签名，不会逐账号访问上游。

@@ -180,7 +180,11 @@ func (a *Adapter) executeWebAccountSetting(ctx context.Context, token string, le
 			request.Header.Set("x-user-agent", "connect-es/2.1.1")
 		}
 		if input.statsig {
-			a.applySignedStatsig(requestCtx, request, token, lease)
+			if signErr := a.applySignedStatsig(requestCtx, request, token, lease); signErr != nil {
+				cancel()
+				a.reportStatsigFailure(ctx, lease.NodeID, signErr)
+				return signErr
+			}
 		}
 
 		response, requestErr := lease.Do(request)

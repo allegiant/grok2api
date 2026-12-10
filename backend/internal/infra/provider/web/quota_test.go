@@ -1,11 +1,13 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -272,6 +274,7 @@ func TestSyncQuotaBlockedForbiddenSkipsStatsigRetryInURLMode(t *testing.T) {
 	adapter := NewAdapter(Config{
 		BaseURL: server.URL, StatsigMode: "url", StatsigSignerURL: "https://signer.example/sign",
 	}, infraegress.NewManager(egressRepositoryStub{}, cipher), cipher, nil, nil)
+	stubWorkingStatsig(adapter)
 	_, err = adapter.SyncQuota(context.Background(), account.Credential{ID: 6, WebTier: account.WebTierAuto, EncryptedAccessToken: encrypted})
 	if !errors.Is(err, provider.ErrUnauthorized) {
 		t.Fatalf("err = %v, want ErrUnauthorized", err)
@@ -502,6 +505,89 @@ func TestSyncQuotaCorrectsStoredSuperFromFreshWebQuota(t *testing.T) {
 	}
 	if weeklyCalls.Load() != 0 {
 		t.Fatalf("basic account probed weekly endpoint %d times", weeklyCalls.Load())
+	}
+}
+
+func stubWorkingStatsig(adapter *Adapter) {
+	adapter.statsig.fetchMeta = func(context.Context, string, string, *infraegress.Lease) (string, error) {
+		return "test-meta", nil
+	}
+	adapter.statsig.validateEndpoint = func(context.Context, string) error { return nil }
+	raw := bytes.Repeat([]byte{7}, 70)
+	body, _ := json.Marshal(map[string]string{"x-statsig-id": base64.RawStdEncoding.EncodeToString(raw)})
+	adapter.statsig.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}}, nil
+	})}
+}
+
+func TestSyncQuotaGroupRetriesGenericForbiddenOnce(t *testing.T) {
+	var quotaCalls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/rest/media/imagine/quota_info" {
+			http.NotFound(writer, request)
+			return
+		}
+		quotaCalls.Add(1)
+		if quotaCalls.Load() == 1 {
+			writer.Header().Set("Content-Type", "application/json")
+			writer.WriteHeader(http.StatusForbidden)
+			_, _ = writer.Write([]byte(`{"message":"temporary rejection"}`))
+			return
+		}
+		writeEmptyImagineQuota(writer)
+	}))
+	defer server.Close()
+
+	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := cipher.Encrypt("imagine-sso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewAdapter(Config{
+		BaseURL: server.URL, StatsigMode: "url", StatsigSignerURL: "https://signer.example/sign",
+	}, infraegress.NewManager(egressRepositoryStub{}, cipher), cipher, nil, nil)
+	stubWorkingStatsig(adapter)
+	snapshot, err := adapter.SyncQuotaGroup(context.Background(), account.Credential{ID: 9, EncryptedAccessToken: encrypted}, account.QuotaGroupWebImagine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if quotaCalls.Load() != 2 || snapshot.Group != account.QuotaGroupWebImagine {
+		t.Fatalf("calls=%d snapshot=%#v", quotaCalls.Load(), snapshot)
+	}
+}
+
+func TestSyncQuotaGroupDoesNotPostWithoutStatsig(t *testing.T) {
+	var quotaCalls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/rest/media/imagine/quota_info" {
+			quotaCalls.Add(1)
+		}
+		http.NotFound(writer, request)
+	}))
+	defer server.Close()
+
+	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := cipher.Encrypt("imagine-sso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewAdapter(Config{
+		BaseURL: server.URL, StatsigMode: "url", StatsigSignerURL: "https://signer.example/sign",
+	}, infraegress.NewManager(egressRepositoryStub{}, cipher), cipher, nil, nil)
+	adapter.statsig.fetchMeta = func(context.Context, string, string, *infraegress.Lease) (string, error) {
+		return "", errors.New("Grok index 返回 403")
+	}
+	if _, err := adapter.SyncQuotaGroup(context.Background(), account.Credential{ID: 10, EncryptedAccessToken: encrypted}, account.QuotaGroupWebImagine); err == nil {
+		t.Fatal("expected statsig failure to reject the quota refresh")
+	}
+	if quotaCalls.Load() != 0 {
+		t.Fatalf("unsigned quota calls = %d", quotaCalls.Load())
 	}
 }
 

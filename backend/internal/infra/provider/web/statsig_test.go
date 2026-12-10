@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,6 +380,34 @@ func TestStatsigWarmupFetchesMetaOnceForSharedPaths(t *testing.T) {
 	}
 }
 
+func TestStatsigFailureIsSharedUntilItExpires(t *testing.T) {
+	now := time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)
+	var fetches atomic.Int64
+	signer := newStatsigSigner()
+	signer.now = func() time.Time { return now }
+	signer.fetchMeta = func(context.Context, string, string, *infraegress.Lease) (string, error) {
+		fetches.Add(1)
+		return "", errors.New("Grok index 返回 403")
+	}
+	target := "https://grok.com/rest/media/imagine/quota_info"
+	if _, _, err := signer.Sign(context.Background(), "https://grok.com", "https://signer.example/sign", "token-a", nil, http.MethodPost, target); err == nil {
+		t.Fatal("expected the first signature refresh to fail")
+	}
+	if _, _, err := signer.Sign(context.Background(), "https://grok.com", "https://signer.example/sign", "token-b", nil, http.MethodPost, target); err == nil || !errors.Is(err, errStatsigFailureCached) {
+		t.Fatalf("cached failure err=%v", err)
+	}
+	if fetches.Load() != 1 {
+		t.Fatalf("fetches=%d, want 1", fetches.Load())
+	}
+	now = now.Add(statsigFailureTTL)
+	if _, _, err := signer.Sign(context.Background(), "https://grok.com", "https://signer.example/sign", "token-c", nil, http.MethodPost, target); err == nil || errors.Is(err, errStatsigFailureCached) {
+		t.Fatalf("expired cache err=%v", err)
+	}
+	if fetches.Load() != 2 {
+		t.Fatalf("fetches=%d, want 2", fetches.Load())
+	}
+}
+
 func TestApplySignedStatsigUsesManualValue(t *testing.T) {
 	value := base64.RawStdEncoding.EncodeToString(make([]byte, 70))
 	adapter := &Adapter{cfg: Config{BaseURL: "https://grok.com", StatsigMode: "manual", StatsigManualValue: value}}
@@ -386,7 +415,9 @@ func TestApplySignedStatsigUsesManualValue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter.applySignedStatsig(context.Background(), request, "token", nil)
+	if err := adapter.applySignedStatsig(context.Background(), request, "token", nil); err != nil {
+		t.Fatal(err)
+	}
 	if request.Header.Get("x-statsig-id") != value {
 		t.Fatalf("x-statsig-id = %q", request.Header.Get("x-statsig-id"))
 	}
@@ -421,7 +452,9 @@ func TestApplySignedStatsigNeverLeavesRandomFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	request.Header.Set("x-statsig-id", "random-fallback")
-	adapter.applySignedStatsig(context.Background(), request, "token", nil)
+	if err := adapter.applySignedStatsig(context.Background(), request, "token", nil); err != nil {
+		t.Fatal(err)
+	}
 	if value := request.Header.Get("x-statsig-id"); value != "" {
 		t.Fatalf("x-statsig-id = %q", value)
 	}

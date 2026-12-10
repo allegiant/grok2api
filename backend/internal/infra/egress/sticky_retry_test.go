@@ -93,6 +93,35 @@ func TestStickyLeaseRetriesSafeProxyConnectFailure(t *testing.T) {
 	}
 }
 
+func TestStickyLeaseRetriesTunnelCutBeforeResponse(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{name: "bare eof", err: io.EOF},
+		{name: "wrapped eof", err: errors.New("Get \"https://grok.com/index\": EOF")},
+		{name: "certificate name", err: errors.New("tls: failed to verify certificate: x509: certificate is not valid for any names, but wanted to match grok.com")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := &scriptedRequestClient{do: func(call int, _ *http.Request) (*http.Response, error) {
+				if call == 1 {
+					return nil, test.err
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}, nil
+			}}
+			lease := &Lease{client: client, sticky: true, proxyPool: true}
+			request, err := http.NewRequest(http.MethodGet, "https://grok.com/index", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := lease.Do(request)
+			if err != nil || response.StatusCode != http.StatusOK || client.calls != 2 {
+				t.Fatalf("response=%#v calls=%d err=%v", response, client.calls, err)
+			}
+		})
+	}
+}
+
 func TestStickyLeaseRetriesExplicitResinConnectResponse(t *testing.T) {
 	client := &scriptedRequestClient{do: func(call int, _ *http.Request) (*http.Response, error) {
 		if call == 1 {

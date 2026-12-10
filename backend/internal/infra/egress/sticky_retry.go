@@ -3,6 +3,7 @@ package egress
 import (
 	"crypto/tls"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptrace"
 	"strings"
@@ -83,10 +84,18 @@ func safeProxyConnectionFailure(err error, response *http.Response) bool {
 	if err == nil {
 		return false
 	}
+	// A bare EOF before any response is a tunnel cut. Match the typed error and
+	// the url.Error text ("Get \"https://host\": EOF") without treating every
+	// later body-read EOF as a connect failure.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
 	value := strings.ToLower(err.Error())
 	for _, marker := range []string{
 		"proxyconnect", "socks connect", "socks5: authentication", "tls handshake timeout",
 		"connection refused", "no route to host",
+		"x509:", "certificate is not valid", "tls: failed to verify certificate",
+		": eof", "unexpected eof", "read: connection reset by peer",
 	} {
 		if strings.Contains(value, marker) {
 			return true

@@ -104,28 +104,42 @@ func (a *Adapter) SyncQuotaGroup(ctx context.Context, credential account.Credent
 	endpoint := cfg.BaseURL + "/rest/media/imagine/quota_info"
 	requestCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.QuotaTimeoutSeconds)*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader([]byte("{}")))
-	if err != nil {
-		return provider.QuotaGroupSnapshot{}, err
-	}
-	request.Header = buildHeaders(token, lease, "application/json")
-	applyAppHeaders(request.Header, cfg.BaseURL, cfg.BaseURL+"/imagine")
-	a.applySignedStatsig(requestCtx, request, token, lease)
-	response, err := lease.DoDeferredForbidden(request)
-	if err != nil {
-		a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, 0, err)
-		return provider.QuotaGroupSnapshot{}, err
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
-	_ = response.Body.Close()
-	if err != nil {
-		return provider.QuotaGroupSnapshot{}, err
-	}
-	if response.StatusCode == http.StatusUnauthorized {
-		return provider.QuotaGroupSnapshot{}, provider.ErrUnauthorized
-	}
-	if response.StatusCode == http.StatusForbidden && provider.IsDefinitiveAccountBlockBody(body) {
-		return provider.QuotaGroupSnapshot{}, fmt.Errorf("%w: account blocked", provider.ErrUnauthorized)
+	var response *http.Response
+	var body []byte
+	for attempt := 0; attempt < 2; attempt++ {
+		request, requestErr := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader([]byte("{}")))
+		if requestErr != nil {
+			return provider.QuotaGroupSnapshot{}, requestErr
+		}
+		request.Header = buildHeaders(token, lease, "application/json")
+		applyAppHeaders(request.Header, cfg.BaseURL, cfg.BaseURL+"/imagine")
+		if signErr := a.applySignedStatsig(requestCtx, request, token, lease); signErr != nil {
+			a.reportStatsigFailure(ctx, lease.NodeID, signErr)
+			return provider.QuotaGroupSnapshot{}, signErr
+		}
+		response, err = lease.DoDeferredForbidden(request)
+		if err != nil {
+			a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, 0, err)
+			return provider.QuotaGroupSnapshot{}, err
+		}
+		body, err = io.ReadAll(io.LimitReader(response.Body, 4<<20))
+		_ = response.Body.Close()
+		if err != nil {
+			return provider.QuotaGroupSnapshot{}, err
+		}
+		if response.StatusCode == http.StatusUnauthorized {
+			return provider.QuotaGroupSnapshot{}, provider.ErrUnauthorized
+		}
+		if response.StatusCode == http.StatusForbidden {
+			if provider.IsDefinitiveAccountBlockBody(body) {
+				return provider.QuotaGroupSnapshot{}, fmt.Errorf("%w: account blocked", provider.ErrUnauthorized)
+			}
+			lease.InvalidateClearance()
+			if attempt == 0 && a.invalidateSignedStatsig(http.MethodPost, endpoint) {
+				continue
+			}
+		}
+		break
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, response.StatusCode, nil)
@@ -339,7 +353,10 @@ func (a *Adapter) SyncQuotaMode(ctx context.Context, credential account.Credenti
 		}
 		request.Header = buildHeaders(token, lease, "application/json")
 		applyAppHeaders(request.Header, cfg.BaseURL, cfg.BaseURL+"/")
-		a.applySignedStatsig(requestCtx, request, token, lease)
+		if signErr := a.applySignedStatsig(requestCtx, request, token, lease); signErr != nil {
+			a.reportStatsigFailure(ctx, lease.NodeID, signErr)
+			return account.QuotaWindow{}, signErr
+		}
 		response, err = lease.DoDeferredForbidden(request)
 		if err != nil {
 			a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, 0, err)
