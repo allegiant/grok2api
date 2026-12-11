@@ -96,6 +96,9 @@ func (a *Adapter) SyncQuotaGroup(ctx context.Context, credential account.Credent
 	if err != nil {
 		return provider.QuotaGroupSnapshot{}, err
 	}
+	if blocked := a.cachedStatsigBlock(); blocked != nil {
+		return provider.QuotaGroupSnapshot{}, blocked
+	}
 	lease, err := a.egress.AcquireCredential(ctx, domainegress.ScopeWeb, credential)
 	if err != nil {
 		return provider.QuotaGroupSnapshot{}, err
@@ -114,8 +117,7 @@ func (a *Adapter) SyncQuotaGroup(ctx context.Context, credential account.Credent
 		request.Header = buildHeaders(token, lease, "application/json")
 		applyAppHeaders(request.Header, cfg.BaseURL, cfg.BaseURL+"/imagine")
 		if signErr := a.applySignedStatsig(requestCtx, request, token, lease); signErr != nil {
-			a.reportStatsigFailure(ctx, lease.NodeID, signErr)
-			return provider.QuotaGroupSnapshot{}, signErr
+			return provider.QuotaGroupSnapshot{}, statsigQuotaError(signErr)
 		}
 		response, err = lease.DoDeferredForbidden(request)
 		if err != nil {
@@ -335,6 +337,9 @@ func (a *Adapter) SyncQuotaMode(ctx context.Context, credential account.Credenti
 	if err != nil {
 		return account.QuotaWindow{}, err
 	}
+	if blocked := a.cachedStatsigBlock(); blocked != nil {
+		return account.QuotaWindow{}, blocked
+	}
 	lease, err := a.egress.AcquireCredential(ctx, domainegress.ScopeWeb, credential)
 	if err != nil {
 		return account.QuotaWindow{}, err
@@ -354,8 +359,7 @@ func (a *Adapter) SyncQuotaMode(ctx context.Context, credential account.Credenti
 		request.Header = buildHeaders(token, lease, "application/json")
 		applyAppHeaders(request.Header, cfg.BaseURL, cfg.BaseURL+"/")
 		if signErr := a.applySignedStatsig(requestCtx, request, token, lease); signErr != nil {
-			a.reportStatsigFailure(ctx, lease.NodeID, signErr)
-			return account.QuotaWindow{}, signErr
+			return account.QuotaWindow{}, statsigQuotaError(signErr)
 		}
 		response, err = lease.DoDeferredForbidden(request)
 		if err != nil {

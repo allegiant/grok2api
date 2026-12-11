@@ -1426,7 +1426,6 @@ func (a *Adapter) postJSONWithReferer(ctx context.Context, cfg Config, lease *eg
 		applyAppHeaders(request.Header, cfg.BaseURL, referer)
 		if signErr := a.applySignedStatsig(requestCtx, request, token, lease); signErr != nil {
 			cancel()
-			a.reportStatsigFailure(ctx, lease.NodeID, signErr)
 			return nil, signErr
 		}
 		response, err := lease.DoDeferredForbidden(request)

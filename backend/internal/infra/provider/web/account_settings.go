@@ -182,7 +182,6 @@ func (a *Adapter) executeWebAccountSetting(ctx context.Context, token string, le
 		if input.statsig {
 			if signErr := a.applySignedStatsig(requestCtx, request, token, lease); signErr != nil {
 				cancel()
-				a.reportStatsigFailure(ctx, lease.NodeID, signErr)
 				return signErr
 			}
 		}

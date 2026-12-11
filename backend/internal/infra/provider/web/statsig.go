@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	domainegress "github.com/chenyme/grok2api/backend/internal/domain/egress"
 	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/pkg/signerurl"
 	"golang.org/x/net/html"
 	"golang.org/x/sync/singleflight"
@@ -40,9 +42,43 @@ type statsigCacheEntry struct {
 }
 
 type statsigFailureEntry struct {
-	err   error
-	until time.Time
+	err      error
+	until    time.Time
+	reported bool
 }
+
+// cachedStatsigError is a shared homepage or signer failure. Later callers
+// reuse it until the window expires instead of fetching again.
+type cachedStatsigError struct {
+	err error
+}
+
+func (e *cachedStatsigError) Error() string {
+	if e == nil || e.err == nil {
+		return errStatsigFailureCached.Error()
+	}
+	return errStatsigFailureCached.Error() + ": " + e.err.Error()
+}
+
+func (e *cachedStatsigError) Unwrap() error { return errStatsigFailureCached }
+
+// statsigBlockedError pauses quota refresh while the shared signature failure
+// is still current. Quota workers already treat egress blocks as one shared
+// cool-down instead of a warning per account.
+type statsigBlockedError struct {
+	cause      error
+	retryAfter time.Duration
+}
+
+func (e *statsigBlockedError) Error() string {
+	if e == nil || e.cause == nil {
+		return "Grok Web 签名暂不可用"
+	}
+	return "Grok Web 签名暂不可用: " + e.cause.Error()
+}
+
+func (e *statsigBlockedError) Unwrap() error                     { return provider.ErrEgressBlocked }
+func (e *statsigBlockedError) RetryAfterDuration() time.Duration { return e.retryAfter }
 
 type statsigSignResult struct {
 	value  string
@@ -88,26 +124,26 @@ func (s *statsigSigner) Sign(ctx context.Context, baseURL, signerURL, token stri
 	if value, ok := s.cached(key, now); ok {
 		return value, "cache", nil
 	}
-	if failErr, ok := s.recentFailure(key, now); ok {
-		return "", "", fmt.Errorf("%w: %w", errStatsigFailureCached, failErr)
+	if failErr, ok := s.recentFailure(baseURL, signerURL, now); ok {
+		return "", "", &cachedStatsigError{err: failErr}
 	}
 	value, err, _ := s.refreshes.Do(key, func() (any, error) {
 		now := s.now().UTC()
 		if cached, ok := s.cached(key, now); ok {
 			return statsigSignResult{value: cached, source: "cache"}, nil
 		}
-		if failErr, ok := s.recentFailure(key, now); ok {
-			return statsigSignResult{}, fmt.Errorf("%w: %w", errStatsigFailureCached, failErr)
+		if failErr, ok := s.recentFailure(baseURL, signerURL, now); ok {
+			return statsigSignResult{}, &cachedStatsigError{err: failErr}
 		}
 		fresh, refreshErr := s.freshSignature(ctx, baseURL, signerURL, token, lease, method, path)
 		if refreshErr != nil {
 			if stale, ok := s.stale(key); ok {
 				return statsigSignResult{value: stale, source: "stale"}, nil
 			}
-			s.rememberFailure(key, refreshErr, s.now().UTC().Add(statsigFailureTTL))
+			s.rememberFailure(statsigFailureKey(baseURL, signerURL), refreshErr, s.now().UTC().Add(statsigFailureTTL))
 			return statsigSignResult{}, refreshErr
 		}
-		s.clearFailure(key)
+		s.clearFailure(statsigFailureKey(baseURL, signerURL))
 		s.store(key, fresh, now.Add(statsigCacheTTL), now)
 		return statsigSignResult{value: fresh, source: "refresh"}, nil
 	})
@@ -184,7 +220,7 @@ func (s *statsigSigner) Invalidate(baseURL, signerURL, method, target string) {
 	}
 	s.mu.Lock()
 	delete(s.entries, key)
-	delete(s.failures, key)
+	delete(s.failures, statsigFailureKey(baseURL, signerURL))
 	s.mu.Unlock()
 }
 
@@ -205,14 +241,44 @@ func (s *statsigSigner) cached(key string, now time.Time) (string, bool) {
 	return entry.value, true
 }
 
-func (s *statsigSigner) recentFailure(key string, now time.Time) (error, bool) {
+func statsigFailureKey(baseURL, signerURL string) string {
+	return strings.TrimRight(strings.TrimSpace(baseURL), "/") + "\x00" + strings.TrimSpace(signerURL)
+}
+
+func (s *statsigSigner) recentFailure(baseURL, signerURL string, now time.Time) (error, bool) {
+	cause, _, ok := s.activeFailure(baseURL, signerURL, now)
+	return cause, ok
+}
+
+func (s *statsigSigner) activeFailure(baseURL, signerURL string, now time.Time) (error, time.Time, bool) {
+	if s == nil {
+		return nil, time.Time{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.failures[statsigFailureKey(baseURL, signerURL)]
+	if !ok || entry.err == nil || !now.Before(entry.until) {
+		return nil, time.Time{}, false
+	}
+	return entry.err, entry.until, true
+}
+
+// claimFailureReport lets one caller log and record egress feedback for a
+// shared signature failure. The other accounts only wait for the same window.
+func (s *statsigSigner) claimFailureReport(baseURL, signerURL string) bool {
+	if s == nil {
+		return false
+	}
+	key := statsigFailureKey(baseURL, signerURL)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.failures[key]
-	if !ok || entry.err == nil || !now.Before(entry.until) {
-		return nil, false
+	if !ok || entry.reported {
+		return false
 	}
-	return entry.err, true
+	entry.reported = true
+	s.failures[key] = entry
+	return true
 }
 
 func (s *statsigSigner) rememberFailure(key string, cause error, until time.Time) {
@@ -494,10 +560,61 @@ func (a *Adapter) applySignedStatsig(ctx context.Context, request *http.Request,
 		}
 		return nil
 	}
-	if !errors.Is(err, errStatsigFailureCached) {
-		a.log().Warn("web_statsig_fetch_failed", "method", request.Method, "path", request.URL.EscapedPath(), "error", err)
-	}
+	a.noteStatsigFailure(ctx, lease, request, err)
 	return err
+}
+
+// cachedStatsigBlock reports a signature failure that is already known, before
+// a quota refresh acquires an egress lease or contacts the homepage again.
+func (a *Adapter) cachedStatsigBlock() error {
+	if a == nil || a.statsig == nil || a.config().StatsigMode == "manual" {
+		return nil
+	}
+	cfg := a.config()
+	now := a.statsig.now().UTC()
+	cause, until, ok := a.statsig.activeFailure(cfg.BaseURL, cfg.StatsigSignerURL, now)
+	if !ok {
+		return nil
+	}
+	return newStatsigBlockedError(cause, until.Sub(now))
+}
+
+func statsigQuotaError(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, provider.ErrEgressBlocked) {
+		return err
+	}
+	var cached *cachedStatsigError
+	if errors.As(err, &cached) && cached.err != nil {
+		return newStatsigBlockedError(cached.err, statsigFailureTTL)
+	}
+	return newStatsigBlockedError(err, statsigFailureTTL)
+}
+
+func newStatsigBlockedError(cause error, remaining time.Duration) error {
+	if remaining < time.Second {
+		remaining = time.Second
+	}
+	spread := remaining
+	if spread > statsigFailureTTL {
+		spread = statsigFailureTTL
+	}
+	return &statsigBlockedError{cause: cause, retryAfter: remaining + time.Duration(rand.Int64N(int64(spread)+1))}
+}
+
+func (a *Adapter) noteStatsigFailure(ctx context.Context, lease *infraegress.Lease, request *http.Request, err error) {
+	if a == nil || a.statsig == nil || err == nil || request == nil {
+		return
+	}
+	cfg := a.config()
+	if !a.statsig.claimFailureReport(cfg.BaseURL, cfg.StatsigSignerURL) {
+		return
+	}
+	a.log().Warn("web_statsig_fetch_failed", "method", request.Method, "path", request.URL.EscapedPath(), "error", err)
+	if a.egress == nil || lease == nil {
+		return
+	}
+	status, transportErr := statsigFailureFeedback(err)
+	a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, status, transportErr)
 }
 
 // statsigFailureFeedback maps a homepage or signer rejection onto egress
@@ -511,17 +628,6 @@ func statsigFailureFeedback(err error) (int, error) {
 		return http.StatusForbidden, nil
 	}
 	return 0, err
-}
-
-// reportStatsigFailure records a fresh homepage or signer failure against the
-// egress node. A cached failure has already been recorded by the request that
-// populated the cache, so later accounts only back off.
-func (a *Adapter) reportStatsigFailure(ctx context.Context, nodeID uint64, err error) {
-	if a == nil || a.egress == nil || err == nil || errors.Is(err, errStatsigFailureCached) {
-		return
-	}
-	status, transportErr := statsigFailureFeedback(err)
-	a.egress.Feedback(context.WithoutCancel(ctx), nodeID, status, transportErr)
 }
 
 // WarmStatsig 只使用一个 Web 账号和一个出口租约预热共享签名，不会逐账号访问上游。

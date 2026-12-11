@@ -591,6 +591,54 @@ func TestSyncQuotaGroupDoesNotPostWithoutStatsig(t *testing.T) {
 	}
 }
 
+func TestSyncQuotaGroupSharesHomepageFailure(t *testing.T) {
+	var indexCalls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/index" {
+			indexCalls.Add(1)
+			writer.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if request.URL.Path == "/rest/media/imagine/quota_info" {
+			t.Errorf("quota refresh continued after a homepage failure")
+		}
+		http.NotFound(writer, request)
+	}))
+	defer server.Close()
+
+	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := cipher.Encrypt("imagine-sso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewAdapter(Config{
+		BaseURL: server.URL, StatsigMode: "url", StatsigSignerURL: "https://signer.example/sign",
+	}, infraegress.NewManager(egressRepositoryStub{}, cipher), cipher, nil, nil)
+	credential := account.Credential{ID: 11, EncryptedAccessToken: encrypted}
+	first, second := error(nil), error(nil)
+	if _, first = adapter.SyncQuotaGroup(context.Background(), credential, account.QuotaGroupWebImagine); first == nil {
+		t.Fatal("expected the first refresh to fail")
+	}
+	if _, second = adapter.SyncQuotaGroup(context.Background(), credential, account.QuotaGroupWebImagine); second == nil {
+		t.Fatal("expected the shared failure to reject the second refresh")
+	}
+	if indexCalls.Load() != 1 {
+		t.Fatalf("index calls=%d, want 1", indexCalls.Load())
+	}
+	if !errors.Is(first, provider.ErrEgressBlocked) || !errors.Is(second, provider.ErrEgressBlocked) {
+		t.Fatalf("first=%v second=%v", first, second)
+	}
+	for _, refreshErr := range []error{first, second} {
+		retryAfter := provider.ErrorRetryAfter(refreshErr)
+		if retryAfter < time.Second || retryAfter > 2*statsigFailureTTL {
+			t.Fatalf("retry after = %s", retryAfter)
+		}
+	}
+}
+
 func writeEmptyImagineQuota(writer http.ResponseWriter) {
 	writer.Header().Set("Content-Type", "application/json")
 	_, _ = writer.Write([]byte(`{"image":null,"imageEdit":null,"imagePro":null,"video":null,"video720p":null}`))

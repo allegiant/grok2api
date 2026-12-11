@@ -399,6 +399,12 @@ func TestStatsigFailureIsSharedUntilItExpires(t *testing.T) {
 	if fetches.Load() != 1 {
 		t.Fatalf("fetches=%d, want 1", fetches.Load())
 	}
+	if _, _, err := signer.Sign(context.Background(), "https://grok.com", "https://signer.example/sign", "token-b", nil, http.MethodPost, "https://grok.com/rest/rate-limits"); err == nil || !errors.Is(err, errStatsigFailureCached) {
+		t.Fatalf("other path err=%v", err)
+	}
+	if fetches.Load() != 1 {
+		t.Fatalf("other path fetched again: fetches=%d", fetches.Load())
+	}
 	now = now.Add(statsigFailureTTL)
 	if _, _, err := signer.Sign(context.Background(), "https://grok.com", "https://signer.example/sign", "token-c", nil, http.MethodPost, target); err == nil || errors.Is(err, errStatsigFailureCached) {
 		t.Fatalf("expired cache err=%v", err)
