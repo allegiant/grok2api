@@ -14,11 +14,35 @@ import (
 const (
 	thinkingRecoveryModel   = "grok-4.7"
 	thinkingRecoveryBatch   = 4
-	thinkingRecoveryTimeout = 40 * time.Second
-	// Two arithmetic steps, so a healthy high-effort reply has to reason.
-	// The final answer is 14. A one-word prompt can skip reasoning on a good account.
-	thinkingRecoveryPrompt = "Three numbers are 12, 7, and 9. Add the two largest, then subtract the smallest. Reply with only the final number."
+	thinkingRecoveryTimeout = 60 * time.Second
+	// Match the production failure: xhigh reasoning plus a client tool call.
+	// The final number is 14. A reply restores the account only when it reasons.
+	thinkingRecoveryPrompt = "Call the add tool with 12 and 9, then subtract 7 from that sum. Reply with only the final number."
 )
+
+func thinkingRecoveryRequestBody() ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"model":             thinkingRecoveryModel,
+		"input":             thinkingRecoveryPrompt,
+		"stream":            true,
+		"max_output_tokens": 256,
+		"reasoning":         map[string]string{"effort": "xhigh"},
+		"tools": []map[string]any{{
+			"type":        "function",
+			"name":        "add",
+			"description": "Add two integers and return the sum.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"a": map[string]string{"type": "integer"},
+					"b": map[string]string{"type": "integer"},
+				},
+				"required":             []string{"a", "b"},
+				"additionalProperties": false,
+			},
+		}},
+	})
+}
 
 func responseShowsReasoning(body []byte) bool {
 	return bytes.Contains(body, []byte(`"type":"response.reasoning`))
@@ -90,13 +114,7 @@ func (s *Service) probeThinkingAccount(ctx context.Context, key clientkeydomain.
 	if err != nil {
 		return
 	}
-	body, err := json.Marshal(map[string]any{
-		"model":             thinkingRecoveryModel,
-		"input":             thinkingRecoveryPrompt,
-		"stream":            true,
-		"max_output_tokens": 256,
-		"reasoning":         map[string]string{"effort": "high"},
-	})
+	body, err := thinkingRecoveryRequestBody()
 	if err != nil {
 		return
 	}
