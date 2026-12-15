@@ -36,7 +36,6 @@ import { formatDateTime, formatNumber } from "@/shared/lib/format";
 import { nextTableSort, type SortOrder, type TableSort } from "@/shared/lib/table-sort";
 import {
   acceptWebAccountTerms,
-  checkCursorMergeAccounts,
   cleanupAccounts,
   clearAccountCooldown,
   clearAccountsCooldown,
@@ -79,13 +78,13 @@ import {
   type BuildConversionInput,
   type BuildConversionStrategy,
   type BuildDetectItemDTO,
-  type CursorMergeItemDTO,
+  type QuotaDTO,
   type WebConsoleSyncInput,
   type WebAccountScriptActions,
   type WebAccountScriptsInput,
   type DeviceSessionDTO,
 } from "@/features/accounts/accounts-api";
-import { DashboardQuota } from "@/features/accounts/account-quota";
+import { AccountQuota, ConsoleQuota, DashboardQuota, WebQuota } from "@/features/accounts/account-quota";
 import { AccountNameCell } from "@/features/accounts/account-name-cell";
 import { WebAccountScriptsDialog } from "@/features/accounts/web-account-scripts";
 import { WebAccountSettingsDialogs, WebAccountSettingsMenu, type WebAccountConfirmationTarget } from "@/features/accounts/web-account-settings";
@@ -99,11 +98,8 @@ type WebConversionTarget = "build" | "console";
 type BuildQuotaTask = "sync" | "reset";
 type EgressConfigurationTask = "bind" | "unbind";
 type BuildDetectCounts = Record<BuildDetectItemDTO["outcome"], number>;
-type CursorMergeCounts = Record<CursorMergeItemDTO["outcome"], number>;
 
 const emptyBuildDetectCounts = (): BuildDetectCounts => ({ ok: 0, invalid: 0, failed: 0 });
-const emptyCursorMergeCounts = (): CursorMergeCounts => ({ merged: 0, unmerged: 0, failed: 0 });
-const cursorUnifyURL = "https://cursor.com/unify";
 
 const egressFilterNodePageSize = 100;
 const egressFilterSourcePageSize = 100;
@@ -120,7 +116,6 @@ export function AccountsPage() {
   const quickImportFileInputRef = useRef<HTMLInputElement>(null);
   const quotaSyncAbortRef = useRef<AbortController | null>(null);
   const detectAbortRef = useRef<AbortController | null>(null);
-  const cursorMergeAbortRef = useRef<AbortController | null>(null);
   const detectOutcomeByIDRef = useRef(new Map<string, BuildDetectItemDTO["outcome"]>());
   const renewalAbortRef = useRef<AbortController | null>(null);
   const conversionAbortRef = useRef<AbortController | null>(null);
@@ -174,11 +169,6 @@ export function AccountsPage() {
   const [detectProgress, setDetectProgress] = useState<AccountTaskProgressDTO | null>(null);
   const [detectItems, setDetectItems] = useState<BuildDetectItemDTO[]>([]);
   const [detectCounts, setDetectCounts] = useState<BuildDetectCounts>(emptyBuildDetectCounts);
-  const [cursorMergeDialogOpen, setCursorMergeDialogOpen] = useState(false);
-  const [cursorMergeMode, setCursorMergeMode] = useState<"selected" | "all">("all");
-  const [cursorMergeProgress, setCursorMergeProgress] = useState<AccountTaskProgressDTO | null>(null);
-  const [cursorMergeItems, setCursorMergeItems] = useState<CursorMergeItemDTO[]>([]);
-  const [cursorMergeCounts, setCursorMergeCounts] = useState<CursorMergeCounts>(emptyCursorMergeCounts);
   const [webConversionTargets, setWebConversionTargets] = useState<string[] | "all" | null>(null);
   const [webConversionTarget, setWebConversionTarget] = useState<WebConversionTarget>("build");
   const [webConversionStrategy, setWebConversionStrategy] = useState<BuildConversionStrategy>("missing");
@@ -206,7 +196,6 @@ export function AccountsPage() {
   useEffect(() => () => {
     quotaSyncAbortRef.current?.abort();
     detectAbortRef.current?.abort();
-    cursorMergeAbortRef.current?.abort();
     renewalAbortRef.current?.abort();
     conversionAbortRef.current?.abort();
     webConsoleSyncAbortRef.current?.abort();
@@ -829,60 +818,6 @@ export function AccountsPage() {
     setDetectDialogOpen(true);
   };
 
-  const appendCursorMergeItem = useCallback((item: CursorMergeItemDTO) => {
-    setCursorMergeCounts((previous) => ({ ...previous, [item.outcome]: previous[item.outcome] + 1 }));
-    setCursorMergeItems((previous) => [item, ...previous.filter((entry) => entry.id !== item.id)].slice(0, 200));
-  }, []);
-
-  const cursorMergeMutation = useMutation({
-    mutationFn: (mode: "selected" | "all") => {
-      const controller = new AbortController();
-      cursorMergeAbortRef.current = controller;
-      setCursorMergeProgress(null);
-      setCursorMergeItems([]);
-      setCursorMergeCounts(emptyCursorMergeCounts());
-      const handlers = { onProgress: setCursorMergeProgress, onItem: appendCursorMergeItem };
-      return checkCursorMergeAccounts(mode === "all" ? { all: true } : { ids: [...selected] }, handlers, controller.signal);
-    },
-    onSuccess: (result, mode) => {
-      if (mode === "selected") clearSelection();
-      toast.success(t("accounts.cursorMergeChecked", result));
-      if (result.mergedIds.length > 0) {
-        void refreshDashboardQuotas("grok_web", result.mergedIds)
-          .then((syncResult) => {
-            invalidateAccountData();
-            if (syncResult.failed > 0) toast.warning(t("accounts.cursorMergeResyncPartial", syncResult));
-          })
-          .catch(() => toast.warning(t("accounts.cursorMergeResyncFailed")));
-      }
-    },
-    onError: (error) => { if (!isAbortError(error)) showError(error); },
-    onSettled: () => {
-      cursorMergeAbortRef.current = null;
-      setCursorMergeProgress(null);
-      invalidateAccountData();
-    },
-  });
-
-  const openCursorMergeDialog = (mode: "selected" | "all") => {
-    setCursorMergeMode(mode);
-    setCursorMergeProgress(null);
-    setCursorMergeItems([]);
-    setCursorMergeCounts(emptyCursorMergeCounts());
-    setCursorMergeDialogOpen(true);
-  };
-
-  const closeCursorMergeDialog = (open: boolean) => {
-    if (!open) {
-      if (cursorMergeMutation.isPending) cursorMergeAbortRef.current?.abort();
-      setCursorMergeDialogOpen(false);
-      setCursorMergeProgress(null);
-      if (!cursorMergeMutation.isPending) setCursorMergeItems([]);
-      return;
-    }
-    setCursorMergeDialogOpen(true);
-  };
-
   const batchQuotaResetMutation = useMutation({
     mutationFn: () => resetAccountsQuota([...selected], provider),
     onSuccess: (result) => {
@@ -1326,7 +1261,6 @@ export function AccountsPage() {
     || batchConcurrencyMutation.isPending
     || batchDashboardQuotaMutation.isPending
     || detectMutation.isPending
-    || cursorMergeMutation.isPending
     || batchQuotaResetMutation.isPending
     || batchTokenMutation.isPending
     || batchDeleteMutation.isPending
@@ -1338,11 +1272,6 @@ export function AccountsPage() {
 
   const detectInvalidItems = detectItems.filter((item) => item.outcome === "invalid");
   const detectVisibleItems = detectMode === "selected" ? detectItems : detectInvalidItems;
-  // In a full migration check, merged accounts are summarized above; retain the
-  // actionable unmerged/failed rows so a large pool does not hide them.
-  const cursorMergeVisibleItems = cursorMergeMode === "all"
-    ? cursorMergeItems.filter((item) => item.outcome !== "merged")
-    : cursorMergeItems;
 
   return (
     <div className="space-y-5">
@@ -1502,7 +1431,6 @@ export function AccountsPage() {
                 }}>{t("accounts.egressConfiguration")}</Button>
                 {provider === "grok_web" ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => openWebConversion([...selected])}>{t("accountConversion.action")}</Button> : null}
                 {provider === "grok_web" ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => setWebAccountScriptsTargets([...selected])}>{t("webAccountScripts.action")}</Button> : null}
-                {provider === "grok_web" ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => openCursorMergeDialog("selected")}><Link />{t("accounts.cursorMergeAction")}</Button> : null}
                 {provider === "grok_build" ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => openDetectDialog("selected")}>{t("accountCredential.detectAction")}</Button> : null}
                 <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => {
                   if (provider === "grok_build") {
@@ -1519,7 +1447,6 @@ export function AccountsPage() {
               <div className="flex flex-wrap items-center justify-end gap-1.5">
                 {provider === "grok_web" && hasProviderAccounts ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => openWebConversion("all")}>{t("accountConversion.action")}</Button> : null}
                 {provider === "grok_web" && hasProviderAccounts ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => setWebAccountScriptsTargets("all")}>{t("webAccountScripts.action")}</Button> : null}
-                {provider === "grok_web" && hasProviderAccounts ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => openCursorMergeDialog("all")}><Link />{t("accounts.cursorMergeAction")}</Button> : null}
                 {hasProviderAccounts && provider === "grok_build" ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => openDetectDialog("all")}>{t("accountCredential.detectAction")}</Button> : null}
                 {hasProviderAccounts ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => { setAllQuotaTask("sync"); setSyncAllOpen(true); }}>{t(provider === "grok_build" ? "accountCredential.quotaSyncAction" : "dashboardQuota.sync")}</Button> : null}
                 {hasProviderAccounts && provider === "grok_build" ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => setRenewAllOpen(true)}>{t("accountCredential.refreshAction")}</Button> : null}
@@ -1567,9 +1494,13 @@ export function AccountsPage() {
 	                  <TableRow className="group h-14 [&>td]:py-1.5" key={account.id} data-state={selected.has(account.id) ? "selected" : undefined}>
                     <TableCell className="px-2"><Checkbox checked={selected.has(account.id)} onCheckedChange={(checked) => toggleAccount(account.id, checked === true)} aria-label={t("common.selectItem", { name: account.name })} /></TableCell>
 	                    <TableCell className="min-w-0"><AccountNameCell account={account} /></TableCell>
-                    <TableCell className="text-center"><span className="block truncate text-xs" title={account.dashboardQuota?.planName}>{account.dashboardQuota?.planName ?? t("dashboardQuota.pending")}</span></TableCell>
+                    <TableCell className="text-center">
+                      {account.dashboardQuota ? <span className="block truncate text-xs" title={account.dashboardQuota.planName}>{account.dashboardQuota.planName}</span> : provider === "grok_web" ? <WebAccountType tier={account.webTier} /> : provider === "grok_console" ? <AccountTypeText label={t("accountType.console")} variant="free" /> : <AccountType quota={account.quota} />}
+                    </TableCell>
                     <TableCell className="text-center whitespace-nowrap"><AccountStatus account={account} /></TableCell>
-                    <TableCell className={provider === "grok_build" ? undefined : "px-6"}><DashboardQuota quota={account.dashboardQuota} locale={i18n.language} /></TableCell>
+                    <TableCell className={provider === "grok_build" ? undefined : "px-6"}>
+                      {account.dashboardQuota ? <DashboardQuota quota={account.dashboardQuota} locale={i18n.language} /> : provider === "grok_web" ? <WebQuota windows={account.quotaWindows ?? []} locale={i18n.language} tier={account.webTier} /> : provider === "grok_console" ? <ConsoleQuota windows={account.quotaWindows ?? []} locale={i18n.language} /> : <AccountQuota quota={account.quota} billing={account.billing} locale={i18n.language} />}
+                    </TableCell>
                     {provider === "grok_build" ? <TableCell className="whitespace-nowrap pl-4 text-xs">
                       {account.refreshable ? (
                         <Tooltip>
@@ -1742,68 +1673,6 @@ export function AccountsPage() {
                   {detectProgress ? <span className="tabular-nums">{detectProgress.completed} / {detectProgress.total}</span> : t("common.loading")}
                 </>
               ) : t("accounts.detectAll")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={cursorMergeDialogOpen} onOpenChange={closeCursorMergeDialog}>
-        <DialogContent className="max-w-xl gap-4 sm:max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{cursorMergeMode === "all" ? t("accounts.cursorMergeAllTitle") : t("accounts.cursorMergeSelectedTitle", { count: selected.size })}</DialogTitle>
-            <DialogDescription>{t("accounts.cursorMergeDescription")}</DialogDescription>
-          </DialogHeader>
-          {(cursorMergeMutation.isPending || cursorMergeProgress || cursorMergeVisibleItems.length > 0) ? (
-            <div className="space-y-3">
-              <div className="flex items-center justify-between gap-3 rounded-md border bg-muted/30 px-3 py-2 text-sm">
-                <span className="text-muted-foreground">{t("accounts.cursorMergeProgressLabel")}</span>
-                <span className="tabular-nums font-medium">
-                  {cursorMergeProgress ? `${cursorMergeProgress.completed} / ${cursorMergeProgress.total}` : cursorMergeMutation.isPending ? t("common.loading") : "—"}
-                </span>
-              </div>
-              {(cursorMergeCounts.merged + cursorMergeCounts.unmerged + cursorMergeCounts.failed) > 0 ? (
-                <p className="text-xs text-muted-foreground">{t("accounts.cursorMergeSummary", cursorMergeCounts)}</p>
-              ) : null}
-              <div className="max-h-64 overflow-y-auto rounded-md border">
-                {cursorMergeVisibleItems.length === 0 ? (
-                  <div className="px-3 py-6 text-center text-sm text-muted-foreground">{cursorMergeMutation.isPending ? t("accounts.cursorMergeWaiting") : t("accounts.cursorMergeNoResults")}</div>
-                ) : (
-                  <ul className="divide-y">
-                    {cursorMergeVisibleItems.map((item) => (
-                      <li key={`${item.id}-${item.outcome}`} className="flex items-start gap-3 px-3 py-2 text-sm">
-                        <Badge
-                          variant="outline"
-                          className={cn(
-                            "mt-0.5 shrink-0",
-                            item.outcome === "merged" && "border-emerald-500/40 text-emerald-700 dark:text-emerald-300",
-                            item.outcome === "unmerged" && "border-amber-500/40 text-amber-700 dark:text-amber-300",
-                            item.outcome === "failed" && "border-destructive/40 text-destructive",
-                          )}
-                        >
-                          {t(`accounts.cursorMergeOutcome.${item.outcome}`)}
-                        </Badge>
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate font-medium">{item.name || item.id}</div>
-                          {item.email ? <div className="truncate text-xs text-muted-foreground">{item.email}</div> : null}
-                          {item.reason ? <div className="mt-0.5 break-all text-xs text-muted-foreground">{item.reason}</div> : null}
-                        </div>
-                        {item.outcome === "unmerged" ? (
-                          <Button type="button" variant="ghost" size="sm" className="shrink-0 px-2 text-xs" onClick={() => window.open(cursorUnifyURL, "_blank", "noopener,noreferrer")}>
-                            <Link />{t("accounts.cursorMergeOpen")}
-                          </Button>
-                        ) : null}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            </div>
-          ) : null}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => closeCursorMergeDialog(false)}>{cursorMergeMutation.isPending ? t("common.cancel") : t("common.close")}</Button>
-            <Button type="button" variant="secondary" onClick={() => window.open(cursorUnifyURL, "_blank", "noopener,noreferrer")}><Link />{t("accounts.cursorMergeOpen")}</Button>
-            <Button disabled={cursorMergeMutation.isPending || (cursorMergeMode === "selected" && selected.size === 0)} onClick={() => cursorMergeMutation.mutate(cursorMergeMode)}>
-              {cursorMergeMutation.isPending ? <><Spinner />{cursorMergeProgress ? <span className="tabular-nums">{cursorMergeProgress.completed} / {cursorMergeProgress.total}</span> : t("common.loading")}</> : t("accounts.cursorMergeCheck")}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -2453,6 +2322,29 @@ function AccountMetricPanel({ icon, label, value, detail, detailItems, loading, 
   );
 }
 
+
+function WebAccountType({ tier }: { tier?: AccountDTO["webTier"] }) {
+  const { t } = useTranslation();
+  const label = tier === "basic" ? t("accountType.free") : tier === "super" ? t("accountType.super") : tier === "heavy" ? t("accountType.heavy") : t("accountType.auto");
+  return <AccountTypeText label={label} variant={tier === "basic" ? "free" : "default"} />;
+}
+
+function AccountType({ quota }: { quota: QuotaDTO }) {
+  const { t } = useTranslation();
+  if (quota.type === "unknown") {
+    return <AccountTypeText label={t("accountType.pending")} title={t("accountType.pendingDescription")} variant="muted" />;
+  }
+  const isFree = quota.type === "free";
+  const label = isFree ? t("accountType.free") : t("accountType.paid");
+  return <AccountTypeText label={label} variant={isFree ? "free" : "default"} />;
+}
+
+function AccountTypeText({ label, title, variant }: { label: string; title?: string; variant: "default" | "free" | "muted" }) {
+  if (variant === "muted") {
+    return <span title={title ?? label} className="text-xs text-muted-foreground">{label}</span>;
+  }
+  return <span title={title ?? label} className={cn("max-w-32 truncate text-xs font-medium", variant === "free" ? "text-emerald-700 dark:text-emerald-300" : "text-primary")}>{label}</span>;
+}
 
 function AccountStatus({ account }: { account: AccountDTO }) {
   const { t, i18n } = useTranslation();

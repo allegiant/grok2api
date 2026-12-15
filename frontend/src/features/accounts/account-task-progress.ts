@@ -1,4 +1,4 @@
-export type AccountTaskProgressPhase = "importing" | "converting" | "syncing" | "checking";
+export type AccountTaskProgressPhase = "importing" | "converting" | "syncing";
 
 export type AccountTaskProgressDTO = {
   completed: number;

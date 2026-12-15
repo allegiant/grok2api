@@ -62,25 +62,30 @@ func currentDashboardQuota(credential accountdomain.Credential, quotas map[uint6
 	return &value
 }
 
-// RefreshDashboardQuota updates only the new management snapshot. It must not
-// disable an inference account or clear its existing billing/quota state.
+// RefreshDashboardQuota prefers the new management snapshot, then falls back
+// to the legacy provider quota source for accounts that cannot use Dashboard
+// yet. This keeps old Web/Build accounts usable without pretending that a local
+// record change completed the upstream Cursor unification.
 func (s *Service) RefreshDashboardQuota(ctx context.Context, id uint64) error {
-	store, ok := s.accounts.(dashboardQuotaRepository)
-	if !ok || s.providers == nil {
-		return provider.ErrDashboardQuotaUnavailable
-	}
 	credential, err := s.accounts.Get(ctx, id)
 	if err != nil {
 		return mapRepositoryError(err)
 	}
+	store, hasStore := s.accounts.(dashboardQuotaRepository)
+	if s.providers == nil {
+		return provider.ErrDashboardQuotaUnavailable
+	}
+	if !hasStore {
+		return s.refreshLegacyQuotaForDashboard(ctx, credential)
+	}
 	sourceID := dashboardQuotaSourceID(credential)
 	if sourceID == 0 {
-		return provider.ErrDashboardQuotaUnavailable
+		return s.refreshLegacyQuotaForDashboard(ctx, credential)
 	}
 	adapter, _ := s.providers.Get(accountdomain.ProviderConsole)
 	reader, ok := adapter.(provider.DashboardQuotaAdapter)
 	if !ok {
-		return provider.ErrDashboardQuotaUnavailable
+		return s.refreshLegacyQuotaForDashboard(ctx, credential)
 	}
 	_, err, _ = s.quotaSyncs.Do("dashboard:"+strconv.FormatUint(sourceID, 10), func() (any, error) {
 		source, err := s.accounts.Get(ctx, sourceID)
@@ -88,7 +93,7 @@ func (s *Service) RefreshDashboardQuota(ctx context.Context, id uint64) error {
 			return nil, mapRepositoryError(err)
 		}
 		if source.AuthType != accountdomain.AuthTypeSSO || source.AuthStatus != accountdomain.AuthStatusActive || source.EncryptedAccessToken == "" {
-			return nil, provider.ErrDashboardQuotaUnavailable
+			return nil, s.refreshLegacyQuotaForDashboard(ctx, credential)
 		}
 		fingerprint := security.HashToken(source.EncryptedAccessToken)
 		quota, err := reader.ReadDashboardQuota(ctx, source)
@@ -100,11 +105,42 @@ func (s *Service) RefreshDashboardQuota(ctx context.Context, id uint64) error {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			if dashboardQuotaFallbackAllowed(err) {
+				return nil, s.refreshLegacyQuotaForDashboard(ctx, credential)
+			}
 			return nil, errors.Join(err, store.ClearDashboardQuota(ctx, sourceID, fingerprint))
 		}
 		return nil, store.SaveDashboardQuota(ctx, sourceID, fingerprint, quota)
 	})
 	return err
+}
+
+func dashboardQuotaFallbackAllowed(err error) bool {
+	switch {
+	case errors.Is(err, provider.ErrDashboardQuotaUnavailable), errors.Is(err, provider.ErrConsoleUnlinked):
+		return true
+	case errors.Is(err, provider.ErrUnauthorized), errors.Is(err, provider.ErrEgressBlocked), errors.Is(err, provider.ErrQuotaBinding),
+		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return false
+	default:
+		// A changed Dashboard response shape or a transient Dashboard-only
+		// failure should not strand a legacy account when its provider quota
+		// endpoint is still usable.
+		return true
+	}
+}
+
+func (s *Service) refreshLegacyQuotaForDashboard(ctx context.Context, credential accountdomain.Credential) error {
+	switch credential.Provider {
+	case accountdomain.ProviderBuild:
+		_, err := s.RefreshBilling(ctx, credential.ID)
+		return err
+	case accountdomain.ProviderWeb, accountdomain.ProviderConsole:
+		_, err := s.RefreshQuota(ctx, credential.ID)
+		return err
+	default:
+		return provider.ErrDashboardQuotaUnavailable
+	}
 }
 
 func (s *Service) RefreshDashboardQuotas(ctx context.Context, value accountdomain.Provider, ids []uint64, all bool, progress BatchProgressObserver) (int, int, error) {

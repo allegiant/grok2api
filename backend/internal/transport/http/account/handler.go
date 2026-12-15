@@ -147,7 +147,6 @@ func (h *Handler) Register(router *gin.RouterGroup) {
 	router.POST("/accounts/web/convert-to-build", h.convertWebToBuild)
 	router.POST("/accounts/web/sync-to-console", h.syncWebToConsole)
 	router.POST("/accounts/web/run-scripts", h.runWebAccountScripts)
-	router.POST("/accounts/web/check-cursor-merge", h.checkCursorMerge)
 	router.POST("/accounts/web/refresh-quotas", h.refreshAllWebQuotas)
 	router.POST("/accounts/web/:id/accept-terms", h.acceptWebTerms)
 	router.POST("/accounts/web/:id/birth-date", h.setWebBirthDate)
@@ -234,11 +233,6 @@ type detectBuildAccountsRequest struct {
 	Provider string   `json:"provider"`
 }
 
-type cursorMergeCheckRequest struct {
-	IDs []string `json:"ids"`
-	All bool     `json:"all"`
-}
-
 type webConsoleSyncRequest struct {
 	IDs      []string                          `json:"ids"`
 	All      bool                              `json:"all"`
@@ -268,14 +262,6 @@ type accountDetectItemResponse struct {
 	Outcome    string `json:"outcome"`
 	Reason     string `json:"reason,omitempty"`
 	HTTPStatus int    `json:"httpStatus,omitempty"`
-}
-
-type cursorMergeItemResponse struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Email   string `json:"email,omitempty"`
-	Outcome string `json:"outcome"`
-	Reason  string `json:"reason,omitempty"`
 }
 
 type accountBatchResponse struct {
@@ -637,58 +623,6 @@ func (h *Handler) detectBuildAccounts(c *gin.Context) {
 		return
 	}
 	_ = stream.Write("complete", accountBatchResponse{Succeeded: succeeded, Failed: failed})
-}
-
-func (h *Handler) checkCursorMerge(c *gin.Context) {
-	var request cursorMergeCheckRequest
-	if c.Request.Body != nil {
-		if err := json.NewDecoder(c.Request.Body).Decode(&request); err != nil && !errors.Is(err, io.EOF) {
-			response.Error(c, http.StatusBadRequest, "invalidRequest", "请求参数无效")
-			return
-		}
-	}
-	hasIDs := len(request.IDs) > 0
-	if request.All == hasIDs {
-		response.Error(c, http.StatusBadRequest, "invalidRequest", "必须明确选择全部账号或提供非空账号 ID")
-		return
-	}
-	var ids []uint64
-	if hasIDs {
-		parsed, err := parseIDs(request.IDs)
-		if err != nil {
-			response.Error(c, http.StatusBadRequest, "invalidId", err.Error())
-			return
-		}
-		if !h.validateProviderIDs(c, parsed, string(accountdomain.ProviderWeb)) {
-			return
-		}
-		ids = parsed
-	}
-	stream := newAccountEventStream(c)
-	defer stream.Close()
-	itemObserver := func(item accountapp.CursorMergeItemResult) error {
-		return stream.Write("item", cursorMergeItemResponse{
-			ID: strconv.FormatUint(item.AccountID, 10), Name: item.Name, Email: item.Email,
-			Outcome: string(item.Outcome), Reason: item.Reason,
-		})
-	}
-	result, err := h.service.CheckCursorMergeWithProgress(c.Request.Context(), ids, request.All, stream.ProgressObserver(), itemObserver)
-	if err != nil {
-		stream.WriteError("cursorMergeCheckFailed", "检查 Grok Web Cursor 合并状态失败")
-		return
-	}
-	mergedIDs := make([]string, 0, len(result.MergedIDs))
-	for _, id := range result.MergedIDs {
-		mergedIDs = append(mergedIDs, strconv.FormatUint(id, 10))
-	}
-	unmergedIDs := make([]string, 0, len(result.UnmergedIDs))
-	for _, id := range result.UnmergedIDs {
-		unmergedIDs = append(unmergedIDs, strconv.FormatUint(id, 10))
-	}
-	_ = stream.Write("complete", gin.H{
-		"merged": result.Merged, "unmerged": result.Unmerged, "failed": result.Failed,
-		"mergedIds": mergedIDs, "unmergedIds": unmergedIDs,
-	})
 }
 
 func (h *Handler) batchResetQuota(c *gin.Context) {

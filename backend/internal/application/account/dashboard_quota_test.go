@@ -102,6 +102,38 @@ func TestDashboardQuotaRefreshDoesNotChangeRoutingState(t *testing.T) {
 	}
 }
 
+func TestDashboardQuotaFallsBackToLegacyWebQuota(t *testing.T) {
+	ctx := t.Context()
+	db, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "dashboard-quota-fallback.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	repo := relational.NewAccountRepository(db)
+	web, _, err := repo.UpsertByIdentity(ctx, accountdomain.Credential{
+		Provider: accountdomain.ProviderWeb, AuthType: accountdomain.AuthTypeSSO, Name: "legacy-web", SourceKey: "legacy-web",
+		EncryptedAccessToken: "legacy-token", AuthStatus: accountdomain.AuthStatusActive, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := &legacyWebQuotaAdapter{snapshot: provider.QuotaSnapshot{Tier: accountdomain.WebTierBasic, Windows: []accountdomain.QuotaWindow{{Mode: "fast", Remaining: 4, Total: 10, Source: accountdomain.QuotaSourceUpstream}}}}
+	service := NewService(repo, nil, nil, nil, provider.NewRegistry(&dashboardQuotaReaderStub{err: provider.ErrDashboardQuotaUnavailable}, legacy), nil, memory.NewLockStore())
+	if err := service.RefreshDashboardQuota(ctx, web.ID); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.calls != 1 {
+		t.Fatalf("legacy sync calls = %d, want 1", legacy.calls)
+	}
+	windows, err := repo.GetQuotaWindows(ctx, []uint64{web.ID})
+	if err != nil || len(windows[web.ID]) != 1 || windows[web.ID][0].Remaining != 4 {
+		t.Fatalf("legacy windows = %#v, err = %v", windows, err)
+	}
+}
+
 type dashboardQuotaReaderStub struct {
 	quota  accountdomain.DashboardQuota
 	source uint64
@@ -115,4 +147,25 @@ func (*dashboardQuotaReaderStub) Provider() accountdomain.Provider {
 func (s *dashboardQuotaReaderStub) ReadDashboardQuota(_ context.Context, credential accountdomain.Credential) (accountdomain.DashboardQuota, error) {
 	s.source = credential.ID
 	return s.quota, s.err
+}
+
+type legacyWebQuotaAdapter struct {
+	snapshot provider.QuotaSnapshot
+	calls    int
+}
+
+func (*legacyWebQuotaAdapter) Provider() accountdomain.Provider {
+	return accountdomain.ProviderWeb
+}
+
+func (s *legacyWebQuotaAdapter) SyncQuota(_ context.Context, _ accountdomain.Credential) (provider.QuotaSnapshot, error) {
+	s.calls++
+	return s.snapshot, nil
+}
+
+func (s *legacyWebQuotaAdapter) SyncQuotaMode(_ context.Context, _ accountdomain.Credential, _ string) (accountdomain.QuotaWindow, error) {
+	if len(s.snapshot.Windows) == 0 {
+		return accountdomain.QuotaWindow{}, provider.ErrDashboardQuotaUnavailable
+	}
+	return s.snapshot.Windows[0], nil
 }
