@@ -1064,6 +1064,25 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		lease.markSelectorUpstreamStarted()
 		response, err := adapter.ForwardResponse(physicalCallCtx, provider.ResponseResourceRequest{Credential: credential, ForcedEgressNodeID: input.ForcedEgressNodeID, Billing: billing, Method: http.MethodPost, Path: path, Model: route.UpstreamModel, PromptCacheKey: input.PromptCacheKey, ReasoningReplayKey: reasoningReplayKey, AllowClientToolCacheRoute: input.AllowClientToolCacheRoute, GrokTurnIndex: input.GrokTurnIndex, TransientRetry: transientRetry, IdempotencyID: idempotencyID, Body: input.Body, Streaming: input.Streaming, NormalizeBody: true, Operation: string(operation), NormalizedMetadata: normalizedMetadata})
 		auditBase.ReasoningEffort = normalizedMetadata.ReasoningEffort
+		statusCode := 0
+		if response != nil {
+			statusCode = response.StatusCode
+		}
+		// Safe diagnostic fields only: never log request content, credentials,
+		// cookies, encrypted reasoning, or upstream response bodies.
+		s.logger.Info("inference_route_attempt",
+			"request_id", input.RequestID,
+			"requested_model", input.PublicModel,
+			"provider", route.Provider,
+			"upstream_model", route.UpstreamModel,
+			"operation", operation,
+			"stream", input.Streaming,
+			"account_id", credential.ID,
+			"status_code", statusCode,
+			"reasoning_effort", normalizedMetadata.ReasoningEffort,
+			"default_reasoning_effort", normalizedMetadata.DefaultReasoningEffort,
+			"adapter_error", err != nil,
+		)
 		err = failureAttempts.captureResponse(credential, started, response, err)
 		timing.markUpstream(time.Since(started))
 		return response, err
@@ -1145,6 +1164,25 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					failureAttempts.ensureStreamFailureAttempt(credential, upstreamStartedAt, response, errorCode)
 				}
 				attempts := failureAttempts.snapshot()
+				s.logger.Info("inference_reasoning_diagnostic",
+					"request_id", input.RequestID,
+					"requested_model", input.PublicModel,
+					"provider", route.Provider,
+					"upstream_model", route.UpstreamModel,
+					"operation", operation,
+					"stream", input.Streaming,
+					"account_id", credential.ID,
+					"status_code", response.StatusCode,
+					"reasoning_effort", normalizedMetadata.ReasoningEffort,
+					"default_reasoning_effort", normalizedMetadata.DefaultReasoningEffort,
+					"reasoning_tokens", usage.ReasoningTokens,
+					"output_tokens", usage.OutputTokens,
+					"usage_reported", usage.Reported,
+					"quality_hold_enabled", qualityHoldEnabled,
+					"quality_attempts", qualityAccountAttempts,
+					"attempt_count", len(attempts),
+					"error_code", errorCode,
+				)
 				if !successful || len(attempts) > 0 {
 					record.Attempts = attempts
 				}
