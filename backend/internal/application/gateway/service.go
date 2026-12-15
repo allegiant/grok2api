@@ -1730,17 +1730,17 @@ attemptLoop:
 					exhaustion = qualityRetryFailClosed
 					message = errQualityEmptyStream.Error()
 				}
-				multiTurnMissingThinking := isMultiTurnContinuation && verdict == QualityWithhold && observation.rule == "missing_reasoning"
-				if multiTurnMissingThinking {
-					// A stateless continuation may be semantically valid but lose its
-					// opaque reasoning proof. Respect the configured maxAttempts while
-					// never cooling accounts for this ambiguous continuation case; when
-					// the configured budget is exhausted, fail closed instead of
-					// delivering an unverified answer.
+				multiTurnReasoningFailure := isMultiTurnContinuation && verdict == QualityWithhold &&
+					(observation.rule == "missing_reasoning" || observation.rule == qualityZeroReasoningToolRule)
+				if multiTurnReasoningFailure {
+					// A stateless continuation may lose its opaque reasoning proof. Honor
+					// the configured retry budget, but never cool accounts merely because
+					// that ambiguous reconstruction failed. Exhaustion remains fail-closed
+					// so repeated zero-reasoning text or tool calls are never delivered.
 					exhaustion = qualityRetryFailClosed
 				}
 				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, exhaustion)
-				if verdict == QualityWithhold && observation.penalizesAccount() && !multiTurnMissingThinking {
+				if verdict == QualityWithhold && observation.penalizesAccount() && !multiTurnReasoningFailure {
 					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
 				} else if verdict == QualityWithhold && observation.rule == "observation_timeout" {
 					s.pauseAfterObservationTimeout(ctx, input.RequestID, credential)
