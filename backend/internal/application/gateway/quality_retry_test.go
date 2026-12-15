@@ -2150,6 +2150,39 @@ func TestLateShortTextOnlyRetriesOnceWithoutAccountPenalty(t *testing.T) {
 	}
 }
 
+func TestMultiTurnMissingReasoningRespectsMaxAttemptsWithoutCooling(t *testing.T) {
+	bad := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "xhigh", body: sse(
+		`data: {"type":"response.output_text.delta","delta":"short continuation"}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":42,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)}
+	fixture := newQualityAttemptFixture(t, bad, bad, bad, bad)
+	fixture.service.UpdateQualityRetry(QualityRetryRuntime{
+		Enabled: true, AutoDisable: true, MaxAttempts: 3, MinOutputTokens: 8,
+		OnExhausted: qualityRetryFailOpen, HoldTimeout: time.Second,
+	})
+	body := []byte(`{"model":"grok-4.7","stream":true,"reasoning":{"effort":"xhigh"},"input":[{"type":"message","role":"user","content":"continue"},{"type":"function_call","call_id":"call_1","name":"bash","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)
+	result, err := fixture.service.CreateResponse(t.Context(), Input{
+		RequestID: "multi-turn-missing-reasoning", ClientKey: fixture.key, PublicModel: "grok-4.7", Streaming: true, Body: body,
+	})
+	var failure *UpstreamFailure
+	if result != nil || !errors.As(err, &failure) || failure.Code != ErrorQualityDegraded || failure.HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("repeated multi-turn missing reasoning should reject, result=%v err=%v", result, err)
+	}
+	attempts := fixture.adapter.Attempts()
+	if len(attempts) != 3 {
+		t.Fatalf("multi-turn missing reasoning must respect max attempts, attempts=%v", attempts)
+	}
+	for _, id := range attempts {
+		credential, getErr := fixture.accounts.Get(t.Context(), id)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		if credential.CooldownUntil != nil || !credential.Enabled || credential.LastError == lastErrorMissingThinking {
+			t.Fatalf("continuation failure must not cool account %d: %+v", id, credential)
+		}
+	}
+}
+
 func TestPreviousShortReply(t *testing.T) {
 	const previous = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checks "},{"type":"output_text","text":"complete."}]}`
 	const user = `{"role":"user","content":"Continue."}`

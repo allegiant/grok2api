@@ -1281,24 +1281,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		_ = fallback.response.Body.Close()
 		fallback = nil
 	}
-	isMultiTurnContinuation := qualityHoldEnabled && qualityRequestIsMultiTurnContinuation(input.Body)
-	type deferredMissingThinking struct {
-		credential        accountdomain.Credential
-		usage             Usage
-		upstreamStartedAt time.Time
-		rule              string
-	}
-	var deferredPenalty *deferredMissingThinking
-	flushDeferredPenalty := func() {
-		if deferredPenalty == nil {
-			return
-		}
-		s.applyMissingThinkingPenalty(ctx, input.RequestID, deferredPenalty.credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
-		s.recordQualityDegraded(ctx, auditBase, deferredPenalty.credential, deferredPenalty.usage, deferredPenalty.upstreamStartedAt, egressTrace, route.Provider)
-		failureAttempts.captureQualityDegraded(deferredPenalty.credential, deferredPenalty.upstreamStartedAt, deferredPenalty.rule)
-		deferredPenalty = nil
-	}
-	multiTurnSemanticWithholds := 0
+	isMultiTurnContinuation := qualityHoldEnabled && ownership == nil && qualityRequestIsMultiTurnContinuation(input.Body)
 attemptLoop:
 	for attempt := 0; attemptPolicy.allows(attempt); attempt++ {
 		if qualityHoldEnabled && qualityAccountAttempts >= holdCfg.MaxAttempts {
@@ -1747,33 +1730,20 @@ attemptLoop:
 					exhaustion = qualityRetryFailClosed
 					message = errQualityEmptyStream.Error()
 				}
+				multiTurnMissingThinking := isMultiTurnContinuation && verdict == QualityWithhold && observation.rule == "missing_reasoning"
+				if multiTurnMissingThinking {
+					// A stateless continuation may be semantically valid but lose its
+					// opaque reasoning proof. Respect the configured maxAttempts while
+					// never cooling accounts for this ambiguous continuation case; when
+					// the configured budget is exhausted, fail closed instead of
+					// delivering an unverified answer.
+					exhaustion = qualityRetryFailClosed
+				}
 				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, exhaustion)
-				multiTurnConsensusDeliver := false
-				if isMultiTurnContinuation && verdict == QualityWithhold && observation.rule == "missing_reasoning" && observation.OutputTokens > 0 {
-					multiTurnSemanticWithholds++
-					if multiTurnSemanticWithholds >= 2 {
-						deferredPenalty = nil
-						discardFallback(false)
-						multiTurnConsensusDeliver = true
-						commit = QualityCommit{Action: QualityActionDeliverLast, Audit: false, KeepBody: true}
-					}
-				}
-				if verdict == QualityDeliver && deferredPenalty != nil {
-					flushDeferredPenalty()
-				}
-				deferMultiTurnFirstWithhold := isMultiTurnContinuation && verdict == QualityWithhold && observation.rule == "missing_reasoning" && multiTurnSemanticWithholds == 1 && commit.Action == QualityActionRetry && exhaustion != qualityRetryFailOpen
-				if deferMultiTurnFirstWithhold {
-					deferredPenalty = &deferredMissingThinking{
-						credential: credential, usage: observation.Usage,
-						upstreamStartedAt: responseStartedAt, rule: observation.rule,
-					}
-				} else if verdict == QualityWithhold && !multiTurnConsensusDeliver {
-					flushDeferredPenalty()
-					if observation.penalizesAccount() {
-						s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
-					} else if observation.rule == "observation_timeout" {
-						s.pauseAfterObservationTimeout(ctx, input.RequestID, credential)
-					}
+				if verdict == QualityWithhold && observation.penalizesAccount() && !multiTurnMissingThinking {
+					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
+				} else if verdict == QualityWithhold && observation.rule == "observation_timeout" {
+					s.pauseAfterObservationTimeout(ctx, input.RequestID, credential)
 				}
 				deferFailOpenAudit := commit.Action == QualityActionRetry && exhaustion == qualityRetryFailOpen
 				if commit.Audit {
@@ -1782,12 +1752,10 @@ attemptLoop:
 						HTTPStatus: http.StatusServiceUnavailable, Code: ErrorQualityDegraded,
 						PublicMessage: message, AccountID: credential.ID, AccountName: credential.Name, Cause: errQualityDegraded,
 					}
-					if !deferFailOpenAudit && !deferMultiTurnFirstWithhold {
+					if !deferFailOpenAudit {
 						s.recordQualityDegraded(ctx, auditBase, credential, observation.Usage, startedAt, egressTrace, route.Provider)
 						failureAttempts.captureQualityDegraded(credential, responseStartedAt, observation.rule)
 					}
-				} else if verdict == QualityWithhold && commit.Action == QualityActionDeliverLast && !multiTurnConsensusDeliver {
-					failureAttempts.captureQualityDegraded(credential, responseStartedAt, observation.rule)
 				}
 				switch commit.Action {
 				case QualityActionRetry:
@@ -1867,7 +1835,6 @@ attemptLoop:
 		}
 		return handoffResponse(response, lease, credential, responseStartedAt, heldObservation), nil
 	}
-	flushDeferredPenalty()
 	if fallback != nil {
 		if ctx.Err() == nil && holdCfg.OnExhausted == qualityRetryFailOpen {
 			if selection != nil {
