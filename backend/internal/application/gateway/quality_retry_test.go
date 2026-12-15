@@ -2974,3 +2974,20 @@ func TestNormalizeQualityRetryDefaults(t *testing.T) {
 		t.Fatalf("defaults = %#v", got)
 	}
 }
+
+func TestQualityRequestIsMultiTurnContinuation(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]string{
+		"first turn":                 `{"model":"grok-4.7","input":"hello"}`,
+		"assistant text only":        `{"model":"grok-4.7","input":[{"role":"assistant","content":"prior"},{"role":"user","content":"next"}]}`,
+		"reasoning and tool history": `{"model":"grok-4.7","input":[{"type":"reasoning","encrypted_content":"opaque"},{"type":"function_call","call_id":"c1","name":"bash","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}`,
+		"previous response":          `{"model":"grok-4.7","previous_response_id":"resp_1","input":"next"}`,
+	} {
+		want := name == "reasoning and tool history" || name == "previous response"
+		t.Run(name, func(t *testing.T) {
+			if got := qualityRequestIsMultiTurnContinuation([]byte(body)); got != want {
+				t.Fatalf("continuation = %v, want %v", got, want)
+			}
+		})
+	}
+}
