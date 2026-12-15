@@ -355,6 +355,27 @@ export type BuildDetectHandlers = {
   onItem?: (item: BuildDetectItemDTO) => void;
 };
 
+export type CursorMergeItemDTO = {
+  id: string;
+  name: string;
+  email?: string;
+  outcome: "merged" | "unmerged" | "failed";
+  reason?: string;
+};
+
+export type CursorMergeCheckResultDTO = {
+  merged: number;
+  unmerged: number;
+  failed: number;
+  mergedIds: string[];
+  unmergedIds: string[];
+};
+
+export type CursorMergeCheckHandlers = {
+  onProgress?: (value: AccountTaskProgressDTO) => void;
+  onItem?: (item: CursorMergeItemDTO) => void;
+};
+
 export type BuildConversionResultDTO = {
   created: number;
   linked: number;
@@ -397,10 +418,10 @@ export type AccountImportResultDTO = {
 
 export type WebConsoleSyncResultDTO = AccountImportResultDTO & { skipped: number };
 
-type AccountTaskStreamPayload = Partial<BuildConversionResultDTO & AccountTaskProgressDTO & AccountTokenRefreshResultDTO & AccountImportResultDTO & BuildDetectItemDTO> & {
+type AccountTaskStreamPayload = Partial<BuildConversionResultDTO & AccountTaskProgressDTO & AccountTokenRefreshResultDTO & AccountImportResultDTO & CursorMergeCheckResultDTO> & {
   code?: string;
   message?: string;
-  outcome?: string;
+  outcome?: "ok" | "invalid" | "failed" | "merged" | "unmerged";
   reason?: string;
   httpStatus?: number;
   id?: string;
@@ -409,12 +430,13 @@ type AccountTaskStreamPayload = Partial<BuildConversionResultDTO & AccountTaskPr
 };
 
 const decodeAccountTaskStreamPayload = createObjectDecoder<AccountTaskStreamPayload>("account task event", {
-  created: isOptional(isNumber), linked: isOptional(isNumber), skipped: isOptional(isNumber), failed: isOptional(isNumber),
+  created: isOptional(isNumber), linked: isOptional(isNumber), skipped: isOptional(isNumber), failed: isOptional(isNumber), merged: isOptional(isNumber), unmerged: isOptional(isNumber),
   synced: isOptional(isNumber), syncFailed: isOptional(isNumber), completed: isOptional(isNumber), total: isOptional(isNumber),
-  phase: isOptional(isOneOf("importing", "converting", "syncing")), updated: isOptional(isNumber), succeeded: isOptional(isNumber),
+  phase: isOptional(isOneOf("importing", "converting", "syncing", "checking")), updated: isOptional(isNumber), succeeded: isOptional(isNumber),
+  mergedIds: isOptional(isArrayOf(isString)), unmergedIds: isOptional(isArrayOf(isString)),
   code: isOptional(isString), message: isOptional(isString),
   id: isOptional(isString), name: isOptional(isString), email: isOptional(isString),
-  outcome: isOptional(isOneOf("ok", "invalid", "failed")), reason: isOptional(isString), httpStatus: isOptional(isNumber),
+  outcome: isOptional(isOneOf("ok", "invalid", "failed", "merged", "unmerged")), reason: isOptional(isString), httpStatus: isOptional(isNumber),
 });
 
 function hasNumericResult(value: AccountTaskStreamPayload, fields: string[]): boolean {
@@ -444,7 +466,7 @@ async function runAccountTask<T>(path: string, body: BodyInit | object | undefin
       signal: options.signal,
     }, decodeAccountTaskStreamPayload, ({ event, data }) => {
       if (event === "progress" && typeof data.completed === "number" && typeof data.total === "number") {
-        const phase = data.phase === "importing" || data.phase === "converting" || data.phase === "syncing" ? data.phase : undefined;
+        const phase = data.phase === "importing" || data.phase === "converting" || data.phase === "syncing" || data.phase === "checking" ? data.phase : undefined;
         progress.report({ completed: data.completed, total: data.total, phase });
         return;
       }
@@ -470,6 +492,49 @@ async function runAccountTask<T>(path: string, body: BodyInit | object | undefin
 export function refreshDashboardQuotas(provider: AccountProvider, ids?: string[], onProgress?: (value: AccountTaskProgressDTO) => void, signal?: AbortSignal): Promise<AccountBatchResultDTO> {
   const input = ids ? { provider, ids } : { provider, all: true };
   return runAccountTask("/api/admin/v1/accounts/dashboard/refresh-quotas", input, ["succeeded", "failed"], { onProgress, signal });
+}
+
+export type CursorMergeCheckInput =
+  | { all: true; ids?: never }
+  | { all?: false; ids: string[] };
+
+export async function checkCursorMergeAccounts(input: CursorMergeCheckInput, handlers: CursorMergeCheckHandlers = {}, signal?: AbortSignal): Promise<CursorMergeCheckResultDTO> {
+  let result: CursorMergeCheckResultDTO | undefined;
+  const progress = createAccountTaskProgressController({ onProgress: handlers.onProgress });
+  try {
+    await apiEventStream("/api/admin/v1/accounts/web/check-cursor-merge", {
+      method: "POST",
+      headers: { Accept: "text/event-stream" },
+      body: input.all ? { all: true } : { ids: input.ids },
+      signal,
+    }, decodeAccountTaskStreamPayload, ({ event, data }) => {
+      if (event === "progress" && typeof data.completed === "number" && typeof data.total === "number") {
+        progress.report({ completed: data.completed, total: data.total, phase: data.phase === "checking" ? "checking" : undefined });
+        return;
+      }
+      if (event === "item" && typeof data.id === "string" && typeof data.name === "string" &&
+        (data.outcome === "merged" || data.outcome === "unmerged" || data.outcome === "failed")) {
+        handlers.onItem?.({ id: data.id, name: data.name, email: data.email, outcome: data.outcome, reason: data.reason });
+        return;
+      }
+      if (event === "complete" && hasNumericResult(data, ["merged", "unmerged", "failed"]) &&
+        Array.isArray(data.mergedIds) && data.mergedIds.every((value) => typeof value === "string") &&
+        Array.isArray(data.unmergedIds) && data.unmergedIds.every((value) => typeof value === "string")) {
+        result = data as CursorMergeCheckResultDTO;
+        return;
+      }
+      if (event === "error") {
+        const code = data.code ?? "cursorMergeCheckFailed";
+        throw new ApiError(502, code, i18n.exists(`apiErrors.${code}`) ? i18n.t(`apiErrors.${code}`) : (data.message ?? i18n.t("apiErrors.requestFailed")));
+      }
+    });
+  } finally {
+    progress.dispose();
+  }
+  if (!result) {
+    throw new ApiError(502, "invalidResponse", i18n.t("apiErrors.invalidResponse"));
+  }
+  return result;
 }
 
 export type DetectBuildAccountsInput =

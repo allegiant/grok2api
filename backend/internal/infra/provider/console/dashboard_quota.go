@@ -59,6 +59,39 @@ func (a *Adapter) ReadDashboardQuota(ctx context.Context, credential account.Cre
 	return quota, a.dashboardQuotaError(lease, err)
 }
 
+// ReadCursorMergeStatus performs the non-mutating session check used by the
+// migration assistant. Unlike ReadDashboardQuota it does not require the
+// account to already be merged, so an old Web SSO can be classified as pending.
+func (a *Adapter) ReadCursorMergeStatus(ctx context.Context, credential account.Credential) (provider.CursorMergeStatus, error) {
+	if credential.AuthType != account.AuthTypeSSO || (credential.Provider != account.ProviderWeb && credential.Provider != account.ProviderConsole) {
+		return provider.CursorMergeStatus{}, provider.ErrUnauthorized
+	}
+	sso, err := a.cipher.Decrypt(credential.EncryptedAccessToken)
+	if err != nil || strings.TrimSpace(sso) == "" {
+		return provider.CursorMergeStatus{}, provider.ErrUnauthorized
+	}
+	ctx, cancel := context.WithTimeout(ctx, consoleQuotaTimeout)
+	defer cancel()
+	scope := egressdomain.ScopeWeb
+	if credential.Provider == account.ProviderConsole {
+		scope = egressdomain.ScopeConsole
+	}
+	lease, err := a.egress.AcquireCredential(ctx, scope, credential)
+	if err != nil {
+		return provider.CursorMergeStatus{}, err
+	}
+	defer lease.Release()
+	if remaining := a.breaker.blocked(lease.NodeID); remaining > 0 {
+		return provider.CursorMergeStatus{}, &egressBlockedError{retryAfter: remaining}
+	}
+	merged, known, err := a.fetchCursorMerged(ctx, sso, lease)
+	if err != nil {
+		return provider.CursorMergeStatus{}, a.dashboardQuotaError(lease, err)
+	}
+	a.breaker.reset(lease.NodeID)
+	return provider.CursorMergeStatus{Merged: merged, Known: known}, nil
+}
+
 func (a *Adapter) dashboardQuotaError(lease *infraegress.Lease, err error) error {
 	if errors.Is(err, errCloudflareRejected) {
 		delay, _ := a.breaker.trip(lease.NodeID)
@@ -139,3 +172,4 @@ func parseDashboardQuota(data []byte, planName string, now time.Time) (account.D
 }
 
 var _ provider.DashboardQuotaAdapter = (*Adapter)(nil)
+var _ provider.CursorMergeStatusAdapter = (*Adapter)(nil)

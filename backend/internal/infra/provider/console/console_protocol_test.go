@@ -482,6 +482,22 @@ func TestSyncQuotaClampsOverspentBudget(t *testing.T) {
 	}
 }
 
+func TestReadCursorMergeStatusClassifiesUpstreamState(t *testing.T) {
+	stub := &dashboardStub{t: t, cursorMerged: `,"cursorMerged":true`}
+	adapter, _, closeServer := newDashboardTestAdapter(t, stub)
+	defer closeServer()
+	_, credential := newConsoleTestAdapter(t, "http://unused")
+	status, err := adapter.ReadCursorMergeStatus(context.Background(), credential)
+	if err != nil || !status.Known || !status.Merged {
+		t.Fatalf("merged status = %+v, err = %v", status, err)
+	}
+	stub.cursorMerged = ""
+	status, err = adapter.ReadCursorMergeStatus(context.Background(), credential)
+	if err != nil || status.Known || status.Merged {
+		t.Fatalf("missing status = %+v, err = %v", status, err)
+	}
+}
+
 func TestSyncQuotaUnlinkedAccountIsUnauthorized(t *testing.T) {
 	stub := &dashboardStub{t: t, unlinked: true, cursorMerged: `,"cursorMerged":false`}
 	adapter, _, closeServer := newDashboardTestAdapter(t, stub)
