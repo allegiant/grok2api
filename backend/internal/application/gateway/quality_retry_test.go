@@ -2150,7 +2150,7 @@ func TestLateShortTextOnlyRetriesOnceWithoutAccountPenalty(t *testing.T) {
 	}
 }
 
-func TestMultiTurnMissingReasoningRespectsMaxAttemptsWithoutCooling(t *testing.T) {
+func TestMultiTurnMissingReasoningCoolsDegradedAccounts(t *testing.T) {
 	bad := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "xhigh", body: sse(
 		`data: {"type":"response.output_text.delta","delta":"short continuation"}`,
 		`data: {"type":"response.completed","response":{"usage":{"output_tokens":42,"output_tokens_details":{"reasoning_tokens":0}}}}`,
@@ -2177,8 +2177,8 @@ func TestMultiTurnMissingReasoningRespectsMaxAttemptsWithoutCooling(t *testing.T
 		if getErr != nil {
 			t.Fatal(getErr)
 		}
-		if credential.CooldownUntil != nil || !credential.Enabled || credential.LastError == lastErrorMissingThinking {
-			t.Fatalf("continuation failure must not cool account %d: %+v", id, credential)
+		if credential.Enabled || credential.CooldownUntil != nil || credential.LastError != lastErrorMissingThinkingDisabled {
+			t.Fatalf("confirmed continuation failure must disable account %d: %+v", id, credential)
 		}
 	}
 }
@@ -2232,13 +2232,19 @@ func TestMultiTurnPureToolZeroReasoningRetriesBeforeDelivery(t *testing.T) {
 	if clears := fixture.adapter.ReasoningReplayClears(); len(clears) != 0 {
 		t.Fatalf("pure tool quality probe cleared reasoning replay: %v", clears)
 	}
-	for _, id := range attempts {
+	for index, id := range attempts {
 		credential, getErr := fixture.accounts.Get(t.Context(), id)
 		if getErr != nil {
 			t.Fatal(getErr)
 		}
-		if credential.CooldownUntil != nil || !credential.Enabled || credential.LastError == lastErrorMissingThinking {
-			t.Fatalf("pure continuation tool probe must not cool account %d: %+v", id, credential)
+		if index == 0 {
+			if credential.Enabled || credential.CooldownUntil != nil || credential.LastError != lastErrorMissingThinkingDisabled {
+				t.Fatalf("zero-reasoning tool account must be disabled %d: %+v", id, credential)
+			}
+			continue
+		}
+		if !credential.Enabled || credential.CooldownUntil != nil || credential.LastError == lastErrorMissingThinking {
+			t.Fatalf("reasoned replacement account was penalized %d: %+v", id, credential)
 		}
 	}
 }
@@ -2593,8 +2599,15 @@ func TestZeroReasoningClientToolChecksEveryReasoningEffort(t *testing.T) {
 				t.Fatalf("single-account tool quality decision retried unexpectedly: attempts=%v", f.adapter.Attempts())
 			}
 			stored, getErr := f.accounts.Get(t.Context(), f.credentials[0].ID)
-			if getErr != nil || !stored.Enabled || stored.CooldownUntil != nil {
-				t.Fatalf("tool quality decision must not penalize account: enabled=%v cooldown=%v err=%v", stored.Enabled, stored.CooldownUntil, getErr)
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			if tc.wantReject {
+				if !stored.Enabled || stored.CooldownUntil == nil || stored.LastError != lastErrorMissingThinking {
+					t.Fatalf("tool quality decision must cool account: enabled=%v cooldown=%v last_error=%q", stored.Enabled, stored.CooldownUntil, stored.LastError)
+				}
+			} else if !stored.Enabled || stored.CooldownUntil != nil || stored.LastError != "" {
+				t.Fatalf("reasoning-disabled or hosted tool must not be penalized: enabled=%v cooldown=%v last_error=%q", stored.Enabled, stored.CooldownUntil, stored.LastError)
 			}
 		})
 	}

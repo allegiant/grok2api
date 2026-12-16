@@ -1736,15 +1736,14 @@ attemptLoop:
 				multiTurnReasoningFailure := isMultiTurnContinuation && verdict == QualityWithhold &&
 					(observation.rule == "missing_reasoning" || observation.rule == qualityZeroReasoningToolRule)
 				if toolReasoningFailure || multiTurnReasoningFailure {
-					// A stateless continuation may lose its opaque reasoning proof. Honor
-					// the configured retry budget, but never cool accounts merely because
-					// that ambiguous reconstruction failed. A pure tool call is checked
-					// before delivery so its possibly bad decision cannot contaminate the
-					// next client turn. Exhaustion remains fail-closed for both cases.
+					// A stateless continuation still uses the configured retry budget,
+					// but confirmed missing reasoning is an account-quality failure and
+					// is penalized below. A pure tool call is checked before delivery so
+					// its possibly bad decision cannot contaminate the next client turn.
 					exhaustion = qualityRetryFailClosed
 				}
 				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, exhaustion)
-				if verdict == QualityWithhold && observation.penalizesAccount() && !toolReasoningFailure && !multiTurnReasoningFailure {
+				if verdict == QualityWithhold && observation.penalizesAccount() {
 					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
 				} else if verdict == QualityWithhold && observation.rule == "observation_timeout" {
 					s.pauseAfterObservationTimeout(ctx, input.RequestID, credential)
