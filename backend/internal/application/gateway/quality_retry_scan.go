@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,7 +41,7 @@ type qualityScanState struct {
 	nonTextOutput                   bool // Non-text evidence other than a client tool call or its arguments.
 	clientToolOutput                bool
 	completedClientTool             bool
-	checkZeroReasoningTool          bool
+	reasoningExpected               bool
 	localShell                      bool
 	pending                         []byte
 	hasReasoningDelta               bool
@@ -247,29 +246,29 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		flushMS = s.lastVisibleAt.Sub(s.firstVisibleAt).Milliseconds()
 	}
 	return QualityStreamSignals{
-		HasThinking:            hasThinking,
-		HasReasoningDelta:      s.hasReasoningDelta,
-		HasReasoningSnapshot:   s.hasReasoningSnapshot,
-		ReasoningStarted:       s.reasoningStarted || hasThinking,
-		VisibleTokens:          visible,
-		ReportedTextTokens:     reportedText,
-		CheckPlainText:         checkPlainText,
-		LatePlainText:          checkPlainText && s.hasVisibleText && !s.firstVisibleAt.Before(s.textDeadline),
-		MatchesPreviousReply:   checkPlainText && s.replyMatch.matches(s.terminal),
-		ExplicitZeroReasoning:  s.finalZeroReasoningOutput != nil,
-		CheckZeroReasoningTool: s.checkZeroReasoningTool && s.clientToolOutput && !s.nonTextOutput && (!s.completed || s.completedClientTool),
-		ReasoningEffort:        s.reasoningEffort,
-		ReasoningTokens:        reasoningTokens,
-		OutputTokens:           output,
-		EncryptedBytes:         s.encryptedBytes,
-		EncryptedFloor:         floor,
-		UsageReported:          s.usage.Reported,
-		VisibleFlushMS:         flushMS,
-		Terminal:               s.terminal,
-		Completed:              s.completed,
-		ToolCall:               s.toolCall,
-		OtherOutput:            s.otherOutput,
-		HoldExpired:            s.holdExpired,
+		HasThinking:           hasThinking,
+		HasReasoningDelta:     s.hasReasoningDelta,
+		HasReasoningSnapshot:  s.hasReasoningSnapshot,
+		ReasoningStarted:      s.reasoningStarted || hasThinking,
+		VisibleTokens:         visible,
+		ReportedTextTokens:    reportedText,
+		CheckPlainText:        checkPlainText,
+		LatePlainText:         checkPlainText && s.hasVisibleText && !s.firstVisibleAt.Before(s.textDeadline),
+		MatchesPreviousReply:  checkPlainText && s.replyMatch.matches(s.terminal),
+		ExplicitZeroReasoning: s.finalZeroReasoningOutput != nil,
+		ReasoningExpected:     s.reasoningExpected && s.clientToolOutput && !s.nonTextOutput && (!s.completed || s.completedClientTool),
+		ReasoningEffort:       s.reasoningEffort,
+		ReasoningTokens:       reasoningTokens,
+		OutputTokens:          output,
+		EncryptedBytes:        s.encryptedBytes,
+		EncryptedFloor:        floor,
+		UsageReported:         s.usage.Reported,
+		VisibleFlushMS:        flushMS,
+		Terminal:              s.terminal,
+		Completed:             s.completed,
+		ToolCall:              s.toolCall,
+		OtherOutput:           s.otherOutput,
+		HoldExpired:           s.holdExpired,
 	}
 }
 
@@ -896,11 +895,9 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 	if state.reasoningEffort == "" || state.reasoningEffort == "auto" {
 		state.reasoningEffort = state.defaultReasoningEffort
 	}
-	state.checkZeroReasoningTool = slices.ContainsFunc(cfg.ZeroReasoningToolEfforts, func(effort string) bool {
-		return strings.EqualFold(strings.TrimSpace(effort), state.reasoningEffort)
-	})
 	holdTimeout := cfg.HoldTimeout
 	expectsReasoning := state.reasoningEffort == "fixed" || (state.reasoningEffort != modeldomain.ReasoningEffortNone && modeldomain.IsKnownReasoningEffort(state.reasoningEffort))
+	state.reasoningExpected = expectsReasoning
 	if state.protocol == qualityProtocolResponses && expectsReasoning {
 		state.textDeadline = upstreamStartedAt.Add(cfg.HoldTimeout)
 		holdTimeout = time.Until(state.textDeadline)
@@ -922,7 +919,7 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 			return
 		}
 		sig := state.signals()
-		guardedTool := state.checkZeroReasoningTool && state.clientToolOutput
+		guardedTool := state.reasoningExpected && state.clientToolOutput
 		if !sig.HasThinking && !sig.HasReasoningDelta && !sig.HasReasoningSnapshot && sig.ReasoningTokens == 0 && !state.nonTextOutput && !state.otherOutput && (!state.clientToolOutput || guardedTool) {
 			return
 		}
@@ -930,9 +927,9 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 		switchTimer = nil
 		switchFired = nil
 	}
-	// Arm once plain text passes the floor, or a guarded client tool starts,
-	// while the stream still has no reasoning evidence. Replies that are still
-	// short, and tools outside the configured efforts, stay untimed.
+	// Arm once plain text passes the floor, or a client tool starts at an active
+	// reasoning effort, while the stream still has no reasoning evidence. Replies
+	// that are still short, and reasoning-disabled tools, stay untimed.
 	armDegradedSwitch := func() {
 		if switchTimer != nil || state.nonTextOutput || state.otherOutput {
 			return
@@ -941,7 +938,7 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 		if sig.HasThinking || sig.HasReasoningDelta || sig.HasReasoningSnapshot || sig.ReasoningTokens > 0 {
 			return
 		}
-		guardedTool := state.checkZeroReasoningTool && state.clientToolOutput
+		guardedTool := state.reasoningExpected && state.clientToolOutput
 		if !guardedTool && (state.clientToolOutput || sig.VisibleTokens < cfg.MinOutputTokens) {
 			return
 		}
@@ -1017,7 +1014,7 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 			default:
 			}
 			sig = state.signals()
-			guardedTool := state.checkZeroReasoningTool && state.clientToolOutput && !state.nonTextOutput && !state.otherOutput
+			guardedTool := state.reasoningExpected && state.clientToolOutput && !state.nonTextOutput && !state.otherOutput
 			if sig.HasThinking || sig.HasReasoningDelta || sig.HasReasoningSnapshot || sig.ReasoningTokens > 0 || state.nonTextOutput || state.otherOutput || (state.clientToolOutput && !guardedTool) {
 				continue
 			}

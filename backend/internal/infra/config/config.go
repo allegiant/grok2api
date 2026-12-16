@@ -15,7 +15,6 @@ import (
 	"time"
 
 	clientkeydomain "github.com/chenyme/grok2api/backend/internal/domain/clientkey"
-	modeldomain "github.com/chenyme/grok2api/backend/internal/domain/model"
 	settingsdomain "github.com/chenyme/grok2api/backend/internal/domain/settings"
 	"github.com/chenyme/grok2api/backend/internal/pkg/signerurl"
 	"gopkg.in/yaml.v3"
@@ -295,13 +294,12 @@ type QualityGuardConfig struct {
 
 // QualityGuardRequestRetryConfig holds the in-process missing-thinking withhold policy.
 type QualityGuardRequestRetryConfig struct {
-	Enabled                  bool     `yaml:"enabled"`
-	MaxAttempts              int      `yaml:"maxAttempts"`
-	HoldTimeout              Duration `yaml:"holdTimeout"`
-	MinOutputTokens          int      `yaml:"minOutputTokens"`
-	LateTextMinOutputTokens  int      `yaml:"lateTextMinOutputTokens"`
-	ZeroReasoningToolEfforts []string `yaml:"zeroReasoningToolEfforts"`
-	OnExhausted              string   `yaml:"onExhausted"`
+	Enabled                 bool     `yaml:"enabled"`
+	MaxAttempts             int      `yaml:"maxAttempts"`
+	HoldTimeout             Duration `yaml:"holdTimeout"`
+	MinOutputTokens         int      `yaml:"minOutputTokens"`
+	LateTextMinOutputTokens int      `yaml:"lateTextMinOutputTokens"`
+	OnExhausted             string   `yaml:"onExhausted"`
 	// AutoDisable also enables request-path detection without changing Enabled.
 	AutoDisable     bool     `yaml:"autoDisable"`
 	AccountCooldown Duration `yaml:"accountCooldown"`
@@ -368,6 +366,48 @@ func (d Duration) String() string {
 	return value
 }
 
+func removeLegacyQualityRetryFields(data []byte) ([]byte, error) {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	var document yaml.Node
+	if err := decoder.Decode(&document); err != nil {
+		if errors.Is(err, io.EOF) {
+			return data, nil
+		}
+		return nil, err
+	}
+	var extra yaml.Node
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("配置文件只能包含一个 YAML 文档")
+	}
+	if document.Kind != yaml.DocumentNode || len(document.Content) == 0 {
+		return data, nil
+	}
+	root := document.Content[0]
+	removeNestedMappingKey(root, "qualityGuard", "requestRetry", "zeroReasoningToolEfforts")
+	return yaml.Marshal(&document)
+}
+
+func removeNestedMappingKey(node *yaml.Node, path ...string) {
+	if node == nil || node.Kind != yaml.MappingNode || len(path) == 0 {
+		return
+	}
+	for index := 0; index+1 < len(node.Content); index += 2 {
+		key, value := node.Content[index], node.Content[index+1]
+		if key.Value != path[0] {
+			continue
+		}
+		if len(path) == 1 {
+			node.Content = append(node.Content[:index], node.Content[index+2:]...)
+			return
+		}
+		removeNestedMappingKey(value, path[1:]...)
+		return
+	}
+}
+
 // Load 从 YAML 加载启动配置，并为非敏感运行参数补充代码默认值。
 func Load(path string) (Config, error) {
 	cfg := defaultConfig()
@@ -379,6 +419,10 @@ func Load(path string) (Config, error) {
 		}
 		if err == nil {
 			loadedFrom = path
+			data, err = removeLegacyQualityRetryFields(data)
+			if err != nil {
+				return Config{}, fmt.Errorf("解析配置文件: %w", err)
+			}
 			decoder := yaml.NewDecoder(bytes.NewReader(data))
 			decoder.KnownFields(true)
 			if err := decoder.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
@@ -820,11 +864,6 @@ func validateQualityGuardRequestRetry(value QualityGuardRequestRetryConfig) erro
 	if value.LateTextMinOutputTokens < 0 || value.LateTextMinOutputTokens > 256 {
 		return errors.New("qualityGuard.requestRetry.lateTextMinOutputTokens 必须在 1 到 256 之间，0 使用默认值")
 	}
-	for _, effort := range value.ZeroReasoningToolEfforts {
-		if !modeldomain.IsKnownReasoningEffort(effort) || strings.EqualFold(strings.TrimSpace(effort), modeldomain.ReasoningEffortNone) {
-			return fmt.Errorf("qualityGuard.requestRetry.zeroReasoningToolEfforts 包含无效的推理档位 %q", effort)
-		}
-	}
 	switch strings.TrimSpace(value.OnExhausted) {
 	case "", "fail_open", "fail_closed":
 	default:
@@ -976,8 +1015,7 @@ func defaultConfig() Config {
 			MinimumGenerationWindow: Duration(time.Second), RotationTimeout: Duration(45 * time.Second),
 			RequestRetry: QualityGuardRequestRetryConfig{
 				MaxAttempts: 6, HoldTimeout: Duration(30 * time.Second), MinOutputTokens: 8, LateTextMinOutputTokens: 4, OnExhausted: "fail_closed",
-				ZeroReasoningToolEfforts: modeldomain.ReasoningEffortsExceptNone(),
-				AccountCooldown:          Duration(12 * time.Hour), IdleAccountCooldown: Duration(15 * time.Minute),
+				AccountCooldown: Duration(12 * time.Hour), IdleAccountCooldown: Duration(15 * time.Minute),
 				MinEncryptedBytes: 256, EncryptedBytesPerReasoningToken: 4,
 			},
 		},

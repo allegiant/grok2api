@@ -2229,9 +2229,6 @@ func TestMultiTurnPureToolZeroReasoningRetriesBeforeDelivery(t *testing.T) {
 	if len(idempotencyIDs) != 2 || idempotencyIDs[0] == "" || idempotencyIDs[0] != idempotencyIDs[1] {
 		t.Fatalf("quality probe changed idempotency session: %v", idempotencyIDs)
 	}
-	if strip := fixture.adapter.StripOpaqueReasoning(); len(strip) != 2 || strip[0] || !strip[1] {
-		t.Fatalf("expected one opaque-reasoning fallback probe: %v", strip)
-	}
 	if clears := fixture.adapter.ReasoningReplayClears(); len(clears) != 0 {
 		t.Fatalf("pure tool quality probe cleared reasoning replay: %v", clears)
 	}
@@ -2543,19 +2540,21 @@ func TestXHighShortTextQualityRequest(t *testing.T) {
 	}
 }
 
-func TestConfiguredZeroReasoningClientToolRequest(t *testing.T) {
+func TestZeroReasoningClientToolChecksEveryReasoningEffort(t *testing.T) {
 	const local = `{"type":"shell","environment":{"type":"local"}}`
 	const hosted = `{"type":"shell","environment":{"type":"container_auto"}}`
 	const zeroTool = `data: {"type":"response.completed","response":{"output":[{"type":"shell_call","call_id":"unverified","status":"completed","action":{"commands":["pwd"]}}],"usage":{"input_tokens":222569,"input_tokens_details":{"cached_tokens":222528},"output_tokens":43,"output_tokens_details":{"reasoning_tokens":0}}}}`
 	for _, tc := range []struct {
 		name, effort, tool string
-		efforts            []string
 		wantReject         bool
 	}{
-		{name: "xhigh by default", effort: "xhigh", tool: local, wantReject: true},
-		{name: "high by default", effort: "high", tool: local, wantReject: true},
-		{name: "configured high", effort: "high", tool: local, efforts: []string{"high", "xhigh"}, wantReject: true},
-		{name: "explicit empty list", effort: "xhigh", tool: local, efforts: []string{}},
+		{name: "minimal", effort: "minimal", tool: local, wantReject: true},
+		{name: "low", effort: "low", tool: local, wantReject: true},
+		{name: "medium", effort: "medium", tool: local, wantReject: true},
+		{name: "high", effort: "high", tool: local, wantReject: true},
+		{name: "xhigh", effort: "xhigh", tool: local, wantReject: true},
+		{name: "max", effort: "max", tool: local, wantReject: true},
+		{name: "none disables reasoning check", effort: "none", tool: local},
 		{name: "hosted shell", effort: "xhigh", tool: hosted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2563,7 +2562,7 @@ func TestConfiguredZeroReasoningClientToolRequest(t *testing.T) {
 			f := newQualityAttemptFixture(t, response)
 			f.service.UpdateQualityRetry(QualityRetryRuntime{
 				Enabled: true, MaxAttempts: 2, OnExhausted: qualityRetryFailClosed,
-				MinOutputTokens: 8, ZeroReasoningToolEfforts: tc.efforts,
+				MinOutputTokens: 8,
 			})
 			var logs strings.Builder
 			f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))

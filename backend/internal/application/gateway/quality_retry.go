@@ -6,7 +6,6 @@ import (
 	"errors"
 	"math"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -53,15 +52,14 @@ var (
 // QualityRetryRuntime is the isolated request-path withhold/retry policy.
 // Zero Enabled leaves production behavior unchanged.
 type QualityRetryRuntime struct {
-	Enabled                  bool
-	MaxAttempts              int
-	HoldTimeout              time.Duration
-	MinOutputTokens          int64
-	LateTextMinOutputTokens  int64
-	ZeroReasoningToolEfforts []string
-	OnExhausted              string
-	AutoDisable              bool
-	AccountCooldown          time.Duration
+	Enabled                 bool
+	MaxAttempts             int
+	HoldTimeout             time.Duration
+	MinOutputTokens         int64
+	LateTextMinOutputTokens int64
+	OnExhausted             string
+	AutoDisable             bool
+	AccountCooldown         time.Duration
 	// IdleAccountCooldown is applied to truly empty upstream streams
 	// (idle timeout / empty peek). Missing-thinking still uses AccountCooldown.
 	IdleAccountCooldown             time.Duration
@@ -82,26 +80,26 @@ type QualityStreamSignals struct {
 	// ReasoningStarted is an empty reasoning item or the Chat SSE stub
 	// `: grok2api-reasoning-start`. That is not proof of thinking: 降智
 	// still emits the stub, then dumps visible tokens with usage 0.
-	ReasoningStarted       bool
-	VisibleTokens          int64
-	ReportedTextTokens     int64 // Final, explicitly zero-reasoning usage attributable to text on a reasoning request.
-	CheckPlainText         bool  // Native Responses text from a turn with an active reasoning effort.
-	LatePlainText          bool  // The first text arrived after the upstream attempt's observation window.
-	MatchesPreviousReply   bool  // A matching prefix while streaming, an exact match at completion.
-	ExplicitZeroReasoning  bool  // The completed Responses usage included reasoning_tokens: 0.
-	CheckZeroReasoningTool bool  // The selected effort requires reasoning evidence on this client tool turn.
-	ReasoningEffort        string
-	ReasoningTokens        int64
-	OutputTokens           int64
-	EncryptedBytes         int
-	EncryptedFloor         int64
-	UsageReported          bool
-	VisibleFlushMS         int64
-	Terminal               bool
-	Completed              bool // Explicit successful protocol completion, unlike a cutoff or bare EOF.
-	ToolCall               bool // A tool invocation observed in the response.
-	OtherOutput            bool // A non-text result, such as media or an explicit protocol error.
-	HoldExpired            bool
+	ReasoningStarted      bool
+	VisibleTokens         int64
+	ReportedTextTokens    int64 // Final, explicitly zero-reasoning usage attributable to text on a reasoning request.
+	CheckPlainText        bool  // Native Responses text from a turn with an active reasoning effort.
+	LatePlainText         bool  // The first text arrived after the upstream attempt's observation window.
+	MatchesPreviousReply  bool  // A matching prefix while streaming, an exact match at completion.
+	ExplicitZeroReasoning bool  // The completed Responses usage included reasoning_tokens: 0.
+	ReasoningExpected     bool  // The selected effort requires reasoning evidence on this client tool turn.
+	ReasoningEffort       string
+	ReasoningTokens       int64
+	OutputTokens          int64
+	EncryptedBytes        int
+	EncryptedFloor        int64
+	UsageReported         bool
+	VisibleFlushMS        int64
+	Terminal              bool
+	Completed             bool // Explicit successful protocol completion, unlike a cutoff or bare EOF.
+	ToolCall              bool // A tool invocation observed in the response.
+	OtherOutput           bool // A non-text result, such as media or an explicit protocol error.
+	HoldExpired           bool
 }
 
 // QualityVerdict is the hold decision for one upstream stream.
@@ -136,9 +134,6 @@ func normalizeQualityRetry(cfg QualityRetryRuntime) QualityRetryRuntime {
 	if cfg.LateTextMinOutputTokens <= 0 {
 		cfg.LateTextMinOutputTokens = defaultLateTextMinOutput
 	}
-	if cfg.ZeroReasoningToolEfforts == nil {
-		cfg.ZeroReasoningToolEfforts = modeldomain.ReasoningEffortsExceptNone()
-	}
 	if cfg.AccountCooldown <= 0 {
 		cfg.AccountCooldown = defaultMissingThinkingCooldown
 	}
@@ -166,7 +161,6 @@ func normalizeQualityRetry(cfg QualityRetryRuntime) QualityRetryRuntime {
 
 func (s *Service) UpdateQualityRetry(cfg QualityRetryRuntime) {
 	normalized := normalizeQualityRetry(cfg)
-	normalized.ZeroReasoningToolEfforts = slices.Clone(normalized.ZeroReasoningToolEfforts)
 	s.qualityRetry.Store(&normalized)
 	if s.selector != nil {
 		s.selector.SetThinkingRecovery(normalized.Enabled)
@@ -215,11 +209,11 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 	if minOutput <= 0 {
 		minOutput = defaultQualityMinOutput
 	}
-	// A pure client tool call is an intermediate control turn, but a configured
-	// zero-reasoning effort must be checked before it reaches the client.
+	// A pure client tool call is an intermediate control turn, but every active
+	// reasoning effort must be checked before it reaches the client.
 	// Once the client executes a bad call, its output becomes part of every later
 	// stateless continuation and the original quality failure cannot be undone.
-	if sig.CheckZeroReasoningTool && !sig.HasThinking && sig.ReasoningTokens == 0 && sig.VisibleTokens < minOutput {
+	if sig.ReasoningExpected && !sig.HasThinking && sig.ReasoningTokens == 0 && sig.VisibleTokens < minOutput {
 		if !sig.Terminal {
 			if sig.HoldExpired {
 				return QualityWithhold, "observation_timeout"
@@ -230,7 +224,7 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 			return QualityWithhold, qualityZeroReasoningToolRule
 		}
 	}
-	// A completed pure tool call without a configured zero-reasoning violation is
+	// A completed pure tool call without a zero-reasoning violation is
 	// still a valid intermediate control turn and must be delivered unchanged.
 	if sig.Completed && sig.ToolCall && sig.VisibleTokens == 0 {
 		return QualityDeliver, "tool_call"
