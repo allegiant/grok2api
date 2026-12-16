@@ -340,7 +340,8 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	// bridge is scoped to the client session, model, and physical plane only;
 	// encrypted reasoning is portable across accounts on that plane.
 	replayBaseBody := body
-	body, replayKey := a.applyReasoningReplay(ctx, request, replayBaseBody, base)
+	body, replayKey, replayDiagnostics := a.applyReasoningReplay(ctx, request, replayBaseBody, base)
+	a.logResponsesOutboundShape(request, request.Body, replayBaseBody, body, replayKey, replayDiagnostics, base)
 	call := a.doResponseRequest(ctx, request, accessToken, body, base)
 	if call.err != nil {
 		return nil, call.err
@@ -370,7 +371,8 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		} else {
 			fallbackBase := a.fallbackBaseURL()
 			if fallbackBase != "" && !strings.EqualFold(fallbackBase, base) {
-				fallbackBody, fallbackReplayKey := a.applyReasoningReplay(ctx, request, replayBaseBody, fallbackBase)
+				fallbackBody, fallbackReplayKey, fallbackReplayDiagnostics := a.applyReasoningReplay(ctx, request, replayBaseBody, fallbackBase)
+				a.logResponsesOutboundShape(request, request.Body, replayBaseBody, fallbackBody, fallbackReplayKey, fallbackReplayDiagnostics, fallbackBase)
 				fallbackCtx := infraegress.WithPhysicalCallStage(ctx, "plane_fallback")
 				fallbackCall := a.doResponseRequest(fallbackCtx, request, accessToken, fallbackBody, fallbackBase)
 				fallbackErr := fallbackCall.err
@@ -429,6 +431,9 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	}
 	if request.Streaming && isHTTPSuccess(resp.StatusCode) && resp.Body != nil {
 		resp.Body = wrapBuildSemanticIdle(resp.Body, a.config().StreamIdleTimeout)
+		if request.Operation == "" || request.Operation == conversation.OperationResponses || request.Operation == conversation.OperationCompaction {
+			resp.Body = wrapResponsesOutputShape(resp.Body, a.logger, request, resp.StatusCode)
+		}
 	}
 	modelCatalogChanged := a.modelCatalogChanged(request.Credential.ID, resp.Header.Get("x-models-etag"))
 	// Capture or clear reasoning replay in the upstream Responses shape before protocol conversion.
@@ -562,19 +567,20 @@ func (a *Adapter) shouldCaptureReplay(request provider.ResponseResourceRequest, 
 	return true
 }
 
-func (a *Adapter) applyReasoningReplay(ctx context.Context, request provider.ResponseResourceRequest, body []byte, base string) ([]byte, string) {
+func (a *Adapter) applyReasoningReplay(ctx context.Context, request provider.ResponseResourceRequest, body []byte, base string) ([]byte, string, reasoningreplay.ApplyDiagnostics) {
 	if a.replay == nil || !a.replay.Enabled() || request.Method != http.MethodPost {
-		return body, ""
+		return body, "", reasoningreplay.ApplyDiagnostics{Reason: "disabled"}
 	}
 	key := a.scopedReasoningReplayKey(request, base)
 	if key == "" {
-		return body, ""
+		return body, "", reasoningreplay.ApplyDiagnostics{Reason: "no_key"}
 	}
 	if isCompactPath(request.Path) {
 		// compact does not inject history, but a successful request still clears old replay in the same scope.
-		return body, key
+		return body, key, reasoningreplay.ApplyDiagnostics{Enabled: true, Reason: "compact"}
 	}
-	return a.replay.Apply(ctx, request.Model, key, body), key
+	updated, diagnostics := a.replay.ApplyWithDiagnostics(ctx, request.Model, key, body)
+	return updated, key, diagnostics
 }
 
 func (a *Adapter) scopedReasoningReplayKey(request provider.ResponseResourceRequest, base string) string {

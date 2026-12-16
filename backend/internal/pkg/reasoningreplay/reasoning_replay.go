@@ -60,35 +60,66 @@ func (r *ReasoningReplay) Enabled() bool {
 	return cfg != nil && cfg.Enabled
 }
 
+// ApplyDiagnostics describes only the replay structure; it never contains
+// reasoning ciphertext, prompts, tool arguments, or tool results.
+type ApplyDiagnostics struct {
+	Enabled       bool
+	CacheHit      bool
+	CachedItems   int
+	CachedGroups  int
+	InjectedItems int
+	Reason        string
+}
+
 // Apply 将缓存的上一轮 output items 注入 Responses body.input。
 func (r *ReasoningReplay) Apply(ctx context.Context, model, sessionKey string, body []byte) []byte {
+	updated, _ := r.ApplyWithDiagnostics(ctx, model, sessionKey, body)
+	return updated
+}
+
+// ApplyWithDiagnostics is the diagnostic form of Apply. The returned metadata
+// is intentionally limited to counts and fixed reason labels so callers can
+// log the outbound request shape without exposing replay contents.
+func (r *ReasoningReplay) ApplyWithDiagnostics(ctx context.Context, model, sessionKey string, body []byte) ([]byte, ApplyDiagnostics) {
+	diagnostics := ApplyDiagnostics{}
 	if r == nil || r.store == nil || strings.TrimSpace(sessionKey) == "" || strings.TrimSpace(model) == "" || len(body) == 0 {
-		return body
+		diagnostics.Reason = "unavailable"
+		return body, diagnostics
 	}
 	cfg := r.cfg.Load()
 	if cfg == nil || !cfg.Enabled {
-		return body
+		diagnostics.Reason = "disabled"
+		return body, diagnostics
 	}
+	diagnostics.Enabled = true
 	if previousResponseIDPresent(body) {
-		r.logger.Debug("reasoning_replay_miss", "reason", "previous_response_id", "model", model)
-		return body
+		diagnostics.Reason = "previous_response_id"
+		r.logger.Debug("reasoning_replay_miss", "reason", diagnostics.Reason, "model", model)
+		return body, diagnostics
 	}
 	items, ok, err := r.store.Get(ctx, model, sessionKey, r.now().UTC(), cfg.TTL)
 	if err != nil {
+		diagnostics.Reason = "store_error"
 		r.logger.Warn("reasoning_replay_get_failed", "model", model, "error", err)
-		return body
+		return body, diagnostics
 	}
 	if !ok || len(items) == 0 {
-		r.logger.Debug("reasoning_replay_miss", "reason", "not_found", "model", model)
-		return body
+		diagnostics.Reason = "not_found"
+		r.logger.Debug("reasoning_replay_miss", "reason", diagnostics.Reason, "model", model)
+		return body, diagnostics
 	}
+	diagnostics.CachedItems = len(items)
+	diagnostics.CachedGroups = len(splitReplayTurnGroups(items))
 	updated, injected, reason := applyReplayItemsToBody(body, items)
+	diagnostics.InjectedItems = injected
 	if injected == 0 {
-		r.logger.Debug("reasoning_replay_miss", "reason", reason, "model", model)
-		return body
+		diagnostics.Reason = reason
+		r.logger.Debug("reasoning_replay_miss", "reason", diagnostics.Reason, "model", model)
+		return body, diagnostics
 	}
+	diagnostics.CacheHit = true
 	r.logger.Debug("reasoning_replay_hit", "model", model, "injected", injected)
-	return updated
+	return updated, diagnostics
 }
 
 // StoreFromCompleted 从完整 Responses JSON 写入回放缓存。

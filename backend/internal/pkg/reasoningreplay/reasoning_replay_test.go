@@ -50,6 +50,18 @@ func TestNormalizeAndStoreRoundTrip(t *testing.T) {
 	}
 }
 
+func TestApplyWithDiagnosticsReportsReplayShape(t *testing.T) {
+	store := memory.NewReasoningReplayStore(100)
+	replay := New(store, Config{Enabled: true, TTL: time.Hour}, slog.Default())
+	enc := validEncrypted(7)
+	replay.StoreFromCompleted(context.Background(), "grok-4.7", "diagnostic-session", []byte(`{"output":[{"type":"reasoning","encrypted_content":"`+enc+`"},{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}]}`))
+	body := []byte(`{"model":"grok-4.7","input":[{"type":"message","role":"user","content":"next"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)
+	updated, diagnostics := replay.ApplyWithDiagnostics(context.Background(), "grok-4.7", "diagnostic-session", body)
+	if string(updated) == string(body) || !diagnostics.Enabled || !diagnostics.CacheHit || diagnostics.CachedItems != 2 || diagnostics.CachedGroups != 1 || diagnostics.InjectedItems != 2 || diagnostics.Reason != "" {
+		t.Fatalf("updated=%s diagnostics=%+v", updated, diagnostics)
+	}
+}
+
 func TestApplyInsertsReasoningBeforeMatchingAssistant(t *testing.T) {
 	store := memory.NewReasoningReplayStore(100)
 	replay := New(store, Config{Enabled: true, TTL: time.Hour}, slog.Default())

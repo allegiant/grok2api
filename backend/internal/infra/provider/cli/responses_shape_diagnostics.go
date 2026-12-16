@@ -1,0 +1,261 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
+	"github.com/chenyme/grok2api/backend/internal/pkg/reasoningreplay"
+)
+
+// responsesWireShape contains counts and type names only. It must never retain
+// request or response content because it is used by the outbound diagnostics.
+type responsesWireShape struct {
+	HasInput            bool
+	InputItems          int
+	ToolDeclarations    int
+	ReasoningItems      int
+	FunctionCalls       int
+	FunctionCallOutputs int
+	CustomToolCalls     int
+	CustomToolOutputs   int
+	MessageItems        int
+	OtherItems          int
+}
+
+func inspectResponsesInputShape(body []byte) responsesWireShape {
+	var payload struct {
+		Input []json.RawMessage `json:"input"`
+		Tools []json.RawMessage `json:"tools"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return responsesWireShape{}
+	}
+	shape := responsesWireShape{HasInput: payload.Input != nil, InputItems: len(payload.Input), ToolDeclarations: len(payload.Tools)}
+	for _, raw := range payload.Input {
+		var item struct {
+			Type string `json:"type"`
+			Role string `json:"role"`
+		}
+		if json.Unmarshal(raw, &item) != nil {
+			shape.OtherItems++
+			continue
+		}
+		typeName := strings.TrimSpace(item.Type)
+		if typeName == "" && strings.TrimSpace(item.Role) != "" {
+			typeName = "message"
+		}
+		switch typeName {
+		case "reasoning":
+			shape.ReasoningItems++
+		case "function_call", "local_shell_call", "shell_call", "apply_patch_call":
+			shape.FunctionCalls++
+		case "function_call_output", "local_shell_call_output", "shell_call_output", "apply_patch_call_output":
+			shape.FunctionCallOutputs++
+		case "custom_tool_call":
+			shape.CustomToolCalls++
+		case "custom_tool_call_output":
+			shape.CustomToolOutputs++
+		case "message":
+			shape.MessageItems++
+		default:
+			shape.OtherItems++
+		}
+	}
+	return shape
+}
+
+func (s responsesWireShape) inputTypesPresent() bool {
+	return s.HasInput || s.InputItems > 0
+}
+
+func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceRequest, rawBody, normalizedBody, outboundBody []byte, replayKey string, replayDiagnostics reasoningreplay.ApplyDiagnostics, base string) {
+	if a == nil || a.logger == nil {
+		return
+	}
+	raw := inspectResponsesInputShape(rawBody)
+	normalized := inspectResponsesInputShape(normalizedBody)
+	outbound := inspectResponsesInputShape(outboundBody)
+	if !raw.inputTypesPresent() && !normalized.inputTypesPresent() && !outbound.inputTypesPresent() {
+		return
+	}
+	plane := "build"
+	if fallback := a.fallbackBaseURL(); fallback != "" && strings.EqualFold(strings.TrimRight(base, "/"), fallback) {
+		plane = "xai"
+	}
+	a.logger.Info("responses_outbound_shape",
+		"request_id", request.RequestID,
+		"model", request.Model,
+		"operation", request.Operation,
+		"plane", plane,
+		"account_id", request.Credential.ID,
+		"stream", request.Streaming,
+		"raw_input_items", raw.InputItems,
+		"normalized_input_items", normalized.InputItems,
+		"outbound_input_items", outbound.InputItems,
+		"outbound_tool_declarations", outbound.ToolDeclarations,
+		"outbound_reasoning_items", outbound.ReasoningItems,
+		"outbound_function_calls", outbound.FunctionCalls,
+		"outbound_function_call_outputs", outbound.FunctionCallOutputs,
+		"outbound_custom_tool_calls", outbound.CustomToolCalls,
+		"outbound_custom_tool_outputs", outbound.CustomToolOutputs,
+		"outbound_message_items", outbound.MessageItems,
+		"outbound_other_items", outbound.OtherItems,
+		"replay_key_present", strings.TrimSpace(replayKey) != "",
+		"replay_enabled", replayDiagnostics.Enabled,
+		"replay_cache_hit", replayDiagnostics.CacheHit,
+		"replay_groups_cached", replayDiagnostics.CachedGroups,
+		"replay_items_cached", replayDiagnostics.CachedItems,
+		"replay_items_injected", replayDiagnostics.InjectedItems,
+		"replay_reason", replayDiagnostics.Reason,
+	)
+}
+
+type responsesOutputShapeTracker struct {
+	inner       io.ReadCloser
+	logger      *slog.Logger
+	request     provider.ResponseResourceRequest
+	statusCode  int
+	pending     []byte
+	types       map[string]int
+	sawDone     bool
+	sawTerminal bool
+	logged      bool
+}
+
+func wrapResponsesOutputShape(body io.ReadCloser, logger *slog.Logger, request provider.ResponseResourceRequest, statusCode int) io.ReadCloser {
+	if body == nil || logger == nil {
+		return body
+	}
+	return &responsesOutputShapeTracker{
+		inner: body, logger: logger, request: request, statusCode: statusCode,
+		types: make(map[string]int),
+	}
+}
+
+func (t *responsesOutputShapeTracker) Read(p []byte) (int, error) {
+	n, err := t.inner.Read(p)
+	if n > 0 {
+		t.observe(p[:n])
+	}
+	if err == io.EOF {
+		t.log(false)
+	} else if err != nil {
+		t.log(true)
+	}
+	return n, err
+}
+
+func (t *responsesOutputShapeTracker) Close() error {
+	if !t.logged {
+		t.log(true)
+	}
+	return t.inner.Close()
+}
+
+func (t *responsesOutputShapeTracker) observe(data []byte) {
+	t.pending = append(t.pending, data...)
+	if len(t.pending) > 1<<20 {
+		// A malformed or unusually large line is not worth retaining. The
+		// response body itself continues through the underlying reader.
+		t.pending = nil
+		return
+	}
+	for {
+		index := bytes.IndexByte(t.pending, '\n')
+		if index < 0 {
+			return
+		}
+		line := bytes.TrimSpace(t.pending[:index])
+		t.pending = t.pending[index+1:]
+		if len(line) == 0 || !bytes.HasPrefix(line, []byte("data:")) {
+			continue
+		}
+		payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+		if bytes.Equal(payload, []byte("[DONE]")) {
+			t.sawDone = true
+			continue
+		}
+		var event struct {
+			Type string `json:"type"`
+			Item struct {
+				Type string `json:"type"`
+			} `json:"item"`
+			Response struct {
+				Output []struct {
+					Type string `json:"type"`
+				} `json:"output"`
+			} `json:"response"`
+			Output []struct {
+				Type string `json:"type"`
+			} `json:"output"`
+		}
+		if json.Unmarshal(payload, &event) != nil {
+			continue
+		}
+		switch strings.TrimSpace(event.Type) {
+		case "response.output_item.done":
+			t.note(event.Item.Type)
+		case "response.completed", "response.done":
+			t.sawTerminal = true
+			if len(event.Response.Output) > 0 && len(t.types) == 0 {
+				for _, item := range event.Response.Output {
+					t.note(item.Type)
+				}
+			}
+		case "":
+			if len(event.Output) > 0 && len(t.types) == 0 {
+				for _, item := range event.Output {
+					t.note(item.Type)
+				}
+			}
+		}
+	}
+}
+
+func (t *responsesOutputShapeTracker) note(typeName string) {
+	typeName = strings.TrimSpace(typeName)
+	if typeName == "" {
+		typeName = "unknown"
+	}
+	t.types[typeName]++
+}
+
+func (t *responsesOutputShapeTracker) log(incomplete bool) {
+	if t == nil || t.logged {
+		return
+	}
+	t.logged = true
+	typeNames := make([]string, 0, len(t.types))
+	for typeName := range t.types {
+		typeNames = append(typeNames, typeName)
+	}
+	sort.Strings(typeNames)
+	formatted := make([]string, 0, len(typeNames))
+	for _, typeName := range typeNames {
+		formatted = append(formatted, typeName+"="+strconv.Itoa(t.types[typeName]))
+	}
+	outputItemCount := 0
+	for _, count := range t.types {
+		outputItemCount += count
+	}
+	t.logger.Info("responses_output_shape",
+		"request_id", t.request.RequestID,
+		"model", t.request.Model,
+		"operation", t.request.Operation,
+		"account_id", t.request.Credential.ID,
+		"status_code", t.statusCode,
+		"stream_complete", !incomplete && (t.sawDone || t.sawTerminal),
+		"output_item_types", strings.Join(formatted, ","),
+		"output_item_count", outputItemCount,
+		"output_reasoning_items", t.types["reasoning"],
+		"output_function_calls", t.types["function_call"],
+		"output_custom_tool_calls", t.types["custom_tool_call"],
+		"output_message_items", t.types["message"],
+	)
+}

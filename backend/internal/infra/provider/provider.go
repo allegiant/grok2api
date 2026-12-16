@@ -351,6 +351,9 @@ func normalizeCredentialRefreshErrorCode(code string) string {
 
 // ResponseResourceRequest describes a common upstream request to a Responses resource endpoint.
 type ResponseResourceRequest struct {
+	// RequestID is a sanitized gateway correlation ID used only for diagnostics.
+	// It must never be copied into an upstream request header or body.
+	RequestID  string
 	Credential account.Credential
 	// ForcedEgressNodeID is set only by administrator quality probes. It lets a
 	// healthy credential test a quarantined node without changing its binding.
