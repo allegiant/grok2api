@@ -2200,7 +2200,7 @@ func TestMultiTurnPureToolZeroReasoningRetriesBeforeDelivery(t *testing.T) {
 		Enabled: true, AutoDisable: true, MaxAttempts: 2, MinOutputTokens: 8,
 		OnExhausted: qualityRetryFailClosed, HoldTimeout: time.Second,
 	})
-	body := []byte(`{"model":"grok-4.7","stream":true,"reasoning":{"effort":"xhigh"},"input":[{"type":"message","role":"user","content":"continue"},{"type":"function_call","call_id":"call_1","name":"bash","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)
+	body := []byte(`{"model":"grok-4.7","stream":true,"reasoning":{"effort":"xhigh"},"input":[{"type":"message","role":"user","content":"continue"},{"type":"reasoning","summary":[{"type":"summary_text","text":"prior plan"}],"encrypted_content":"opaque-reasoning"},{"type":"function_call","call_id":"call_1","name":"bash","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)
 	result, err := fixture.service.CreateResponse(t.Context(), Input{
 		RequestID: "multi-turn-zero-reasoning-tool", ClientKey: fixture.key, PublicModel: "grok-4.7", Streaming: true,
 		PromptCacheKey: "continuation-session", Body: body,
@@ -2228,6 +2228,9 @@ func TestMultiTurnPureToolZeroReasoningRetriesBeforeDelivery(t *testing.T) {
 	idempotencyIDs := fixture.adapter.IdempotencyIDs()
 	if len(idempotencyIDs) != 2 || idempotencyIDs[0] == "" || idempotencyIDs[0] != idempotencyIDs[1] {
 		t.Fatalf("quality probe changed idempotency session: %v", idempotencyIDs)
+	}
+	if strip := fixture.adapter.StripOpaqueReasoning(); len(strip) != 2 || strip[0] || !strip[1] {
+		t.Fatalf("expected one opaque-reasoning fallback probe: %v", strip)
 	}
 	if clears := fixture.adapter.ReasoningReplayClears(); len(clears) != 0 {
 		t.Fatalf("pure tool quality probe cleared reasoning replay: %v", clears)

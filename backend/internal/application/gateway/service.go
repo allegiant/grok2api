@@ -1058,11 +1058,13 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	normalizedMetadata := &provider.NormalizedRequestMetadata{}
 	responseStartedAt := startedAt
 	transientRetry := 0
-	forwardResponse := func(lease *accountLease, credential accountdomain.Credential, billing *accountdomain.Billing) (*provider.Response, error) {
+	stripOpaqueReasoningForNextAttempt := false
+	opaqueReasoningFallbackUsed := false
+	forwardResponse := func(lease *accountLease, credential accountdomain.Credential, billing *accountdomain.Billing, stripOpaqueReasoning bool) (*provider.Response, error) {
 		started := time.Now()
 		responseStartedAt = started
 		lease.markSelectorUpstreamStarted()
-		response, err := adapter.ForwardResponse(physicalCallCtx, provider.ResponseResourceRequest{RequestID: input.RequestID, Credential: credential, ForcedEgressNodeID: input.ForcedEgressNodeID, Billing: billing, Method: http.MethodPost, Path: path, Model: route.UpstreamModel, PromptCacheKey: input.PromptCacheKey, ReasoningReplayKey: reasoningReplayKey, AllowClientToolCacheRoute: input.AllowClientToolCacheRoute, GrokTurnIndex: input.GrokTurnIndex, TransientRetry: transientRetry, IdempotencyID: idempotencyID, Body: input.Body, Streaming: input.Streaming, NormalizeBody: true, Operation: string(operation), NormalizedMetadata: normalizedMetadata})
+		response, err := adapter.ForwardResponse(physicalCallCtx, provider.ResponseResourceRequest{RequestID: input.RequestID, Credential: credential, ForcedEgressNodeID: input.ForcedEgressNodeID, Billing: billing, Method: http.MethodPost, Path: path, Model: route.UpstreamModel, PromptCacheKey: input.PromptCacheKey, ReasoningReplayKey: reasoningReplayKey, StripOpaqueReasoning: stripOpaqueReasoning, AllowClientToolCacheRoute: input.AllowClientToolCacheRoute, GrokTurnIndex: input.GrokTurnIndex, TransientRetry: transientRetry, IdempotencyID: idempotencyID, Body: input.Body, Streaming: input.Streaming, NormalizeBody: true, Operation: string(operation), NormalizedMetadata: normalizedMetadata})
 		auditBase.ReasoningEffort = normalizedMetadata.ReasoningEffort
 		statusCode := 0
 		if response != nil {
@@ -1081,6 +1083,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			"status_code", statusCode,
 			"reasoning_effort", normalizedMetadata.ReasoningEffort,
 			"default_reasoning_effort", normalizedMetadata.DefaultReasoningEffort,
+			"strip_opaque_reasoning", stripOpaqueReasoning,
 			"adapter_error", err != nil,
 		)
 		err = failureAttempts.captureResponse(credential, started, response, err)
@@ -1377,7 +1380,12 @@ attemptLoop:
 			qualityAccountAttempts++
 			ownershipPromptCacheKey = input.PromptCacheKey
 		}
-		response, err := forwardResponse(lease, credential, lease.Billing)
+		stripOpaqueReasoning := stripOpaqueReasoningForNextAttempt
+		response, err := forwardResponse(lease, credential, lease.Billing, stripOpaqueReasoning)
+		if response != nil && response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices && stripOpaqueReasoning {
+			stripOpaqueReasoningForNextAttempt = false
+			opaqueReasoningFallbackUsed = true
+		}
 		if err != nil {
 			lease.Release()
 			lastErr = err
@@ -1443,7 +1451,7 @@ attemptLoop:
 			authRecoveryAttempted[credential.ID] = true
 			refreshed, refreshErr := ensureCredential(credential, true)
 			if refreshErr == nil {
-				response, err = forwardResponse(lease, refreshed, lease.Billing)
+				response, err = forwardResponse(lease, refreshed, lease.Billing, stripOpaqueReasoning)
 				credential = refreshed
 			}
 			if refreshErr != nil || err != nil {
@@ -1575,7 +1583,7 @@ attemptLoop:
 					lastFailure = newCredentialUpstreamFailure(refreshErr, credential.ID, credential.Name)
 					continue attemptLoop
 				}
-				response, err = forwardResponse(lease, refreshed, lease.Billing)
+				response, err = forwardResponse(lease, refreshed, lease.Billing, stripOpaqueReasoning)
 				credential = refreshed
 				if err != nil {
 					lease.Release()
@@ -1730,7 +1738,7 @@ attemptLoop:
 					exhaustion = qualityRetryFailClosed
 					message = errQualityEmptyStream.Error()
 				}
-				toolReasoningFailure := verdict == QualityWithhold &&
+				toolReasoningFailure := operation == audit.OperationResponses && verdict == QualityWithhold &&
 					observation.rule == qualityZeroReasoningToolRule &&
 					observation.signals.ToolCall && observation.signals.VisibleTokens == 0
 				multiTurnReasoningFailure := isMultiTurnContinuation && verdict == QualityWithhold &&
@@ -1776,6 +1784,10 @@ attemptLoop:
 					// next account. A pure tool quality probe is different: the client
 					// has not seen or executed the call, so preserve the replay/session
 					// identity while trying another eligible account.
+					if toolReasoningFailure && !opaqueReasoningFallbackUsed && !stripOpaqueReasoningForNextAttempt {
+						stripOpaqueReasoningForNextAttempt = true
+						s.logger.Info("quality_tool_reasoning_fallback_scheduled", "request_id", input.RequestID, "quality_attempt", qualityAccountAttempts)
+					}
 					if !toolReasoningFailure {
 						if s.providers != nil {
 							s.providers.ClearReasoningReplay(ctx, route.Provider, route.UpstreamModel, reasoningReplayKey)

@@ -4490,6 +4490,7 @@ type scriptedBuildAdapter struct {
 	transientRetries      []int
 	promptCacheKeys       []string
 	idempotencyIDs        []string
+	stripOpaqueReasoning  []bool
 	reasoningReplayClears []string
 	responses             map[uint64][]scriptedBuildResponse
 	refreshes             atomic.Int64
@@ -4510,6 +4511,7 @@ func (a *scriptedBuildAdapter) ForwardResponse(_ context.Context, request provid
 	a.transientRetries = append(a.transientRetries, request.TransientRetry)
 	a.promptCacheKeys = append(a.promptCacheKeys, request.PromptCacheKey)
 	a.idempotencyIDs = append(a.idempotencyIDs, request.IdempotencyID)
+	a.stripOpaqueReasoning = append(a.stripOpaqueReasoning, request.StripOpaqueReasoning)
 	queue := a.responses[request.Credential.ID]
 	if len(queue) == 0 {
 		return &provider.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"resp-default"}`))}, nil
@@ -4561,6 +4563,11 @@ func (a *scriptedBuildAdapter) IdempotencyIDs() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]string(nil), a.idempotencyIDs...)
+}
+func (a *scriptedBuildAdapter) StripOpaqueReasoning() []bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]bool(nil), a.stripOpaqueReasoning...)
 }
 func (a *scriptedBuildAdapter) ClearReasoningReplay(_ context.Context, model, replaySeed string) {
 	a.mu.Lock()
