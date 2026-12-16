@@ -2,6 +2,7 @@ package reasoningreplay
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"strings"
 	"sync/atomic"
@@ -123,6 +124,31 @@ func (r *ReasoningReplay) ApplyWithDiagnostics(ctx context.Context, model, sessi
 }
 
 // StoreFromCompleted 从完整 Responses JSON 写入回放缓存。
+func hasToolCallReplayItem(items [][]byte) bool {
+	for _, item := range items {
+		var typed struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(item, &typed) == nil && (strings.TrimSpace(typed.Type) == "function_call" || strings.TrimSpace(typed.Type) == "custom_tool_call") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasEncryptedReasoningReplayItem(items [][]byte) bool {
+	for _, item := range items {
+		var typed struct {
+			Type             string `json:"type"`
+			EncryptedContent string `json:"encrypted_content"`
+		}
+		if json.Unmarshal(item, &typed) == nil && strings.TrimSpace(typed.Type) == "reasoning" && strings.TrimSpace(typed.EncryptedContent) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *ReasoningReplay) StoreFromCompleted(ctx context.Context, model, sessionKey string, payload []byte) {
 	if r == nil || r.store == nil || strings.TrimSpace(sessionKey) == "" || strings.TrimSpace(model) == "" {
 		return
@@ -139,6 +165,14 @@ func (r *ReasoningReplay) StoreFromCompleted(ctx context.Context, model, session
 	now := r.now().UTC()
 	existing, _, _ := r.store.Get(ctx, model, sessionKey, now, cfg.TTL)
 	normalized, ok := normalizeReplayItems(items)
+	// A client tool call without encrypted reasoning is not a replayable
+	// reasoning turn. In particular, do not cache a zero-reasoning tool decision
+	// that the quality guard may reject before the client ever executes it. Keep
+	// any prior valid replay intact instead of replacing it with this bad turn.
+	if ok && hasToolCallReplayItem(normalized) && !hasEncryptedReasoningReplayItem(normalized) {
+		r.logger.Debug("reasoning_replay_store_skipped", "model", model, "reason", "tool_without_reasoning")
+		return
+	}
 	merged := mergeReplayTurnGroups(existing, normalized, ok, maxReplayTurnGroups)
 	if len(merged) == 0 {
 		if err := r.store.Delete(ctx, model, sessionKey); err != nil {
