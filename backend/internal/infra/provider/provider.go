@@ -367,10 +367,6 @@ type ResponseResourceRequest struct {
 	PromptCacheKey string
 	// ReasoningReplayKey comes only from explicit client session identity; soft cache identity must not replay ciphertext.
 	ReasoningReplayKey string
-	// StripOpaqueReasoning is an internal, one-attempt compatibility probe. It
-	// removes encrypted reasoning from the outbound body while preserving messages
-	// and tool history; public handlers never populate it directly.
-	StripOpaqueReasoning bool
 	// AllowClientToolCacheRoute allows the Build native cache route to supplement existing client tools.
 	// This is a protocol compatibility signal, not a client authentication result.
 	AllowClientToolCacheRoute bool

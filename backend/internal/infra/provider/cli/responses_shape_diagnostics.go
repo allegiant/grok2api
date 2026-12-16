@@ -108,7 +108,6 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 		"plane", plane,
 		"account_id", request.Credential.ID,
 		"stream", request.Streaming,
-		"strip_opaque_reasoning", request.StripOpaqueReasoning,
 		"raw_input_items", raw.InputItems,
 		"normalized_input_items", normalized.InputItems,
 		"outbound_input_items", outbound.InputItems,

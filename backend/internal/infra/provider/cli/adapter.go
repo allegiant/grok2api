@@ -341,11 +341,6 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	// encrypted reasoning is portable across accounts on that plane.
 	replayBaseBody := body
 	body, replayKey, replayDiagnostics := a.applyReasoningReplay(ctx, request, replayBaseBody, base)
-	if request.StripOpaqueReasoning {
-		if stripped, changed := stripReasoningEncryptedContent(body); changed {
-			body = stripped
-		}
-	}
 	a.logResponsesOutboundShape(request, request.Body, replayBaseBody, body, replayKey, replayDiagnostics, base)
 	call := a.doResponseRequest(ctx, request, accessToken, body, base)
 	if call.err != nil {
