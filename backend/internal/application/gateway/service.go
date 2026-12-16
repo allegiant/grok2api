@@ -1730,17 +1730,21 @@ attemptLoop:
 					exhaustion = qualityRetryFailClosed
 					message = errQualityEmptyStream.Error()
 				}
+				toolReasoningFailure := verdict == QualityWithhold &&
+					observation.rule == qualityZeroReasoningToolRule &&
+					observation.signals.ToolCall && observation.signals.VisibleTokens == 0
 				multiTurnReasoningFailure := isMultiTurnContinuation && verdict == QualityWithhold &&
 					(observation.rule == "missing_reasoning" || observation.rule == qualityZeroReasoningToolRule)
-				if multiTurnReasoningFailure {
+				if toolReasoningFailure || multiTurnReasoningFailure {
 					// A stateless continuation may lose its opaque reasoning proof. Honor
 					// the configured retry budget, but never cool accounts merely because
-					// that ambiguous reconstruction failed. Exhaustion remains fail-closed
-					// so repeated zero-reasoning text or tool calls are never delivered.
+					// that ambiguous reconstruction failed. A pure tool call is checked
+					// before delivery so its possibly bad decision cannot contaminate the
+					// next client turn. Exhaustion remains fail-closed for both cases.
 					exhaustion = qualityRetryFailClosed
 				}
 				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, exhaustion)
-				if verdict == QualityWithhold && observation.penalizesAccount() && !multiTurnReasoningFailure {
+				if verdict == QualityWithhold && observation.penalizesAccount() && !toolReasoningFailure && !multiTurnReasoningFailure {
 					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
 				} else if verdict == QualityWithhold && observation.rule == "observation_timeout" {
 					s.pauseAfterObservationTimeout(ctx, input.RequestID, credential)
@@ -1768,18 +1772,21 @@ attemptLoop:
 						_ = response.Body.Close()
 						lease.Release()
 					}
-					// The withheld body may already have been stored as reasoning
-					// replay. Drop it before the next account, and do not resume
-					// the upstream session or idempotent generation that produced it.
-					if s.providers != nil {
-						s.providers.ClearReasoningReplay(ctx, route.Provider, route.UpstreamModel, reasoningReplayKey)
-					}
-					if selection != nil {
-						_ = selection.clearSticky(ctx)
-					}
-					input.PromptCacheKey = nextQualityRetrySession(input.PromptCacheKey, qualityAccountAttempts)
-					if nextID, err := security.NewOpaqueToken(18); err == nil {
-						idempotencyID = nextID
+					// A withheld natural-language response must not be resumed on the
+					// next account. A pure tool quality probe is different: the client
+					// has not seen or executed the call, so preserve the replay/session
+					// identity while trying another eligible account.
+					if !toolReasoningFailure {
+						if s.providers != nil {
+							s.providers.ClearReasoningReplay(ctx, route.Provider, route.UpstreamModel, reasoningReplayKey)
+						}
+						if selection != nil {
+							_ = selection.clearSticky(ctx)
+						}
+						input.PromptCacheKey = nextQualityRetrySession(input.PromptCacheKey, qualityAccountAttempts)
+						if nextID, err := security.NewOpaqueToken(18); err == nil {
+							idempotencyID = nextID
+						}
 					}
 					s.logger.Info("quality_degraded_retry", "request_id", input.RequestID, "account_id", credential.ID, "quality_attempt", qualityAccountAttempts, "output_tokens", observation.OutputTokens, "quality", observation)
 					continue

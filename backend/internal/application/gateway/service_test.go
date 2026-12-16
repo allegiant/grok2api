@@ -4485,14 +4485,15 @@ func (a *barePermissionEgressAdapter) ForwardResponse(context.Context, provider.
 }
 
 type scriptedBuildAdapter struct {
-	mu               sync.Mutex
-	attempts         []uint64
-	transientRetries []int
-	promptCacheKeys  []string
-	idempotencyIDs   []string
-	responses        map[uint64][]scriptedBuildResponse
-	refreshes        atomic.Int64
-	lastRateLimit    *provider.RateLimitMetadata
+	mu                    sync.Mutex
+	attempts              []uint64
+	transientRetries      []int
+	promptCacheKeys       []string
+	idempotencyIDs        []string
+	reasoningReplayClears []string
+	responses             map[uint64][]scriptedBuildResponse
+	refreshes             atomic.Int64
+	lastRateLimit         *provider.RateLimitMetadata
 }
 
 func (a *scriptedBuildAdapter) Provider() account.Provider { return account.ProviderBuild }
@@ -4560,6 +4561,16 @@ func (a *scriptedBuildAdapter) IdempotencyIDs() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]string(nil), a.idempotencyIDs...)
+}
+func (a *scriptedBuildAdapter) ClearReasoningReplay(_ context.Context, model, replaySeed string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.reasoningReplayClears = append(a.reasoningReplayClears, model+":"+replaySeed)
+}
+func (a *scriptedBuildAdapter) ReasoningReplayClears() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.reasoningReplayClears...)
 }
 
 type systemicForbiddenAdapter struct {

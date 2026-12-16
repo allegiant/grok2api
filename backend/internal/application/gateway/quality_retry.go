@@ -215,15 +215,10 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 	if minOutput <= 0 {
 		minOutput = defaultQualityMinOutput
 	}
-	// A completed client tool call is an intermediate control turn, not the
-	// final natural-language answer. Tool calls legitimately omit reasoning
-	// usage, so deliver them unchanged; retrying would lose call/result state.
-	if sig.Completed && sig.ToolCall && sig.VisibleTokens == 0 {
-		return QualityDeliver, "tool_call"
-	}
-	// A tool turn that also emits visible text is not a pure control turn. Keep
-	// the configured guard for that mixed shape so an unreasoned final-looking
-	// text reply cannot bypass quality checks merely by attaching a tool call.
+	// A pure client tool call is an intermediate control turn, but a configured
+	// zero-reasoning effort must be checked before it reaches the client.
+	// Once the client executes a bad call, its output becomes part of every later
+	// stateless continuation and the original quality failure cannot be undone.
 	if sig.CheckZeroReasoningTool && !sig.HasThinking && sig.ReasoningTokens == 0 && sig.VisibleTokens < minOutput {
 		if !sig.Terminal {
 			if sig.HoldExpired {
@@ -234,6 +229,11 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 		if sig.Completed && sig.ToolCall && sig.ExplicitZeroReasoning && sig.OutputTokens >= minOutput {
 			return QualityWithhold, qualityZeroReasoningToolRule
 		}
+	}
+	// A completed pure tool call without a configured zero-reasoning violation is
+	// still a valid intermediate control turn and must be delivered unchanged.
+	if sig.Completed && sig.ToolCall && sig.VisibleTokens == 0 {
+		return QualityDeliver, "tool_call"
 	}
 	if sig.HasReasoningDelta {
 		return QualityDeliver, "reasoning_delta"

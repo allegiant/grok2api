@@ -176,10 +176,10 @@ qualityGuard:
     # This includes early, late and repeated replies at any active reasoning effort.
     # Valid range is 1-256.
     lateTextMinOutputTokens: 4
-    # Pure client tool calls are always delivered: they are intermediate control
-    # turns and may legitimately report zero reasoning before tool output returns.
-    # At these efforts, a tool turn that also emits visible final-looking text with
-    # explicit zero reasoning is withheld. An empty list disables that mixed-turn check.
+    # Pure client tool calls at these efforts are checked before delivery when
+    # upstream explicitly reports zero reasoning. The quality probe preserves the
+    # replay/session identity and does not cool the account. An empty list delivers
+    # zero-reasoning tool calls without this check.
     zeroReasoningToolEfforts: [minimal, low, medium, high, xhigh, max]
     onExhausted: fail_closed # fail_open | fail_closed
     # Immediately disable an account on its first confirmed missing-thinking
