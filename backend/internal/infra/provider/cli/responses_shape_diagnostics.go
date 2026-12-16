@@ -16,16 +16,19 @@ import (
 // responsesWireShape contains counts and type names only. It must never retain
 // request or response content because it is used by the outbound diagnostics.
 type responsesWireShape struct {
-	HasInput            bool
-	InputItems          int
-	ToolDeclarations    int
-	ReasoningItems      int
-	FunctionCalls       int
-	FunctionCallOutputs int
-	CustomToolCalls     int
-	CustomToolOutputs   int
-	MessageItems        int
-	OtherItems          int
+	HasInput                  bool
+	InputItems                int
+	ToolDeclarations          int
+	ReasoningItems            int
+	ReasoningWithEncrypted    int
+	ReasoningWithSummary      int
+	ReasoningWithoutEncrypted int
+	FunctionCalls             int
+	FunctionCallOutputs       int
+	CustomToolCalls           int
+	CustomToolOutputs         int
+	MessageItems              int
+	OtherItems                int
 }
 
 func inspectResponsesInputShape(body []byte) responsesWireShape {
@@ -39,8 +42,10 @@ func inspectResponsesInputShape(body []byte) responsesWireShape {
 	shape := responsesWireShape{HasInput: payload.Input != nil, InputItems: len(payload.Input), ToolDeclarations: len(payload.Tools)}
 	for _, raw := range payload.Input {
 		var item struct {
-			Type string `json:"type"`
-			Role string `json:"role"`
+			Type             string          `json:"type"`
+			Role             string          `json:"role"`
+			EncryptedContent string          `json:"encrypted_content"`
+			Summary          json.RawMessage `json:"summary"`
 		}
 		if json.Unmarshal(raw, &item) != nil {
 			shape.OtherItems++
@@ -53,6 +58,14 @@ func inspectResponsesInputShape(body []byte) responsesWireShape {
 		switch typeName {
 		case "reasoning":
 			shape.ReasoningItems++
+			if strings.TrimSpace(item.EncryptedContent) != "" {
+				shape.ReasoningWithEncrypted++
+			} else {
+				shape.ReasoningWithoutEncrypted++
+			}
+			if len(item.Summary) > 0 && !bytes.Equal(bytes.TrimSpace(item.Summary), []byte("null")) {
+				shape.ReasoningWithSummary++
+			}
 		case "function_call", "local_shell_call", "shell_call", "apply_patch_call":
 			shape.FunctionCalls++
 		case "function_call_output", "local_shell_call_output", "shell_call_output", "apply_patch_call_output":
@@ -98,8 +111,17 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 		"raw_input_items", raw.InputItems,
 		"normalized_input_items", normalized.InputItems,
 		"outbound_input_items", outbound.InputItems,
+		"raw_reasoning_items", raw.ReasoningItems,
+		"raw_reasoning_with_encrypted", raw.ReasoningWithEncrypted,
+		"raw_reasoning_with_summary", raw.ReasoningWithSummary,
+		"normalized_reasoning_items", normalized.ReasoningItems,
+		"normalized_reasoning_with_encrypted", normalized.ReasoningWithEncrypted,
+		"normalized_reasoning_with_summary", normalized.ReasoningWithSummary,
 		"outbound_tool_declarations", outbound.ToolDeclarations,
 		"outbound_reasoning_items", outbound.ReasoningItems,
+		"outbound_reasoning_with_encrypted", outbound.ReasoningWithEncrypted,
+		"outbound_reasoning_with_summary", outbound.ReasoningWithSummary,
+		"outbound_reasoning_without_encrypted", outbound.ReasoningWithoutEncrypted,
 		"outbound_function_calls", outbound.FunctionCalls,
 		"outbound_function_call_outputs", outbound.FunctionCallOutputs,
 		"outbound_custom_tool_calls", outbound.CustomToolCalls,

@@ -15,7 +15,7 @@ func TestInspectResponsesInputShapeCountsTypesOnly(t *testing.T) {
 	if !shape.inputTypesPresent() || shape.InputItems != 6 || shape.ToolDeclarations != 1 {
 		t.Fatalf("shape = %+v", shape)
 	}
-	if shape.MessageItems != 1 || shape.ReasoningItems != 1 || shape.FunctionCalls != 1 || shape.FunctionCallOutputs != 1 || shape.CustomToolCalls != 1 || shape.CustomToolOutputs != 1 {
+	if shape.MessageItems != 1 || shape.ReasoningItems != 1 || shape.ReasoningWithEncrypted != 1 || shape.ReasoningWithSummary != 0 || shape.ReasoningWithoutEncrypted != 0 || shape.FunctionCalls != 1 || shape.FunctionCallOutputs != 1 || shape.CustomToolCalls != 1 || shape.CustomToolOutputs != 1 {
 		t.Fatalf("shape counts = %+v", shape)
 	}
 }
