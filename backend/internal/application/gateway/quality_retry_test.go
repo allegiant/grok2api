@@ -1480,7 +1480,7 @@ func TestQualityHoldReportedShortResponsesText(t *testing.T) {
 		{"incomplete response", xhigh, textDelta, `data: {"type":"response.incomplete","response":{` + usage16 + `}}`, 8, QualityDeliver, "short_output"},
 		{"real reasoning delta", xhigh, sse(textDelta, `data: {"type":"response.reasoning_text.delta","delta":"observed thinking"}`), completion(usage16), 8, QualityDeliver, "reasoning_delta"},
 		{"small encrypted stub", xhigh, sse(`data: {"type":"response.output_item.added","item":{"type":"reasoning","id":"r","summary":[],"encrypted_content":"stub"}}`, textDelta), completion(usage16), 8, QualityWithhold, "missing_reasoning"},
-		{"completed tool only", xhigh, tool, completion(usage16), 8, QualityWithhold, qualityZeroReasoningToolRule},
+		{"completed tool only", xhigh, tool, completion(usage16), 8, QualityDeliver, "tool_call"},
 		{"tool plus short text", xhigh, sse(tool, textDelta), completion(usage16), 8, QualityWithhold, qualityZeroReasoningToolRule},
 		{"tool below configured minimum", xhigh, tool, completion(usage16), 17, QualityDeliver, "tool_call"},
 		{"tool with missing reasoning", xhigh, tool, completion(`"usage":{"output_tokens":43}`), 8, QualityDeliver, "tool_call"},
@@ -1491,10 +1491,10 @@ func TestQualityHoldReportedShortResponsesText(t *testing.T) {
 		{"tool with alternate thinking usage", xhigh, tool, completion(`"usage":{"output_tokens":43,"output_tokens_details":{"reasoning_tokens":0,"thinking_tokens":12}}`), 8, QualityDeliver, "tool_call"},
 		{"tool with hosted usage", xhigh, tool, completion(`"usage":{"output_tokens":43,"num_server_side_tools_used":1,"output_tokens_details":{"reasoning_tokens":0}}`), 8, QualityDeliver, "tool_call"},
 		{"mixed client and hosted outputs", xhigh, tool, completion(usage16 + `,"output":[{"type":"web_search_call","id":"ws"}]`), 8, QualityDeliver, "tool_call"},
-		{"custom arguments in chunks", xhigh, sse(`data: {"type":"response.custom_tool_call_input.delta","delta":"argument"}`, `data: {"type":"response.custom_tool_call_input.done","item_id":"c1","input":"argument"}`), completion(usage16), 8, QualityWithhold, qualityZeroReasoningToolRule},
-		{"argument deltas then complete tool", xhigh, sse(`data: {"type":"response.function_call_arguments.delta","delta":"{}"}`, tool), completion(usage16), 8, QualityWithhold, qualityZeroReasoningToolRule},
+		{"custom arguments in chunks", xhigh, sse(`data: {"type":"response.custom_tool_call_input.delta","delta":"argument"}`, `data: {"type":"response.custom_tool_call_input.done","item_id":"c1","input":"argument"}`), completion(usage16), 8, QualityDeliver, "tool_call"},
+		{"argument deltas then complete tool", xhigh, sse(`data: {"type":"response.function_call_arguments.delta","delta":"{}"}`, tool), completion(usage16), 8, QualityDeliver, "tool_call"},
 		{"positive reasoning on tool", xhigh, tool, completion(`"usage":{"output_tokens":43,"output_tokens_details":{"reasoning_tokens":12}}`), 8, QualityDeliver, "tool_call"},
-		{"tool with only a start marker", xhigh, sse(qualityReasoningSSEComment, tool), completion(usage16), 8, QualityWithhold, qualityZeroReasoningToolRule},
+		{"tool with only a start marker", xhigh, sse(qualityReasoningSSEComment, tool), completion(usage16), 8, QualityDeliver, "tool_call"},
 		{"tool announced without completion", xhigh, `data: {"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}`, completion(usage16), 8, QualityDeliver, "tool_call"},
 		{"explicit zero on created only for tool", xhigh, sse(`data: {"type":"response.created","response":{`+usage16+`}}`, tool), completion(`"usage":{"output_tokens":43}`), 8, QualityDeliver, "tool_call"},
 		{"pending tool arguments", xhigh, sse(`data: {"type":"response.function_call_arguments.delta","delta":"args"}`, textDelta), completion(usage16), 8, QualityDeliver, "short_output"},
@@ -2183,28 +2183,40 @@ func TestMultiTurnMissingReasoningRespectsMaxAttemptsWithoutCooling(t *testing.T
 	}
 }
 
-func TestMultiTurnZeroReasoningToolRespectsMaxAttemptsWithoutCooling(t *testing.T) {
+func TestMultiTurnPureToolZeroReasoningDeliversWithoutRetry(t *testing.T) {
 	toolCall := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "xhigh", body: sse(
 		`data: {"type":"response.output_item.added","item":{"id":"fc_2","type":"function_call","call_id":"call_2","name":"bash","arguments":"{}"}}`,
 		`data: {"type":"response.output_item.done","item":{"id":"fc_2","type":"function_call","call_id":"call_2","name":"bash","arguments":"{}"}}`,
 		`data: {"type":"response.completed","response":{"usage":{"output_tokens":42,"output_tokens_details":{"reasoning_tokens":0}}}}`,
 	)}
-	fixture := newQualityAttemptFixture(t, toolCall, toolCall, toolCall, toolCall)
+	fixture := newQualityAttemptFixture(t, toolCall)
 	fixture.service.UpdateQualityRetry(QualityRetryRuntime{
 		Enabled: true, AutoDisable: true, MaxAttempts: 3, MinOutputTokens: 8,
 		OnExhausted: qualityRetryFailOpen, HoldTimeout: time.Second,
 	})
 	body := []byte(`{"model":"grok-4.7","stream":true,"reasoning":{"effort":"xhigh"},"input":[{"type":"message","role":"user","content":"continue"},{"type":"function_call","call_id":"call_1","name":"bash","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)
 	result, err := fixture.service.CreateResponse(t.Context(), Input{
-		RequestID: "multi-turn-zero-reasoning-tool", ClientKey: fixture.key, PublicModel: "grok-4.7", Streaming: true, Body: body,
+		RequestID: "multi-turn-zero-reasoning-tool", ClientKey: fixture.key, PublicModel: "grok-4.7", Streaming: true,
+		PromptCacheKey: "continuation-session", Body: body,
 	})
-	var failure *UpstreamFailure
-	if result != nil || !errors.As(err, &failure) || failure.Code != ErrorQualityDegraded || failure.HTTPStatus != http.StatusServiceUnavailable {
-		t.Fatalf("repeated multi-turn zero-reasoning tool calls should reject, result=%v err=%v", result, err)
+	if err != nil {
+		t.Fatalf("pure continuation tool call must be delivered: %v", err)
+	}
+	if result.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", result.StatusCode, http.StatusOK)
+	}
+	defer result.Body.Close()
+	wire, readErr := io.ReadAll(result.Body)
+	result.Finalize(Usage{Reported: true, OutputTokens: 42}, "", "")
+	if readErr != nil || !strings.Contains(string(wire), `"function_call"`) {
+		t.Fatalf("pure continuation tool response = %q, err = %v", wire, readErr)
 	}
 	attempts := fixture.adapter.Attempts()
-	if len(attempts) != 3 {
-		t.Fatalf("multi-turn zero-reasoning tool calls must respect max attempts, attempts=%v", attempts)
+	if len(attempts) != 1 {
+		t.Fatalf("pure continuation tool call must not retry, attempts=%v", attempts)
+	}
+	if keys := fixture.adapter.PromptCacheKeys(); len(keys) != 1 || keys[0] == "" {
+		t.Fatalf("continuation prompt-cache session was not preserved: %v", keys)
 	}
 	for _, id := range attempts {
 		credential, getErr := fixture.accounts.Get(t.Context(), id)
@@ -2212,7 +2224,7 @@ func TestMultiTurnZeroReasoningToolRespectsMaxAttemptsWithoutCooling(t *testing.
 			t.Fatal(getErr)
 		}
 		if credential.CooldownUntil != nil || !credential.Enabled || credential.LastError == lastErrorMissingThinking {
-			t.Fatalf("continuation tool failure must not cool account %d: %+v", id, credential)
+			t.Fatalf("pure continuation tool call must not cool account %d: %+v", id, credential)
 		}
 	}
 }
@@ -2514,27 +2526,22 @@ func TestXHighShortTextQualityRequest(t *testing.T) {
 	}
 }
 
-func TestConfiguredZeroReasoningClientToolRequest(t *testing.T) {
+func TestPureClientToolCallBypassesConfiguredZeroReasoningGuard(t *testing.T) {
 	const local = `{"type":"shell","environment":{"type":"local"}}`
 	const hosted = `{"type":"shell","environment":{"type":"container_auto"}}`
 	const zeroTool = `data: {"type":"response.completed","response":{"output":[{"type":"shell_call","call_id":"unverified","status":"completed","action":{"commands":["pwd"]}}],"usage":{"input_tokens":222569,"input_tokens_details":{"cached_tokens":222528},"output_tokens":43,"output_tokens_details":{"reasoning_tokens":0}}}}`
-	const goodTool = `data: {"type":"response.completed","response":{"output":[{"type":"shell_call","call_id":"next_call","action":{"commands":["pwd"]}}],"usage":{"output_tokens":48,"output_tokens_details":{"reasoning_tokens":5}}}}`
 	for _, tc := range []struct {
 		name, effort, tool string
 		efforts            []string
-		reject, retry      bool
 	}{
-		{name: "xhigh by default", effort: "xhigh", tool: local, reject: true},
-		{name: "high by default", effort: "high", tool: local, reject: true},
-		{name: "configured high retries", effort: "high", tool: local, efforts: []string{"high", "xhigh"}, retry: true},
+		{name: "xhigh by default", effort: "xhigh", tool: local},
+		{name: "high by default", effort: "high", tool: local},
+		{name: "configured high", effort: "high", tool: local, efforts: []string{"high", "xhigh"}},
 		{name: "explicit empty list", effort: "xhigh", tool: local, efforts: []string{}},
 		{name: "hosted shell", effort: "xhigh", tool: hosted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			responses := []scriptedBuildResponse{{status: http.StatusOK, reasoningEffort: tc.effort, body: sse(zeroTool)}}
-			if tc.retry {
-				responses = append(responses, scriptedBuildResponse{status: http.StatusOK, reasoningEffort: tc.effort, body: sse(goodTool)})
-			}
 			f := newQualityAttemptFixture(t, responses...)
 			f.service.UpdateQualityRetry(QualityRetryRuntime{
 				Enabled: true, MaxAttempts: 2, OnExhausted: qualityRetryFailClosed,
@@ -2546,29 +2553,21 @@ func TestConfiguredZeroReasoningClientToolRequest(t *testing.T) {
 			result, err := f.service.CreateResponse(t.Context(), Input{
 				RequestID: "tool-policy", ClientKey: f.key, PublicModel: "grok-4.7", Streaming: true, Body: []byte(body),
 			})
-			if tc.reject {
-				var failure *UpstreamFailure
-				if result != nil || !errors.As(err, &failure) || failure.HTTPStatus != http.StatusServiceUnavailable || failure.Code != ErrorQualityDegraded {
-					t.Fatalf("expected quality rejection, result=%v err=%v", result, err)
-				}
-			} else {
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer result.Body.Close()
-				wire, err := io.ReadAll(result.Body)
-				result.Finalize(Usage{Reported: true, OutputTokens: 43}, "", "")
-				if err != nil || string(wire) != responses[len(responses)-1].body {
-					t.Fatalf("unexpected delivered tool turn: %q, %v", wire, err)
-				}
+			if err != nil {
+				t.Fatal(err)
 			}
-			if len(f.adapter.Attempts()) != len(responses) || strings.Contains(logs.String(), qualityZeroReasoningToolRule) != (tc.retry || tc.reject) {
-				t.Fatalf("attempts=%v logs=%s", f.adapter.Attempts(), logs.String())
+			defer result.Body.Close()
+			wire, readErr := io.ReadAll(result.Body)
+			result.Finalize(Usage{Reported: true, OutputTokens: 43}, "", "")
+			if readErr != nil || string(wire) != responses[0].body {
+				t.Fatalf("unexpected delivered tool turn: %q, %v", wire, readErr)
 			}
-			stored, err := f.accounts.Get(t.Context(), f.credentials[0].ID)
-			penalized := tc.retry || tc.reject
-			if err != nil || !stored.Enabled || (stored.CooldownUntil != nil) != penalized {
-				t.Fatalf("tool penalty=%v enabled=%v cooldown=%v err=%v", penalized, stored.Enabled, stored.CooldownUntil, err)
+			if len(f.adapter.Attempts()) != 1 || strings.Contains(logs.String(), qualityZeroReasoningToolRule) {
+				t.Fatalf("pure tool call should not retry: attempts=%v logs=%s", f.adapter.Attempts(), logs.String())
+			}
+			stored, getErr := f.accounts.Get(t.Context(), f.credentials[0].ID)
+			if getErr != nil || !stored.Enabled || stored.CooldownUntil != nil {
+				t.Fatalf("pure tool call must not penalize account: enabled=%v cooldown=%v err=%v", stored.Enabled, stored.CooldownUntil, getErr)
 			}
 		})
 	}

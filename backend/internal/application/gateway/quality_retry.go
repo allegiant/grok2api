@@ -215,8 +215,15 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 	if minOutput <= 0 {
 		minOutput = defaultQualityMinOutput
 	}
-	// A client tool may start emitting arguments before the final usage arrives.
-	// Once that wait expires with no reasoning, rotate instead of reading the rest.
+	// A completed client tool call is an intermediate control turn, not the
+	// final natural-language answer. Tool calls legitimately omit reasoning
+	// usage, so deliver them unchanged; retrying would lose call/result state.
+	if sig.Completed && sig.ToolCall && sig.VisibleTokens == 0 {
+		return QualityDeliver, "tool_call"
+	}
+	// A tool turn that also emits visible text is not a pure control turn. Keep
+	// the configured guard for that mixed shape so an unreasoned final-looking
+	// text reply cannot bypass quality checks merely by attaching a tool call.
 	if sig.CheckZeroReasoningTool && !sig.HasThinking && sig.ReasoningTokens == 0 && sig.VisibleTokens < minOutput {
 		if !sig.Terminal {
 			if sig.HoldExpired {
@@ -227,9 +234,6 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 		if sig.Completed && sig.ToolCall && sig.ExplicitZeroReasoning && sig.OutputTokens >= minOutput {
 			return QualityWithhold, qualityZeroReasoningToolRule
 		}
-	}
-	if sig.Completed && sig.ToolCall && sig.VisibleTokens == 0 {
-		return QualityDeliver, "tool_call"
 	}
 	if sig.HasReasoningDelta {
 		return QualityDeliver, "reasoning_delta"

@@ -176,19 +176,20 @@ qualityGuard:
     # This includes early, late and repeated replies at any active reasoning effort.
     # Valid range is 1-256.
     lateTextMinOutputTokens: 4
-    # Completed Responses client tool calls at these efforts are withheld when
-    # upstream explicitly reports zero reasoning and output reaches minOutputTokens.
-    # The account then takes accountCooldown. An empty list delivers the tool call.
+    # Pure client tool calls are always delivered: they are intermediate control
+    # turns and may legitimately report zero reasoning before tool output returns.
+    # At these efforts, a tool turn that also emits visible final-looking text with
+    # explicit zero reasoning is withheld. An empty list disables that mixed-turn check.
     zeroReasoningToolEfforts: [minimal, low, medium, high, xhigh, max]
     onExhausted: fail_closed # fail_open | fail_closed
     # Immediately disable an account on its first confirmed missing-thinking
     # or degraded output-speed hit (soft-TPS, hard-TPS, or buffered-burst).
     # Also enables request-path detection independently of enabled above.
-    # With autoDisable off, a completed reply that explicitly reports zero
-    # reasoning applies accountCooldown. That covers finished text and a finished
-    # client tool call. An observation that expires before usage arrives rotates
-    # accounts and pauses the current one for 3 minutes. A cooled account stays out of
-    # the pool until a reasoning probe succeeds.
+    # With autoDisable off, a completed text reply that explicitly reports zero
+    # reasoning applies accountCooldown. Pure client tool calls are intermediate
+    # control turns and are not penalized. An observation that expires before usage
+    # arrives rotates accounts and pauses the current one for 3 minutes. A cooled
+    # account stays out of the pool until a reasoning probe succeeds.
     # Replies with reasoning evidence are exempt from output-speed penalties.
     # Context compaction and forced egress probes remain exempt.
     autoDisable: false
