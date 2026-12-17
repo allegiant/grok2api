@@ -101,6 +101,8 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 	if fallback := a.fallbackBaseURL(); fallback != "" && strings.EqualFold(strings.TrimRight(base, "/"), fallback) {
 		plane = "xai"
 	}
+	promptCacheKeyPresent := strings.TrimSpace(request.PromptCacheKey) != ""
+	sessionID, sessionErr := grokSessionID(request.PromptCacheKey)
 	a.logger.Info("responses_outbound_shape",
 		"request_id", request.RequestID,
 		"model", request.Model,
@@ -108,6 +110,10 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 		"plane", plane,
 		"account_id", request.Credential.ID,
 		"stream", request.Streaming,
+		"prompt_cache_key_present", promptCacheKeyPresent,
+		"grok_session_id_present", sessionErr == nil && sessionID != "",
+		"grok_turn_index_present", strings.TrimSpace(request.GrokTurnIndex) != "",
+		"grok_transient_retry", request.TransientRetry,
 		"raw_input_items", raw.InputItems,
 		"normalized_input_items", normalized.InputItems,
 		"outbound_input_items", outbound.InputItems,

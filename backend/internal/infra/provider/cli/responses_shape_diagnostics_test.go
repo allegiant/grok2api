@@ -8,6 +8,7 @@ import (
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
+	"github.com/chenyme/grok2api/backend/internal/pkg/reasoningreplay"
 )
 
 func TestInspectResponsesInputShapeCountsTypesOnly(t *testing.T) {
@@ -17,6 +18,39 @@ func TestInspectResponsesInputShapeCountsTypesOnly(t *testing.T) {
 	}
 	if shape.MessageItems != 1 || shape.ReasoningItems != 1 || shape.ReasoningWithEncrypted != 1 || shape.ReasoningWithSummary != 0 || shape.ReasoningWithoutEncrypted != 0 || shape.FunctionCalls != 1 || shape.FunctionCallOutputs != 1 || shape.CustomToolCalls != 1 || shape.CustomToolOutputs != 1 {
 		t.Fatalf("shape counts = %+v", shape)
+	}
+}
+
+func TestResponsesOutboundShapeLogsSessionMetadataPresenceOnly(t *testing.T) {
+	var logs strings.Builder
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	adapter := &Adapter{logger: logger}
+	request := provider.ResponseResourceRequest{
+		RequestID:      "metadata-test",
+		Model:          "grok-4.7",
+		Operation:      "responses",
+		Credential:     account.Credential{ID: 42},
+		PromptCacheKey: "session-secret",
+		GrokTurnIndex:  "3",
+		TransientRetry: 2,
+	}
+	body := []byte(`{"input":[{"role":"user","content":"secret-content"}]}`)
+	adapter.logResponsesOutboundShape(request, body, body, body, "", reasoningreplay.ApplyDiagnostics{}, "https://build.example")
+	logText := logs.String()
+	for _, field := range []string{
+		`"prompt_cache_key_present":true`,
+		`"grok_session_id_present":true`,
+		`"grok_turn_index_present":true`,
+		`"grok_transient_retry":2`,
+	} {
+		if !strings.Contains(logText, field) {
+			t.Fatalf("missing %q in diagnostic: %s", field, logText)
+		}
+	}
+	for _, secret := range []string{"session-secret", "secret-content", `"grok_turn_index":"3"`} {
+		if strings.Contains(logText, secret) {
+			t.Fatalf("diagnostic leaked %q: %s", secret, logText)
+		}
 	}
 }
 
