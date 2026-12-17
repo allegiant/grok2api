@@ -41,6 +41,7 @@ func TestResponsesOutboundShapeLogsSessionMetadataPresenceOnly(t *testing.T) {
 		`"prompt_cache_key_present":true`,
 		`"grok_session_id_present":true`,
 		`"grok_turn_index_present":true`,
+		`"grok_transient_retry_present":true`,
 		`"grok_transient_retry":2`,
 	} {
 		if !strings.Contains(logText, field) {

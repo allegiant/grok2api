@@ -115,10 +115,12 @@ type Input struct {
 	PreviousResponseID        string
 	// GrokTurnIndex forwards only the turn supplied by a real Grok Shell client; the server never infers or increments it.
 	GrokTurnIndex string
-	Operation     audit.Operation
-	Method        string
-	Path          string
-	Headers       map[string][]string
+	// GrokTransientRetry forwards the official client's one-based turn retry marker.
+	GrokTransientRetry int
+	Operation          audit.Operation
+	Method             string
+	Path               string
+	Headers            map[string][]string
 	// auditOperation may classify a normal protocol request differently for
 	// operator visibility without changing routing or Provider semantics.
 	auditOperation audit.Operation
@@ -1057,7 +1059,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	failureAttempts := newFailureAttemptRecorder(http.MethodPost, path)
 	normalizedMetadata := &provider.NormalizedRequestMetadata{}
 	responseStartedAt := startedAt
-	transientRetry := 0
+	transientRetry := input.GrokTransientRetry
 	forwardResponse := func(lease *accountLease, credential accountdomain.Credential, billing *accountdomain.Billing) (*provider.Response, error) {
 		started := time.Now()
 		responseStartedAt = started

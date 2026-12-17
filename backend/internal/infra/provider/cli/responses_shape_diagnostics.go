@@ -113,6 +113,7 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 		"prompt_cache_key_present", promptCacheKeyPresent,
 		"grok_session_id_present", sessionErr == nil && sessionID != "",
 		"grok_turn_index_present", strings.TrimSpace(request.GrokTurnIndex) != "",
+		"grok_transient_retry_present", request.TransientRetry > 0,
 		"grok_transient_retry", request.TransientRetry,
 		"raw_input_items", raw.InputItems,
 		"normalized_input_items", normalized.InputItems,
