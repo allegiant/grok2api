@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -87,6 +89,17 @@ func (s responsesWireShape) inputTypesPresent() bool {
 	return s.HasInput || s.InputItems > 0
 }
 
+// diagnosticFingerprint provides a stable, non-reversible correlation value for
+// session metadata. It deliberately logs no raw identifiers or user data.
+func diagnosticFingerprint(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(digest[:6])
+}
+
 func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceRequest, rawBody, normalizedBody, outboundBody []byte, replayKey string, replayDiagnostics reasoningreplay.ApplyDiagnostics, base string) {
 	if a == nil || a.logger == nil {
 		return
@@ -103,6 +116,12 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 	}
 	promptCacheKeyPresent := strings.TrimSpace(request.PromptCacheKey) != ""
 	sessionID, sessionErr := grokSessionID(request.PromptCacheKey)
+	conversationGroupID := ""
+	if sessionErr == nil && sessionID != "" {
+		conversationGroupID = grokConversationGroupID(sessionID)
+	}
+	turnIndex := normalizeGrokTurnIndex(request.GrokTurnIndex)
+	config := a.config()
 	a.logger.Info("responses_outbound_shape",
 		"request_id", request.RequestID,
 		"model", request.Model,
@@ -111,10 +130,23 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 		"account_id", request.Credential.ID,
 		"stream", request.Streaming,
 		"prompt_cache_key_present", promptCacheKeyPresent,
+		"prompt_cache_key_fingerprint", diagnosticFingerprint(request.PromptCacheKey),
+		"grok_agent_id_present", strings.TrimSpace(a.agentID) != "",
+		"grok_agent_id_fingerprint", diagnosticFingerprint(a.agentID),
+		"grok_agent_id_scope", "adapter_instance",
+		"grok_user_id_present", strings.TrimSpace(request.Credential.UserID) != "",
+		"grok_user_id_fingerprint", diagnosticFingerprint(request.Credential.UserID),
 		"grok_session_id_present", sessionErr == nil && sessionID != "",
-		"grok_turn_index_present", strings.TrimSpace(request.GrokTurnIndex) != "",
+		"grok_session_id_fingerprint", diagnosticFingerprint(sessionID),
+		"grok_conv_id_present", sessionErr == nil && sessionID != "",
+		"grok_conv_group_id_fingerprint", diagnosticFingerprint(conversationGroupID),
+
+		"grok_turn_index_present", turnIndex != "",
+		"grok_turn_index", turnIndex,
 		"grok_transient_retry_present", request.TransientRetry > 0,
 		"grok_transient_retry", request.TransientRetry,
+		"grok_client_version", config.ClientVersion,
+		"grok_client_identifier", config.ClientIdentifier,
 		"raw_input_items", raw.InputItems,
 		"normalized_input_items", normalized.InputItems,
 		"outbound_input_items", outbound.InputItems,

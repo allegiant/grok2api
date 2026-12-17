@@ -21,15 +21,15 @@ func TestInspectResponsesInputShapeCountsTypesOnly(t *testing.T) {
 	}
 }
 
-func TestResponsesOutboundShapeLogsSessionMetadataPresenceOnly(t *testing.T) {
+func TestResponsesOutboundShapeLogsSessionMetadataSafely(t *testing.T) {
 	var logs strings.Builder
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	adapter := &Adapter{logger: logger}
+	adapter := &Adapter{logger: logger, agentID: "agent-secret"}
 	request := provider.ResponseResourceRequest{
 		RequestID:      "metadata-test",
 		Model:          "grok-4.7",
 		Operation:      "responses",
-		Credential:     account.Credential{ID: 42},
+		Credential:     account.Credential{ID: 42, UserID: "user-secret"},
 		PromptCacheKey: "session-secret",
 		GrokTurnIndex:  "3",
 		TransientRetry: 2,
@@ -41,14 +41,21 @@ func TestResponsesOutboundShapeLogsSessionMetadataPresenceOnly(t *testing.T) {
 		`"prompt_cache_key_present":true`,
 		`"grok_session_id_present":true`,
 		`"grok_turn_index_present":true`,
+		`"grok_turn_index":"3"`,
 		`"grok_transient_retry_present":true`,
 		`"grok_transient_retry":2`,
+		`"grok_agent_id_present":true`,
+		`"grok_user_id_present":true`,
+		`"grok_agent_id_scope":"adapter_instance"`,
+		`"prompt_cache_key_fingerprint":"` + diagnosticFingerprint("session-secret") + `"`,
+		`"grok_agent_id_fingerprint":"` + diagnosticFingerprint("agent-secret") + `"`,
+		`"grok_user_id_fingerprint":"` + diagnosticFingerprint("user-secret") + `"`,
 	} {
 		if !strings.Contains(logText, field) {
 			t.Fatalf("missing %q in diagnostic: %s", field, logText)
 		}
 	}
-	for _, secret := range []string{"session-secret", "secret-content", `"grok_turn_index":"3"`} {
+	for _, secret := range []string{"session-secret", "secret-content", "agent-secret", "user-secret"} {
 		if strings.Contains(logText, secret) {
 			t.Fatalf("diagnostic leaked %q: %s", secret, logText)
 		}
