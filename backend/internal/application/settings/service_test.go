@@ -685,12 +685,15 @@ func TestUpdateEmptyFrontendOverrideFallsBackToYAML(t *testing.T) {
 
 func TestApplyDomainConfigKeepsNativeSearchInjectionByDefault(t *testing.T) {
 	base := testConfig(t)
+	base.Provider.Build.AgentIdentityScope = "account"
 	persisted := toDomainConfig(base)
 	persisted.ProviderBuild.DisableNativeSearchToolInjection = nil
 	for _, disabled := range []bool{false, true} {
 		base.Provider.Build.DisableNativeSearchToolInjection = disabled
 		if got := applyDomainConfig(base, persisted); got.Provider.Build.DisableNativeSearchToolInjection != disabled {
 			t.Fatalf("legacy settings overrode the configured default %t", disabled)
+		} else if got.Provider.Build.AgentIdentityScope != "account" {
+			t.Fatalf("legacy settings lost AgentIdentityScope: %q", got.Provider.Build.AgentIdentityScope)
 		}
 		input := toEditable(base)
 		input.ProviderBuild.InjectNativeSearchTools = nil

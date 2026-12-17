@@ -322,6 +322,7 @@ func applyDomainConfig(base config.Config, value settingsdomain.Config) config.C
 		BaseURL: value.ProviderBuild.BaseURL, FallbackBaseURL: config.NormalizeBuildFallbackBaseURL(value.ProviderBuild.FallbackBaseURL),
 		ClientVersion: value.ProviderBuild.ClientVersion, ClientIdentifier: value.ProviderBuild.ClientIdentifier,
 		TokenAuth: value.ProviderBuild.TokenAuth, UserAgent: value.ProviderBuild.UserAgent,
+		AgentIdentityScope:               base.Provider.Build.AgentIdentityScope,
 		DisableNativeSearchToolInjection: base.Provider.Build.DisableNativeSearchToolInjection,
 		ResponseHeaderTimeout:            config.Duration(value.ProviderBuild.ResponseHeaderTimeout),
 		StreamIdleTimeout:                config.Duration(value.ProviderBuild.StreamIdleTimeout),
