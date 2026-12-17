@@ -31,7 +31,14 @@ type responsesWireShape struct {
 	CustomToolOutputs         int
 	MessageItems              int
 	OtherItems                int
+	ItemTypeSequence          string
+	StructureFingerprint      string
+	UnmatchedCallIDs          int
+	OrphanOutputCallIDs       int
+	DuplicateCallIDs          int
 }
+
+const maxDiagnosticItemTypeSequenceBytes = 256
 
 func inspectResponsesInputShape(body []byte) responsesWireShape {
 	var payload struct {
@@ -42,46 +49,118 @@ func inspectResponsesInputShape(body []byte) responsesWireShape {
 		return responsesWireShape{}
 	}
 	shape := responsesWireShape{HasInput: payload.Input != nil, InputItems: len(payload.Input), ToolDeclarations: len(payload.Tools)}
+	itemTypes := make([]string, 0, len(payload.Input))
+	structureItems := make([]string, 0, len(payload.Input))
+	callIDs := make(map[string]struct{})
+	outputCallIDs := make(map[string]struct{})
 	for _, raw := range payload.Input {
-		var item struct {
-			Type             string          `json:"type"`
-			Role             string          `json:"role"`
-			EncryptedContent string          `json:"encrypted_content"`
-			Summary          json.RawMessage `json:"summary"`
-		}
-		if json.Unmarshal(raw, &item) != nil {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) != nil || fields == nil {
 			shape.OtherItems++
+			itemTypes = append(itemTypes, "invalid")
+			structureItems = append(structureItems, "invalid")
 			continue
 		}
-		typeName := strings.TrimSpace(item.Type)
-		if typeName == "" && strings.TrimSpace(item.Role) != "" {
+		stringField := func(name string) string {
+			var value string
+			if rawValue, ok := fields[name]; ok {
+				_ = json.Unmarshal(rawValue, &value)
+			}
+			return strings.TrimSpace(value)
+		}
+		typeName := stringField("type")
+		if typeName == "" && stringField("role") != "" {
 			typeName = "message"
 		}
+		if typeName == "" {
+			typeName = "other"
+		}
+		itemTypes = append(itemTypes, typeName)
+		presentFields := make([]string, 0, 12)
+		for _, fieldName := range []string{"type", "role", "content", "encrypted_content", "summary", "call_id", "name", "arguments", "input", "output", "status", "phase"} {
+			if _, ok := fields[fieldName]; ok {
+				presentFields = append(presentFields, fieldName)
+			}
+		}
+		structureItems = append(structureItems, typeName+"{"+strings.Join(presentFields, ",")+"}")
+		callID := stringField("call_id")
 		switch typeName {
 		case "reasoning":
 			shape.ReasoningItems++
-			if strings.TrimSpace(item.EncryptedContent) != "" {
+			encrypted := stringField("encrypted_content")
+			if encrypted != "" {
 				shape.ReasoningWithEncrypted++
 			} else {
 				shape.ReasoningWithoutEncrypted++
 			}
-			if len(item.Summary) > 0 && !bytes.Equal(bytes.TrimSpace(item.Summary), []byte("null")) {
+			if summary, ok := fields["summary"]; ok && len(summary) > 0 && !bytes.Equal(bytes.TrimSpace(summary), []byte("null")) {
 				shape.ReasoningWithSummary++
 			}
 		case "function_call", "local_shell_call", "shell_call", "apply_patch_call":
 			shape.FunctionCalls++
+			if callID != "" {
+				if _, exists := callIDs[callID]; exists {
+					shape.DuplicateCallIDs++
+				}
+				callIDs[callID] = struct{}{}
+			}
 		case "function_call_output", "local_shell_call_output", "shell_call_output", "apply_patch_call_output":
 			shape.FunctionCallOutputs++
+			if callID != "" {
+				outputCallIDs[callID] = struct{}{}
+			}
 		case "custom_tool_call":
 			shape.CustomToolCalls++
+			if callID != "" {
+				if _, exists := callIDs[callID]; exists {
+					shape.DuplicateCallIDs++
+				}
+				callIDs[callID] = struct{}{}
+			}
 		case "custom_tool_call_output":
 			shape.CustomToolOutputs++
+			if callID != "" {
+				outputCallIDs[callID] = struct{}{}
+			}
 		case "message":
 			shape.MessageItems++
 		default:
 			shape.OtherItems++
 		}
 	}
+	for callID := range callIDs {
+		if _, exists := outputCallIDs[callID]; !exists {
+			shape.UnmatchedCallIDs++
+		}
+	}
+	for callID := range outputCallIDs {
+		if _, exists := callIDs[callID]; !exists {
+			shape.OrphanOutputCallIDs++
+		}
+	}
+	shape.ItemTypeSequence = strings.Join(itemTypes, ",")
+	if len(shape.ItemTypeSequence) > maxDiagnosticItemTypeSequenceBytes {
+		shape.ItemTypeSequence = shape.ItemTypeSequence[:maxDiagnosticItemTypeSequenceBytes]
+	}
+	toolStructure := make([]string, 0, len(payload.Tools))
+	for _, raw := range payload.Tools {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) != nil || fields == nil {
+			toolStructure = append(toolStructure, "invalid")
+			continue
+		}
+		var typeName string
+		_ = json.Unmarshal(fields["type"], &typeName)
+		toolFields := make([]string, 0, 4)
+		for _, fieldName := range []string{"type", "name", "parameters", "input_schema", "function"} {
+			if _, ok := fields[fieldName]; ok {
+				toolFields = append(toolFields, fieldName)
+			}
+		}
+		toolStructure = append(toolStructure, "tool:"+strings.TrimSpace(typeName)+"{"+strings.Join(toolFields, ",")+"}")
+	}
+	canonical := strings.Join(structureItems, "|") + "||" + strings.Join(toolStructure, "|") + "||pairs=" + strconv.Itoa(shape.UnmatchedCallIDs) + "," + strconv.Itoa(shape.OrphanOutputCallIDs) + "," + strconv.Itoa(shape.DuplicateCallIDs)
+	shape.StructureFingerprint = diagnosticFingerprint(canonical)
 	return shape
 }
 
@@ -168,6 +247,18 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 		"outbound_custom_tool_outputs", outbound.CustomToolOutputs,
 		"outbound_message_items", outbound.MessageItems,
 		"outbound_other_items", outbound.OtherItems,
+		"raw_body_bytes", len(rawBody),
+		"normalized_body_bytes", len(normalizedBody),
+		"outbound_body_bytes", len(outboundBody),
+		"raw_item_type_sequence", raw.ItemTypeSequence,
+		"normalized_item_type_sequence", normalized.ItemTypeSequence,
+		"outbound_item_type_sequence", outbound.ItemTypeSequence,
+		"raw_structure_fingerprint", raw.StructureFingerprint,
+		"normalized_structure_fingerprint", normalized.StructureFingerprint,
+		"outbound_structure_fingerprint", outbound.StructureFingerprint,
+		"outbound_unmatched_call_ids", outbound.UnmatchedCallIDs,
+		"outbound_orphan_output_call_ids", outbound.OrphanOutputCallIDs,
+		"outbound_duplicate_call_ids", outbound.DuplicateCallIDs,
 		"replay_key_present", strings.TrimSpace(replayKey) != "",
 		"replay_enabled", replayDiagnostics.Enabled,
 		"replay_cache_hit", replayDiagnostics.CacheHit,

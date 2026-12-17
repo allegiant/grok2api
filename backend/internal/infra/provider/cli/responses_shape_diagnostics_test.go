@@ -19,6 +19,21 @@ func TestInspectResponsesInputShapeCountsTypesOnly(t *testing.T) {
 	if shape.MessageItems != 1 || shape.ReasoningItems != 1 || shape.ReasoningWithEncrypted != 1 || shape.ReasoningWithSummary != 0 || shape.ReasoningWithoutEncrypted != 0 || shape.FunctionCalls != 1 || shape.FunctionCallOutputs != 1 || shape.CustomToolCalls != 1 || shape.CustomToolOutputs != 1 {
 		t.Fatalf("shape counts = %+v", shape)
 	}
+	if shape.ItemTypeSequence != "message,reasoning,function_call,function_call_output,custom_tool_call,custom_tool_call_output" || shape.StructureFingerprint == "" || shape.UnmatchedCallIDs != 0 || shape.OrphanOutputCallIDs != 0 || shape.DuplicateCallIDs != 0 {
+		t.Fatalf("shape structure = %+v", shape)
+	}
+}
+
+func TestInspectResponsesInputShapeFingerprintIgnoresContentButKeepsOrder(t *testing.T) {
+	first := inspectResponsesInputShape([]byte(`{"input":[{"role":"user","content":"first"},{"type":"function_call","call_id":"call-1","name":"read","arguments":"{}"},{"type":"function_call_output","call_id":"call-1","output":"one"}]}`))
+	second := inspectResponsesInputShape([]byte(`{"input":[{"role":"user","content":"second"},{"type":"function_call","call_id":"different","name":"other","arguments":"{\"x\":1}"},{"type":"function_call_output","call_id":"different","output":"two"}]}`))
+	reordered := inspectResponsesInputShape([]byte(`{"input":[{"type":"function_call_output","call_id":"call-1","output":"one"},{"role":"user","content":"first"},{"type":"function_call","call_id":"call-1","name":"read","arguments":"{}"}]}`))
+	if first.StructureFingerprint == "" || first.StructureFingerprint != second.StructureFingerprint {
+		t.Fatalf("content changed structure fingerprint: first=%q second=%q", first.StructureFingerprint, second.StructureFingerprint)
+	}
+	if first.StructureFingerprint == reordered.StructureFingerprint {
+		t.Fatalf("item order did not change structure fingerprint: %q", first.StructureFingerprint)
+	}
 }
 
 func TestResponsesOutboundShapeLogsSessionMetadataSafely(t *testing.T) {
