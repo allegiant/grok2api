@@ -46,7 +46,7 @@ func TestResponsesOutboundShapeLogsSessionMetadataSafely(t *testing.T) {
 		`"grok_transient_retry":2`,
 		`"grok_agent_id_present":true`,
 		`"grok_user_id_present":true`,
-		`"grok_agent_id_scope":"adapter_instance"`,
+		`"grok_agent_id_scope":"adapter"`,
 		`"prompt_cache_key_fingerprint":"` + diagnosticFingerprint("session-secret") + `"`,
 		`"grok_agent_id_fingerprint":"` + diagnosticFingerprint("agent-secret") + `"`,
 		`"grok_user_id_fingerprint":"` + diagnosticFingerprint("user-secret") + `"`,

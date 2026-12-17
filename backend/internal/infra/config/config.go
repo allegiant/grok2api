@@ -150,12 +150,13 @@ type ProviderConfig struct {
 }
 
 type BuildProviderConfig struct {
-	BaseURL          string `yaml:"baseURL"`
-	FallbackBaseURL  string `yaml:"fallbackBaseURL"`
-	ClientVersion    string `yaml:"clientVersion"`
-	ClientIdentifier string `yaml:"clientIdentifier"`
-	TokenAuth        string `yaml:"tokenAuth"`
-	UserAgent        string `yaml:"userAgent"`
+	BaseURL            string `yaml:"baseURL"`
+	FallbackBaseURL    string `yaml:"fallbackBaseURL"`
+	ClientVersion      string `yaml:"clientVersion"`
+	ClientIdentifier   string `yaml:"clientIdentifier"`
+	TokenAuth          string `yaml:"tokenAuth"`
+	UserAgent          string `yaml:"userAgent"`
+	AgentIdentityScope string `yaml:"agentIdentityScope"`
 	// DisableNativeSearchToolInjection stops the Build adapter from auto-adding
 	// x_search/web_search for prompt-cache routing. Client-declared tools stay.
 	// Default false keeps the historical official-Build cache route behavior.
@@ -166,6 +167,11 @@ type BuildProviderConfig struct {
 
 // DefaultBuildFallbackBaseURL 是主 Build API 对可回退推理操作 403 时探测的 XAI API 根地址。
 const DefaultBuildFallbackBaseURL = "https://api.x.ai/v1"
+
+const (
+	BuildAgentIdentityScopeAdapter = "adapter"
+	BuildAgentIdentityScopeAccount = "account"
+)
 
 type WebProviderConfig struct {
 	BaseURL              string   `yaml:"baseURL"`
@@ -652,6 +658,11 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.Provider.Build.ClientVersion) == "" || strings.TrimSpace(c.Provider.Build.ClientIdentifier) == "" || strings.TrimSpace(c.Provider.Build.TokenAuth) == "" || strings.TrimSpace(c.Provider.Build.UserAgent) == "" {
 		return errors.New("provider.build 客户端标识不能为空")
 	}
+	switch strings.ToLower(strings.TrimSpace(c.Provider.Build.AgentIdentityScope)) {
+	case "", BuildAgentIdentityScopeAdapter, BuildAgentIdentityScopeAccount:
+	default:
+		return errors.New("provider.build.agentIdentityScope 必须是 adapter 或 account")
+	}
 	if timeout := c.Provider.Build.ResponseHeaderTimeout.Value(); timeout < settingsdomain.MinBuildResponseHeaderTimeout || timeout > settingsdomain.MaxBuildResponseHeaderTimeout {
 		return errors.New("Grok Build 响应头超时必须在 30 秒到 30 分钟之间")
 	}
@@ -958,8 +969,9 @@ func defaultConfig() Config {
 			Build: BuildProviderConfig{
 				BaseURL: "https://cli-chat-proxy.grok.com/v1", FallbackBaseURL: DefaultBuildFallbackBaseURL,
 				ClientVersion: RecommendedBuildClientVersion, ClientIdentifier: "grok-shell", TokenAuth: "xai-grok-cli",
-				UserAgent: RecommendedBuildUserAgent, ResponseHeaderTimeout: Duration(settingsdomain.DefaultBuildResponseHeaderTimeout),
-				StreamIdleTimeout: Duration(settingsdomain.DefaultBuildStreamIdleTimeout),
+				UserAgent: RecommendedBuildUserAgent, AgentIdentityScope: BuildAgentIdentityScopeAdapter,
+				ResponseHeaderTimeout: Duration(settingsdomain.DefaultBuildResponseHeaderTimeout),
+				StreamIdleTimeout:     Duration(settingsdomain.DefaultBuildStreamIdleTimeout),
 			},
 			Web: WebProviderConfig{
 				BaseURL: "https://grok.com", StatsigMode: StatsigModeURL, StatsigSignerURL: DefaultStatsigSignerURL,

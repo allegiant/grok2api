@@ -36,11 +36,15 @@ import (
 )
 
 type Config struct {
-	BaseURL                          string
-	FallbackBaseURL                  string
-	ClientVersion                    string
-	ClientIdentifier                 string
-	TokenAuth                        string
+	BaseURL          string
+	FallbackBaseURL  string
+	ClientVersion    string
+	ClientIdentifier string
+	TokenAuth        string
+	// AgentIdentityScope controls the upstream x-grok-agent-id isolation scope.
+	// "adapter" preserves the historical process/adapter identity; "account"
+	// derives one stable identity per Build account for the A/B experiment.
+	AgentIdentityScope               string
 	UserAgent                        string
 	DisableNativeSearchToolInjection bool
 	ResponseHeaderTimeout            time.Duration
@@ -1146,6 +1150,31 @@ func (a *Adapter) MarshalCredentials(values []provider.CredentialSeed) ([]byte, 
 	return marshalCredentials(values)
 }
 
+const (
+	grokAgentIdentityScopeAdapter = "adapter"
+	grokAgentIdentityScopeAccount = "account"
+)
+
+func normalizeGrokAgentIdentityScope(value string) string {
+	if strings.EqualFold(strings.TrimSpace(value), grokAgentIdentityScopeAccount) {
+		return grokAgentIdentityScopeAccount
+	}
+	return grokAgentIdentityScopeAdapter
+}
+
+func (a *Adapter) agentIDForCredential(credential account.Credential) string {
+	if a == nil || normalizeGrokAgentIdentityScope(a.config().AgentIdentityScope) != grokAgentIdentityScopeAccount || credential.ID == 0 {
+		if a == nil {
+			return ""
+		}
+		return a.agentID
+	}
+	// Keep the identity stable for this account during the adapter lifetime while
+	// preventing different Build accounts from sharing the same upstream identity.
+	seed := a.agentID + ":account:" + strconv.FormatUint(credential.ID, 10)
+	return uuid.NewHash(sha256.New(), uuid.NameSpaceURL, []byte(seed), 5).String()
+}
+
 func (a *Adapter) applyHeaders(req *http.Request, credential account.Credential, accessToken, model, promptCacheKey string, trace bool) error {
 	cfg := a.config()
 	req.Header.Set("Authorization", "Bearer "+accessToken)
@@ -1163,7 +1192,7 @@ func (a *Adapter) applyHeaders(req *http.Request, credential account.Credential,
 			return err
 		}
 		req.Header.Set("x-authenticateresponse", "authenticate-response")
-		req.Header.Set("x-grok-agent-id", a.agentID)
+		req.Header.Set("x-grok-agent-id", a.agentIDForCredential(credential))
 		if sessionID != "" {
 			req.Header.Set("x-grok-session-id", sessionID)
 			req.Header.Set("x-grok-conv-id", sessionID)

@@ -116,6 +116,7 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 	}
 	promptCacheKeyPresent := strings.TrimSpace(request.PromptCacheKey) != ""
 	sessionID, sessionErr := grokSessionID(request.PromptCacheKey)
+	agentID := a.agentIDForCredential(request.Credential)
 	conversationGroupID := ""
 	if sessionErr == nil && sessionID != "" {
 		conversationGroupID = grokConversationGroupID(sessionID)
@@ -131,9 +132,9 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 		"stream", request.Streaming,
 		"prompt_cache_key_present", promptCacheKeyPresent,
 		"prompt_cache_key_fingerprint", diagnosticFingerprint(request.PromptCacheKey),
-		"grok_agent_id_present", strings.TrimSpace(a.agentID) != "",
-		"grok_agent_id_fingerprint", diagnosticFingerprint(a.agentID),
-		"grok_agent_id_scope", "adapter_instance",
+		"grok_agent_id_present", strings.TrimSpace(agentID) != "",
+		"grok_agent_id_fingerprint", diagnosticFingerprint(agentID),
+		"grok_agent_id_scope", normalizeGrokAgentIdentityScope(config.AgentIdentityScope),
 		"grok_user_id_present", strings.TrimSpace(request.Credential.UserID) != "",
 		"grok_user_id_fingerprint", diagnosticFingerprint(request.Credential.UserID),
 		"grok_session_id_present", sessionErr == nil && sessionID != "",

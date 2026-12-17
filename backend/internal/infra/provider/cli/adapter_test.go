@@ -376,6 +376,31 @@ func TestForwardResponseMatchesGrokBuildHeadersAndPreservesReasoning(t *testing.
 	}
 }
 
+func TestAgentIDForCredentialScopesByAdapterOrAccount(t *testing.T) {
+	adapter := &Adapter{agentID: "adapter-agent"}
+	first := account.Credential{ID: 7}
+	second := account.Credential{ID: 8}
+	if got := adapter.agentIDForCredential(first); got != "adapter-agent" || got != adapter.agentIDForCredential(second) {
+		t.Fatalf("adapter scope IDs = %q, %q; want shared adapter ID", got, adapter.agentIDForCredential(second))
+	}
+
+	adapter.cfg.AgentIdentityScope = grokAgentIdentityScopeAccount
+	firstID := adapter.agentIDForCredential(first)
+	if firstID == "" || firstID != adapter.agentIDForCredential(first) {
+		t.Fatalf("account scope is not stable: %q", firstID)
+	}
+	secondID := adapter.agentIDForCredential(second)
+	if firstID == secondID {
+		t.Fatalf("account scope IDs collided: %q", firstID)
+	}
+	for name, value := range map[string]string{"first": firstID, "second": secondID} {
+		parsed, err := uuid.Parse(value)
+		if err != nil || parsed.Version() != uuid.Version(5) {
+			t.Fatalf("%s account agent ID = %q, err=%v, version=%v; want UUIDv5", name, value, err, parsed.Version())
+		}
+	}
+}
+
 func TestNormalizeGrokTurnIndex(t *testing.T) {
 	tests := []struct {
 		name  string
