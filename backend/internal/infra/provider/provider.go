@@ -377,6 +377,7 @@ type ResponseResourceRequest struct {
 	TransientRetry int
 	// These markers are optional official Grok CLI continuation metadata. They
 	// are validated at the public boundary and forwarded without logging values.
+	GrokRequestID            string
 	GrokDoomLoopCheck        string
 	GrokExactRepetitionCheck string
 	IdempotencyID            string

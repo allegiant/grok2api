@@ -656,6 +656,9 @@ func (a *Adapter) doResponseRequest(ctx context.Context, request provider.Respon
 		call.err = err
 		return call
 	}
+	if value := strings.TrimSpace(request.GrokRequestID); value != "" {
+		req.Header.Set("x-grok-req-id", value)
+	}
 	applyGrokTurnIndexHeader(req, request.GrokTurnIndex)
 	if value := strings.TrimSpace(request.GrokDoomLoopCheck); value != "" {
 		req.Header.Set("x-grok-doom-loop-check", value)

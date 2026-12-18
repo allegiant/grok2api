@@ -221,6 +221,8 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 		"grok_conv_id_present", sessionErr == nil && sessionID != "",
 		"grok_conv_group_id_fingerprint", diagnosticFingerprint(conversationGroupID),
 
+		"grok_req_id_present", strings.TrimSpace(request.GrokRequestID) != "",
+		"grok_req_id_fingerprint", diagnosticFingerprint(request.GrokRequestID),
 		"grok_turn_index_present", turnIndex != "",
 		"grok_turn_index", turnIndex,
 		"grok_transient_retry_present", request.TransientRetry > 0,
