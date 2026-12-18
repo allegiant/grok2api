@@ -117,10 +117,14 @@ type Input struct {
 	GrokTurnIndex string
 	// GrokTransientRetry forwards the official client's one-based turn retry marker.
 	GrokTransientRetry int
-	Operation          audit.Operation
-	Method             string
-	Path               string
-	Headers            map[string][]string
+	// These bounded continuation markers are forwarded only when an official
+	// Grok CLI client supplied them; the gateway never fabricates their values.
+	GrokDoomLoopCheck        string
+	GrokExactRepetitionCheck string
+	Operation                audit.Operation
+	Method                   string
+	Path                     string
+	Headers                  map[string][]string
 	// auditOperation may classify a normal protocol request differently for
 	// operator visibility without changing routing or Provider semantics.
 	auditOperation audit.Operation
@@ -1064,7 +1068,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		started := time.Now()
 		responseStartedAt = started
 		lease.markSelectorUpstreamStarted()
-		response, err := adapter.ForwardResponse(physicalCallCtx, provider.ResponseResourceRequest{RequestID: input.RequestID, Credential: credential, ForcedEgressNodeID: input.ForcedEgressNodeID, Billing: billing, Method: http.MethodPost, Path: path, Model: route.UpstreamModel, PromptCacheKey: input.PromptCacheKey, ReasoningReplayKey: reasoningReplayKey, AllowClientToolCacheRoute: input.AllowClientToolCacheRoute, GrokTurnIndex: input.GrokTurnIndex, TransientRetry: transientRetry, IdempotencyID: idempotencyID, Body: input.Body, Streaming: input.Streaming, NormalizeBody: true, Operation: string(operation), NormalizedMetadata: normalizedMetadata})
+		response, err := adapter.ForwardResponse(physicalCallCtx, provider.ResponseResourceRequest{RequestID: input.RequestID, Credential: credential, ForcedEgressNodeID: input.ForcedEgressNodeID, Billing: billing, Method: http.MethodPost, Path: path, Model: route.UpstreamModel, PromptCacheKey: input.PromptCacheKey, ReasoningReplayKey: reasoningReplayKey, AllowClientToolCacheRoute: input.AllowClientToolCacheRoute, GrokTurnIndex: input.GrokTurnIndex, TransientRetry: transientRetry, GrokDoomLoopCheck: input.GrokDoomLoopCheck, GrokExactRepetitionCheck: input.GrokExactRepetitionCheck, IdempotencyID: idempotencyID, Body: input.Body, Streaming: input.Streaming, NormalizeBody: true, Operation: string(operation), NormalizedMetadata: normalizedMetadata})
 		auditBase.ReasoningEffort = normalizedMetadata.ReasoningEffort
 		statusCode := 0
 		if response != nil {

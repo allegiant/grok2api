@@ -6,7 +6,25 @@ import (
 	"strings"
 )
 
-const maxGrokTransientRetry = 100
+const (
+	maxGrokTransientRetry          = 100
+	maxGrokContinuationHeaderBytes = 256
+)
+
+// extractGrokContinuationHeader preserves only bounded printable values from
+// the official Grok CLI. The gateway never forwards arbitrary client headers.
+func extractGrokContinuationHeader(headers http.Header, name string) string {
+	value := strings.TrimSpace(headers.Get(name))
+	if value == "" || len(value) > maxGrokContinuationHeaderBytes {
+		return ""
+	}
+	for _, char := range value {
+		if char < 0x21 || char > 0x7e {
+			return ""
+		}
+	}
+	return value
+}
 
 // extractGrokTransientRetry accepts the official client's one-based retry marker.
 // Invalid, negative, zero, or unreasonably large values are omitted before they

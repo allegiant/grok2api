@@ -5,6 +5,24 @@ import (
 	"testing"
 )
 
+func TestExtractGrokContinuationHeader(t *testing.T) {
+	headers := http.Header{}
+	headers.Set("x-grok-doom-loop-check", "doom-check")
+	headers.Set("x-grok-exact-repetition-check", "repeat-check")
+	if got := extractGrokContinuationHeader(headers, "x-grok-doom-loop-check"); got != "doom-check" {
+		t.Fatalf("doom-loop check = %q", got)
+	}
+	if got := extractGrokContinuationHeader(headers, "x-grok-exact-repetition-check"); got != "repeat-check" {
+		t.Fatalf("exact-repetition check = %q", got)
+	}
+	for _, value := range []string{"", "bad\nvalue", string(make([]byte, maxGrokContinuationHeaderBytes+1))} {
+		headers.Set("x-grok-doom-loop-check", value)
+		if got := extractGrokContinuationHeader(headers, "x-grok-doom-loop-check"); got != "" {
+			t.Fatalf("invalid continuation header %q was accepted as %q", value, got)
+		}
+	}
+}
+
 func TestExtractGrokTransientRetry(t *testing.T) {
 	tests := []struct {
 		name  string

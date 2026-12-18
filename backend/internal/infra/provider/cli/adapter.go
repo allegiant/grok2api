@@ -657,6 +657,12 @@ func (a *Adapter) doResponseRequest(ctx context.Context, request provider.Respon
 		return call
 	}
 	applyGrokTurnIndexHeader(req, request.GrokTurnIndex)
+	if value := strings.TrimSpace(request.GrokDoomLoopCheck); value != "" {
+		req.Header.Set("x-grok-doom-loop-check", value)
+	}
+	if value := strings.TrimSpace(request.GrokExactRepetitionCheck); value != "" {
+		req.Header.Set("x-grok-exact-repetition-check", value)
+	}
 	if request.TransientRetry > 0 {
 		req.Header.Set("x-grok-transient-retry", strconv.Itoa(request.TransientRetry))
 	}

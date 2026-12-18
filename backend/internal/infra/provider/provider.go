@@ -375,10 +375,14 @@ type ResponseResourceRequest struct {
 	// TransientRetry is the one-based turn resubmission attempt. Zero marks the
 	// initial submission and is omitted from the upstream request.
 	TransientRetry int
-	IdempotencyID  string
-	Streaming      bool
-	NormalizeBody  bool
-	Operation      string
+	// These markers are optional official Grok CLI continuation metadata. They
+	// are validated at the public boundary and forwarded without logging values.
+	GrokDoomLoopCheck        string
+	GrokExactRepetitionCheck string
+	IdempotencyID            string
+	Streaming                bool
+	NormalizeBody            bool
+	Operation                string
 	// NormalizedMetadata receives non-sensitive metadata from the exact payload
 	// normalization used for the physical upstream request. The caller owns the
 	// value; adapters update it synchronously before network I/O.

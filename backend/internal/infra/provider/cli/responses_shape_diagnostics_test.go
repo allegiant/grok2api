@@ -41,13 +41,15 @@ func TestResponsesOutboundShapeLogsSessionMetadataSafely(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	adapter := &Adapter{logger: logger, agentID: "agent-secret"}
 	request := provider.ResponseResourceRequest{
-		RequestID:      "metadata-test",
-		Model:          "grok-4.7",
-		Operation:      "responses",
-		Credential:     account.Credential{ID: 42, UserID: "user-secret"},
-		PromptCacheKey: "session-secret",
-		GrokTurnIndex:  "3",
-		TransientRetry: 2,
+		RequestID:                "metadata-test",
+		Model:                    "grok-4.7",
+		Operation:                "responses",
+		Credential:               account.Credential{ID: 42, UserID: "user-secret"},
+		PromptCacheKey:           "session-secret",
+		GrokTurnIndex:            "3",
+		TransientRetry:           2,
+		GrokDoomLoopCheck:        "doom-secret",
+		GrokExactRepetitionCheck: "repeat-secret",
 	}
 	body := []byte(`{"input":[{"role":"user","content":"secret-content"}]}`)
 	adapter.logResponsesOutboundShape(request, body, body, body, "", reasoningreplay.ApplyDiagnostics{}, "https://build.example")
@@ -65,12 +67,16 @@ func TestResponsesOutboundShapeLogsSessionMetadataSafely(t *testing.T) {
 		`"prompt_cache_key_fingerprint":"` + diagnosticFingerprint("session-secret") + `"`,
 		`"grok_agent_id_fingerprint":"` + diagnosticFingerprint("agent-secret") + `"`,
 		`"grok_user_id_fingerprint":"` + diagnosticFingerprint("user-secret") + `"`,
+		`"grok_doom_loop_check_present":true`,
+		`"grok_exact_repetition_check_present":true`,
+		`"grok_doom_loop_check_fingerprint":"` + diagnosticFingerprint("doom-secret") + `"`,
+		`"grok_exact_repetition_check_fingerprint":"` + diagnosticFingerprint("repeat-secret") + `"`,
 	} {
 		if !strings.Contains(logText, field) {
 			t.Fatalf("missing %q in diagnostic: %s", field, logText)
 		}
 	}
-	for _, secret := range []string{"session-secret", "secret-content", "agent-secret", "user-secret"} {
+	for _, secret := range []string{"session-secret", "secret-content", "agent-secret", "user-secret", "doom-secret", "repeat-secret"} {
 		if strings.Contains(logText, secret) {
 			t.Fatalf("diagnostic leaked %q: %s", secret, logText)
 		}
