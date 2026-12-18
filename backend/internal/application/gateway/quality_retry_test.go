@@ -2162,7 +2162,8 @@ func TestMultiTurnMissingReasoningCoolsDegradedAccounts(t *testing.T) {
 	})
 	body := []byte(`{"model":"grok-4.7","stream":true,"reasoning":{"effort":"xhigh"},"input":[{"type":"message","role":"user","content":"continue"},{"type":"function_call","call_id":"call_1","name":"bash","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)
 	result, err := fixture.service.CreateResponse(t.Context(), Input{
-		RequestID: "multi-turn-missing-reasoning", ClientKey: fixture.key, PublicModel: "grok-4.7", Streaming: true, Body: body,
+		RequestID: "multi-turn-missing-reasoning", ClientKey: fixture.key, PublicModel: "grok-4.7", Streaming: true,
+		PromptCacheSeed: "client-session", Body: body,
 	})
 	var failure *UpstreamFailure
 	if result != nil || !errors.As(err, &failure) || failure.Code != ErrorQualityDegraded || failure.HTTPStatus != http.StatusServiceUnavailable {
@@ -2171,6 +2172,27 @@ func TestMultiTurnMissingReasoningCoolsDegradedAccounts(t *testing.T) {
 	attempts := fixture.adapter.Attempts()
 	if len(attempts) != 3 {
 		t.Fatalf("multi-turn missing reasoning must respect max attempts, attempts=%v", attempts)
+	}
+	keys := fixture.adapter.PromptCacheKeys()
+	if len(keys) != len(attempts) || keys[0] == "" {
+		t.Fatalf("multi-turn retry lost prompt-cache session: keys=%v attempts=%v", keys, attempts)
+	}
+	for _, key := range keys[1:] {
+		if key != keys[0] {
+			t.Fatalf("multi-turn retry changed prompt-cache session: keys=%v", keys)
+		}
+	}
+	idempotencyIDs := fixture.adapter.IdempotencyIDs()
+	if len(idempotencyIDs) != len(attempts) || idempotencyIDs[0] == "" {
+		t.Fatalf("multi-turn retry lost idempotency identity: ids=%v attempts=%v", idempotencyIDs, attempts)
+	}
+	for _, id := range idempotencyIDs[1:] {
+		if id != idempotencyIDs[0] {
+			t.Fatalf("multi-turn retry changed idempotency identity: ids=%v", idempotencyIDs)
+		}
+	}
+	if clears := fixture.adapter.ReasoningReplayClears(); len(clears) != 0 {
+		t.Fatalf("multi-turn retry cleared reasoning replay: %v", clears)
 	}
 	for _, id := range attempts {
 		credential, getErr := fixture.accounts.Get(t.Context(), id)

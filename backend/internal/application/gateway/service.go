@@ -1784,7 +1784,12 @@ attemptLoop:
 					// next account. A pure tool quality probe is different: the client
 					// has not seen or executed the call, so preserve the replay/session
 					// identity while trying another eligible account.
-					if !toolReasoningFailure {
+					// A client-visible continuation is also different: its full history
+					// (including opaque reasoning) belongs to one logical conversation.
+					// Switching prompt-cache/session identity here would silently create
+					// a new upstream turn while the client keeps sending the old history.
+					preserveLogicalIdentity := toolReasoningFailure || isMultiTurnContinuation
+					if !preserveLogicalIdentity {
 						if s.providers != nil {
 							s.providers.ClearReasoningReplay(ctx, route.Provider, route.UpstreamModel, reasoningReplayKey)
 						}
