@@ -40,6 +40,49 @@ func TestNormalizeResponsesRequest(t *testing.T) {
 	}
 }
 
+func TestNormalizeResponsesRequestPreservesNativeHistoryStatusOnlyWhenEnabled(t *testing.T) {
+	body := []byte(`{"model":"grok-4.7","reasoning":{"effort":"xhigh"},"input":[{"type":"message","role":"assistant","content":"done","status":"completed"},{"type":"reasoning","id":"reasoning-1","encrypted_content":"ciphertext","summary":[],"status":"completed"},{"type":"function_call","call_id":"call-1","name":"checkpoint","arguments":"{}","status":"completed"},{"type":"function_call_output","call_id":"call-1","output":"ok"}]}`)
+	for _, test := range []struct {
+		name     string
+		preserve bool
+	}{
+		{name: "default drops status", preserve: false},
+		{name: "experiment preserves status", preserve: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			normalized, _, err := normalizeResponsesRequestWithMetadataAndOptions(body, "grok-4.7", nil, test.preserve)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(normalized, &payload); err != nil {
+				t.Fatal(err)
+			}
+			items, ok := payload["input"].([]any)
+			if !ok || len(items) != 4 {
+				t.Fatalf("normalized input = %#v", payload["input"])
+			}
+			for index, raw := range items[:3] {
+				item, ok := raw.(map[string]any)
+				if !ok {
+					t.Fatalf("input[%d] = %#v", index, raw)
+				}
+				status, exists := item["status"]
+				if test.preserve {
+					if !exists || status != "completed" {
+						t.Fatalf("input[%d] status = %#v, exists=%t", index, status, exists)
+					}
+				} else if exists {
+					t.Fatalf("input[%d] unexpectedly preserved status: %#v", index, item)
+				}
+			}
+			if _, exists := items[3].(map[string]any)["status"]; exists {
+				t.Fatalf("function_call_output status should not be synthesized: %#v", items[3])
+			}
+		})
+	}
+}
+
 func TestNormalizeBuildReasoningEffort(t *testing.T) {
 	tests := []struct {
 		name   string

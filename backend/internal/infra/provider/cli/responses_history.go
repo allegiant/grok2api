@@ -48,7 +48,7 @@ func (c *responsesToolCompatibility) normalizeInputItems(items []any) ([]any, []
 			c.changed = true
 			rewritten = append(rewritten, converted)
 		case "reasoning":
-			converted := sanitizeReasoningInput(item)
+			converted := sanitizeReasoningInput(item, c.preserveNativeHistoryStatus)
 			c.changed = true
 			if converted != nil {
 				rewritten = append(rewritten, converted)
@@ -234,8 +234,11 @@ func (c *responsesToolCompatibility) normalizeFunctionCallInput(item map[string]
 		name = c.functionAlias(responsesToolIdentity{Kind: responsesFunctionTool, Namespace: namespace, Name: name})
 	}
 	// 按官方 Build 回放结构仅保留四个输入字段，避免输出态字段和私有元数据
-	// 干扰 Grok 的 untagged ModelInput 反序列化。
-	return map[string]any{"type": "function_call", "call_id": callID, "name": name, "arguments": arguments}, nil
+	// 干扰 Grok 的 untagged ModelInput 反序列化。status 仅在显式 A/B 开关
+	// 下保留，以便验证官方 CLI 的历史状态字段是否影响 continuation。
+	converted := map[string]any{"type": "function_call", "call_id": callID, "name": name, "arguments": arguments}
+	copyNativeHistoryStatus(item, converted, c.preserveNativeHistoryStatus)
+	return converted, nil
 }
 
 func (c *responsesToolCompatibility) normalizeCustomToolCallInput(item map[string]any, param string) (map[string]any, error) {
@@ -263,7 +266,7 @@ func (c *responsesToolCompatibility) normalizeCustomToolCallInput(item map[strin
 	}, nil
 }
 
-func sanitizeReasoningInput(item map[string]any) map[string]any {
+func sanitizeReasoningInput(item map[string]any, preserveNativeHistoryStatus bool) map[string]any {
 	// Keep ciphertext-backed reasoning native. Summary-only items are rewritten
 	// as assistant messages so the readable plan survives without sending a
 	// bare type=reasoning item that Grok Build may reject.
@@ -273,9 +276,11 @@ func sanitizeReasoningInput(item map[string]any) map[string]any {
 		if _, exists := converted["summary"]; !exists {
 			converted["summary"] = []any{}
 		}
+		copyNativeHistoryStatus(item, converted, preserveNativeHistoryStatus)
 		return converted
 	}
 	if portable, ok := portableReasoningSummaryMessage(converted); ok {
+		copyNativeHistoryStatus(item, portable, preserveNativeHistoryStatus)
 		return portable
 	}
 	return nil
@@ -310,6 +315,16 @@ func sanitizeNativeHistoryInput(item map[string]any, itemType string) map[string
 	converted := copyNonNullHistoryFields(item, fields...)
 	converted["type"] = itemType
 	return converted
+}
+
+func copyNativeHistoryStatus(item, converted map[string]any, enabled bool) {
+	if !enabled {
+		return
+	}
+	status, ok := item["status"].(string)
+	if ok {
+		converted["status"] = status
+	}
 }
 
 func copyNonNullHistoryFields(item map[string]any, fields ...string) map[string]any {

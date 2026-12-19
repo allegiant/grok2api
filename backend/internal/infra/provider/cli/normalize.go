@@ -18,6 +18,10 @@ func normalizeResponsesRequest(body []byte, model string) ([]byte, *responsesToo
 }
 
 func normalizeResponsesRequestWithMetadata(body []byte, model string, metadata *provider.NormalizedRequestMetadata) ([]byte, *responsesToolCompatibility, error) {
+	return normalizeResponsesRequestWithMetadataAndOptions(body, model, metadata, false)
+}
+
+func normalizeResponsesRequestWithMetadataAndOptions(body []byte, model string, metadata *provider.NormalizedRequestMetadata, preserveNativeHistoryStatus bool) ([]byte, *responsesToolCompatibility, error) {
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, nil, fmt.Errorf("解析 Responses 请求: %w", err)
@@ -51,7 +55,7 @@ func normalizeResponsesRequestWithMetadata(body []byte, model string, metadata *
 		delete(payload, "response_format")
 	}
 	patchReasoningTextTypes(payload)
-	compatibility, err := normalizeResponsesTools(payload)
+	compatibility, err := normalizeResponsesTools(payload, preserveNativeHistoryStatus)
 	if err != nil {
 		return nil, nil, err
 	}

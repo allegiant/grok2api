@@ -8,11 +8,12 @@ import (
 	"strings"
 )
 
-func normalizeResponsesTools(payload map[string]json.RawMessage) (*responsesToolCompatibility, error) {
+func normalizeResponsesTools(payload map[string]json.RawMessage, preserveNativeHistoryStatus bool) (*responsesToolCompatibility, error) {
 	if rawTools := payload["tools"]; len(rawTools) > 0 && strings.Contains(string(rawTools), "automation_update") {
 		slog.Info("DEBUG_RAW_AUTOMATION_TOOLS", "tools", string(rawTools))
 	}
 	compatibility := newResponsesToolCompatibility()
+	compatibility.preserveNativeHistoryStatus = preserveNativeHistoryStatus
 	tools, hasTools, err := decodeOptionalArray(payload["tools"], "tools")
 	if err != nil {
 		return nil, err

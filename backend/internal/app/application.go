@@ -211,10 +211,11 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 		BaseURL: cfg.Provider.Build.BaseURL, FallbackBaseURL: config.NormalizeBuildFallbackBaseURL(cfg.Provider.Build.FallbackBaseURL),
 		ClientVersion: cfg.Provider.Build.ClientVersion, ClientIdentifier: cfg.Provider.Build.ClientIdentifier,
 		TokenAuth: cfg.Provider.Build.TokenAuth, UserAgent: cfg.Provider.Build.UserAgent,
-		AgentIdentityScope:               cfg.Provider.Build.AgentIdentityScope,
-		DisableNativeSearchToolInjection: cfg.Provider.Build.DisableNativeSearchToolInjection,
-		ResponseHeaderTimeout:            cfg.Provider.Build.ResponseHeaderTimeout.Value(),
-		StreamIdleTimeout:                cfg.Provider.Build.StreamIdleTimeout.Value(),
+		AgentIdentityScope:                   cfg.Provider.Build.AgentIdentityScope,
+		DisableNativeSearchToolInjection:     cfg.Provider.Build.DisableNativeSearchToolInjection,
+		PreserveNativeResponsesHistoryStatus: cfg.Provider.Build.PreserveNativeResponsesHistoryStatus,
+		ResponseHeaderTimeout:                cfg.Provider.Build.ResponseHeaderTimeout.Value(),
+		StreamIdleTimeout:                    cfg.Provider.Build.StreamIdleTimeout.Value(),
 	}, cipher)
 	cliAdapter.SetLogger(logger)
 	cliAdapter.SetEgress(egressManager)
@@ -395,10 +396,11 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 			BaseURL: next.Provider.Build.BaseURL, FallbackBaseURL: config.NormalizeBuildFallbackBaseURL(next.Provider.Build.FallbackBaseURL),
 			ClientVersion: next.Provider.Build.ClientVersion, ClientIdentifier: next.Provider.Build.ClientIdentifier,
 			TokenAuth: next.Provider.Build.TokenAuth, UserAgent: next.Provider.Build.UserAgent,
-			AgentIdentityScope:               next.Provider.Build.AgentIdentityScope,
-			DisableNativeSearchToolInjection: next.Provider.Build.DisableNativeSearchToolInjection,
-			ResponseHeaderTimeout:            next.Provider.Build.ResponseHeaderTimeout.Value(),
-			StreamIdleTimeout:                next.Provider.Build.StreamIdleTimeout.Value(),
+			AgentIdentityScope:                   next.Provider.Build.AgentIdentityScope,
+			DisableNativeSearchToolInjection:     next.Provider.Build.DisableNativeSearchToolInjection,
+			PreserveNativeResponsesHistoryStatus: next.Provider.Build.PreserveNativeResponsesHistoryStatus,
+			ResponseHeaderTimeout:                next.Provider.Build.ResponseHeaderTimeout.Value(),
+			StreamIdleTimeout:                    next.Provider.Build.StreamIdleTimeout.Value(),
 		})
 		egressManager.UpdateBuildResponseHeaderTimeout(next.Provider.Build.ResponseHeaderTimeout.Value())
 		egressManager.UpdateBuildStreamIdleTimeout(next.Provider.Build.StreamIdleTimeout.Value())
