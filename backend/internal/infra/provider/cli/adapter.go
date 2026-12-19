@@ -44,12 +44,13 @@ type Config struct {
 	// AgentIdentityScope controls the upstream x-grok-agent-id isolation scope.
 	// "adapter" preserves the historical process/adapter identity; "account"
 	// derives one stable identity per Build account for the A/B experiment.
-	AgentIdentityScope                   string
-	UserAgent                            string
-	DisableNativeSearchToolInjection     bool
-	PreserveNativeResponsesHistoryStatus bool
-	ResponseHeaderTimeout                time.Duration
-	StreamIdleTimeout                    time.Duration
+	AgentIdentityScope                              string
+	UserAgent                                       string
+	DisableNativeSearchToolInjection                bool
+	PreserveNativeResponsesHistoryStatus            bool
+	DisableNativeResponsesEncryptedReasoningInclude bool
+	ResponseHeaderTimeout                           time.Duration
+	StreamIdleTimeout                               time.Duration
 }
 
 const (
@@ -273,8 +274,12 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			if err != nil {
 				return invalidResponsesResponse(err), nil
 			}
+			adapterConfig := a.config()
 			body, toolCompatibility, err = normalizeResponsesRequestWithMetadataAndOptions(
-				body, request.Model, request.NormalizedMetadata, a.config().PreserveNativeResponsesHistoryStatus,
+				body, request.Model, request.NormalizedMetadata, responsesNormalizationOptions{
+					preserveNativeHistoryStatus:                     adapterConfig.PreserveNativeResponsesHistoryStatus,
+					disableNativeResponsesEncryptedReasoningInclude: adapterConfig.DisableNativeResponsesEncryptedReasoningInclude,
+				},
 			)
 			if toolCompatibility != nil {
 				compactionRequested = toolCompatibility.compactionRequested

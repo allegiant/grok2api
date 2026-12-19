@@ -12,23 +12,32 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/infra/provider/conversation"
 )
 
+type responsesNormalizationOptions struct {
+	preserveNativeHistoryStatus                     bool
+	disableNativeResponsesEncryptedReasoningInclude bool
+}
+
 // normalizeResponsesRequest 改写路由字段和兼容别名，并为上游不支持的新工具协议建立请求级映射。
 func normalizeResponsesRequest(body []byte, model string) ([]byte, *responsesToolCompatibility, error) {
 	return normalizeResponsesRequestWithMetadata(body, model, nil)
 }
 
 func normalizeResponsesRequestWithMetadata(body []byte, model string, metadata *provider.NormalizedRequestMetadata) ([]byte, *responsesToolCompatibility, error) {
-	return normalizeResponsesRequestWithMetadataAndOptions(body, model, metadata, false)
+	return normalizeResponsesRequestWithMetadataAndOptions(body, model, metadata, responsesNormalizationOptions{})
 }
 
-func normalizeResponsesRequestWithMetadataAndOptions(body []byte, model string, metadata *provider.NormalizedRequestMetadata, preserveNativeHistoryStatus bool) ([]byte, *responsesToolCompatibility, error) {
+func normalizeResponsesRequestWithMetadataAndOptions(body []byte, model string, metadata *provider.NormalizedRequestMetadata, options responsesNormalizationOptions) ([]byte, *responsesToolCompatibility, error) {
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, nil, fmt.Errorf("解析 Responses 请求: %w", err)
 	}
+	clientIncludedEncryptedReasoning := responsesPayloadIncludesEncryptedReasoning(payload)
 	payload["model"] = mustJSON(model)
 	if _, err := normalizeBuildRequestPayloadWithMetadata(payload, model, conversation.OperationResponses, metadata); err != nil {
 		return nil, nil, err
+	}
+	if options.disableNativeResponsesEncryptedReasoningInclude && !clientIncludedEncryptedReasoning {
+		removeResponsesEncryptedReasoningInclude(payload)
 	}
 	if responseFormat, exists := payload["response_format"]; exists {
 		var text map[string]json.RawMessage
@@ -55,7 +64,7 @@ func normalizeResponsesRequestWithMetadataAndOptions(body []byte, model string, 
 		delete(payload, "response_format")
 	}
 	patchReasoningTextTypes(payload)
-	compatibility, err := normalizeResponsesTools(payload, preserveNativeHistoryStatus)
+	compatibility, err := normalizeResponsesTools(payload, options.preserveNativeHistoryStatus)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -64,6 +73,48 @@ func normalizeResponsesRequestWithMetadataAndOptions(body []byte, model string, 
 		return nil, nil, err
 	}
 	return normalized, compatibility, nil
+}
+
+func responsesPayloadIncludesEncryptedReasoning(payload map[string]json.RawMessage) bool {
+	var includes []string
+	if err := json.Unmarshal(payload["include"], &includes); err != nil {
+		return false
+	}
+	for _, value := range includes {
+		if value == "reasoning.encrypted_content" {
+			return true
+		}
+	}
+	return false
+}
+
+func removeResponsesEncryptedReasoningInclude(payload map[string]json.RawMessage) bool {
+	raw, exists := payload["include"]
+	if !exists {
+		return false
+	}
+	var includes []string
+	if err := json.Unmarshal(raw, &includes); err != nil {
+		return false
+	}
+	filtered := includes[:0]
+	removed := false
+	for _, value := range includes {
+		if value == "reasoning.encrypted_content" {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, value)
+	}
+	if !removed {
+		return false
+	}
+	if len(filtered) == 0 {
+		delete(payload, "include")
+	} else {
+		payload["include"] = mustJSON(filtered)
+	}
+	return true
 }
 
 // normalizeBuildRequest applies the stable compatibility boundary shared by Responses,

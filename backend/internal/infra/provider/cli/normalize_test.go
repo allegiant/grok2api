@@ -50,7 +50,7 @@ func TestNormalizeResponsesRequestPreservesNativeHistoryStatusOnlyWhenEnabled(t 
 		{name: "experiment preserves status", preserve: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			normalized, _, err := normalizeResponsesRequestWithMetadataAndOptions(body, "grok-4.7", nil, test.preserve)
+			normalized, _, err := normalizeResponsesRequestWithMetadataAndOptions(body, "grok-4.7", nil, responsesNormalizationOptions{preserveNativeHistoryStatus: test.preserve})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -80,6 +80,45 @@ func TestNormalizeResponsesRequestPreservesNativeHistoryStatusOnlyWhenEnabled(t 
 				t.Fatalf("function_call_output status should not be synthesized: %#v", items[3])
 			}
 		})
+	}
+}
+
+func TestNormalizeResponsesRequestEncryptedReasoningIncludeExperiment(t *testing.T) {
+	body := []byte(`{"model":"grok-4.7","input":[{"type":"message","role":"user","content":"hello"}]}`)
+	defaultBody, _, err := normalizeResponsesRequestWithMetadataAndOptions(body, "grok-4.7", nil, responsesNormalizationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledBody, _, err := normalizeResponsesRequestWithMetadataAndOptions(body, "grok-4.7", nil, responsesNormalizationOptions{disableNativeResponsesEncryptedReasoningInclude: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var defaultPayload, disabledPayload map[string]any
+	if err := json.Unmarshal(defaultBody, &defaultPayload); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(disabledBody, &disabledPayload); err != nil {
+		t.Fatal(err)
+	}
+	includes, ok := defaultPayload["include"].([]any)
+	if !ok || len(includes) != 1 || includes[0] != "reasoning.encrypted_content" {
+		t.Fatalf("default include = %#v", defaultPayload["include"])
+	}
+	if _, exists := disabledPayload["include"]; exists {
+		t.Fatalf("disabled experiment retained include: %#v", disabledPayload["include"])
+	}
+
+	explicit := []byte(`{"model":"grok-4.7","include":["reasoning.encrypted_content"],"input":[{"type":"message","role":"user","content":"hello"}]}`)
+	explicitBody, _, err := normalizeResponsesRequestWithMetadataAndOptions(explicit, "grok-4.7", nil, responsesNormalizationOptions{disableNativeResponsesEncryptedReasoningInclude: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var explicitPayload map[string]any
+	if err := json.Unmarshal(explicitBody, &explicitPayload); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := explicitPayload["include"]; !exists {
+		t.Fatal("explicit include was removed")
 	}
 }
 

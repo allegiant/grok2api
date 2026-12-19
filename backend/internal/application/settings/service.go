@@ -322,11 +322,12 @@ func applyDomainConfig(base config.Config, value settingsdomain.Config) config.C
 		BaseURL: value.ProviderBuild.BaseURL, FallbackBaseURL: config.NormalizeBuildFallbackBaseURL(value.ProviderBuild.FallbackBaseURL),
 		ClientVersion: value.ProviderBuild.ClientVersion, ClientIdentifier: value.ProviderBuild.ClientIdentifier,
 		TokenAuth: value.ProviderBuild.TokenAuth, UserAgent: value.ProviderBuild.UserAgent,
-		AgentIdentityScope:                   base.Provider.Build.AgentIdentityScope,
-		DisableNativeSearchToolInjection:     base.Provider.Build.DisableNativeSearchToolInjection,
-		PreserveNativeResponsesHistoryStatus: base.Provider.Build.PreserveNativeResponsesHistoryStatus,
-		ResponseHeaderTimeout:                config.Duration(value.ProviderBuild.ResponseHeaderTimeout),
-		StreamIdleTimeout:                    config.Duration(value.ProviderBuild.StreamIdleTimeout),
+		AgentIdentityScope:                              base.Provider.Build.AgentIdentityScope,
+		DisableNativeSearchToolInjection:                base.Provider.Build.DisableNativeSearchToolInjection,
+		PreserveNativeResponsesHistoryStatus:            base.Provider.Build.PreserveNativeResponsesHistoryStatus,
+		DisableNativeResponsesEncryptedReasoningInclude: base.Provider.Build.DisableNativeResponsesEncryptedReasoningInclude,
+		ResponseHeaderTimeout:                           config.Duration(value.ProviderBuild.ResponseHeaderTimeout),
+		StreamIdleTimeout:                               config.Duration(value.ProviderBuild.StreamIdleTimeout),
 	}
 	if value.ProviderBuild.DisableNativeSearchToolInjection != nil {
 		base.Provider.Build.DisableNativeSearchToolInjection = *value.ProviderBuild.DisableNativeSearchToolInjection
