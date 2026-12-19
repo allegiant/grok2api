@@ -251,7 +251,7 @@ func TestAutoDisableValidatesRequestPolicyWithoutSidecar(t *testing.T) {
 		change func(*QualityGuardConfig)
 	}{
 		{"retry limit", func(c *QualityGuardConfig) { c.RequestRetry.MaxAttempts = 7 }},
-		{"hold timeout", func(c *QualityGuardConfig) { c.RequestRetry.HoldTimeout = Duration(61 * time.Second) }},
+		{"hold timeout", func(c *QualityGuardConfig) { c.RequestRetry.HoldTimeout = Duration(time.Minute) }},
 		{"output floor", func(c *QualityGuardConfig) { c.RequestRetry.MinOutputTokens = 1 }},
 		{"negative late text floor", func(c *QualityGuardConfig) { c.RequestRetry.LateTextMinOutputTokens = -1 }},
 		{"excessive late text floor", func(c *QualityGuardConfig) { c.RequestRetry.LateTextMinOutputTokens = 257 }},
@@ -266,16 +266,6 @@ func TestAutoDisableValidatesRequestPolicyWithoutSidecar(t *testing.T) {
 				t.Fatal("invalid active request-path policy must be rejected even when the sidecar is disabled")
 			}
 		})
-	}
-}
-
-func TestQualityGuardRequestRetryAllowsSixtySecondHold(t *testing.T) {
-	t.Parallel()
-	cfg := defaultConfig().QualityGuard
-	cfg.RequestRetry.Enabled = true
-	cfg.RequestRetry.HoldTimeout = Duration(60 * time.Second)
-	if err := validateQualityGuardConfig(cfg); err != nil {
-		t.Fatalf("60s hold timeout should be valid: %v", err)
 	}
 }
 
