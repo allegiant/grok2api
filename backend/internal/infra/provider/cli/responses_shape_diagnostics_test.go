@@ -58,7 +58,7 @@ func TestInspectResponsesInputShapeSemanticFingerprintTracksWireContract(t *test
 	if first.ItemFieldPresenceSequence == "" || first.ItemFieldPresenceSequence != second.ItemFieldPresenceSequence || first.ToolFieldPresenceSequence != second.ToolFieldPresenceSequence {
 		t.Fatalf("content changed field-presence sequences: first=%+v second=%+v", first, second)
 	}
-	if !strings.Contains(first.ItemFieldPresenceSequence, "reasoning{") || !strings.Contains(first.ItemFieldPresenceSequence, "encrypted_content") || !strings.Contains(first.ItemFieldPresenceSequence, "function_call{") || !strings.Contains(first.ItemFieldPresenceSequence, "function_call_output{") {
+	if !strings.Contains(first.ItemFieldPresenceSequence, "reasoning{") || !strings.Contains(first.ItemFieldPresenceSequence, "id") || !strings.Contains(first.ItemFieldPresenceSequence, "encrypted_content") || !strings.Contains(first.ItemFieldPresenceSequence, "function_call{") || !strings.Contains(first.ItemFieldPresenceSequence, "function_call_output{") {
 		t.Fatalf("missing history field-presence detail: %q", first.ItemFieldPresenceSequence)
 	}
 }

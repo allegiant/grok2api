@@ -118,7 +118,7 @@ func inspectResponsesInputShape(body []byte) responsesWireShape {
 		}
 		itemTypes = append(itemTypes, typeName)
 		presentFields := make([]string, 0, 12)
-		for _, fieldName := range []string{"type", "role", "content", "encrypted_content", "summary", "call_id", "name", "arguments", "input", "output", "status", "phase"} {
+		for _, fieldName := range []string{"type", "id", "role", "content", "encrypted_content", "summary", "call_id", "name", "arguments", "input", "output", "status", "phase"} {
 			if _, ok := fields[fieldName]; ok {
 				presentFields = append(presentFields, fieldName)
 			}
