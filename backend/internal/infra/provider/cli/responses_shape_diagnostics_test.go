@@ -36,6 +36,27 @@ func TestInspectResponsesInputShapeFingerprintIgnoresContentButKeepsOrder(t *tes
 	}
 }
 
+func TestInspectResponsesInputShapeSemanticFingerprintTracksWireContract(t *testing.T) {
+	base := []byte(`{"model":"grok-4.7","store":false,"include":["reasoning.encrypted_content"],"reasoning":{"effort":"xhigh"},"tool_choice":"auto","tools":[{"type":"function","name":"checkpoint","parameters":{"type":"object"}}],"input":[{"type":"message","role":"user","content":"secret-a"},{"type":"reasoning","id":"r1","summary":[],"encrypted_content":"cipher-a"},{"type":"function_call","id":"fc1","call_id":"c1","name":"checkpoint","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"result-a"}]}`)
+	contentChanged := []byte(`{"model":"grok-4.7","store":false,"include":["reasoning.encrypted_content"],"reasoning":{"effort":"xhigh"},"tool_choice":"auto","tools":[{"type":"function","name":"other","parameters":{"type":"object"}}],"input":[{"type":"message","role":"user","content":"secret-b"},{"type":"reasoning","id":"r2","summary":[],"encrypted_content":"cipher-b"},{"type":"function_call","id":"fc2","call_id":"c2","name":"other","arguments":"{\"x\":1}"},{"type":"function_call_output","call_id":"c2","output":"result-b"}]}`)
+	changedContract := []byte(`{"model":"grok-4.7","store":true,"reasoning":{"effort":"xhigh","summary":"concise"},"tool_choice":{"type":"allowed_tools","tools":[]},"tools":[{"type":"function","name":"checkpoint","parameters":{"type":"object"}}],"input":[{"type":"message","role":"user","content":"secret-a"},{"type":"reasoning","id":"r1","summary":[],"encrypted_content":"cipher-a"},{"type":"function_call","id":"fc1","call_id":"c1","name":"checkpoint","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"result-a"}]}`)
+	first := inspectResponsesInputShape(base)
+	second := inspectResponsesInputShape(contentChanged)
+	third := inspectResponsesInputShape(changedContract)
+	if first.SemanticFingerprint == "" || first.SemanticFingerprint != second.SemanticFingerprint {
+		t.Fatalf("content changed semantic fingerprint: first=%q second=%q", first.SemanticFingerprint, second.SemanticFingerprint)
+	}
+	if first.SemanticFingerprint == third.SemanticFingerprint {
+		t.Fatalf("wire contract change did not change semantic fingerprint: first=%q third=%q", first.SemanticFingerprint, third.SemanticFingerprint)
+	}
+	if first.TopLevelFieldPresence == third.TopLevelFieldPresence || first.ToolChoiceShape != "string" || third.ToolChoiceShape != "object" || !first.StoreFalse || third.StoreFalse {
+		t.Fatalf("semantic shape = first=%+v third=%+v", first, third)
+	}
+	if !first.IncludeReasoningEncrypted || !second.IncludeReasoningEncrypted || third.IncludeReasoningEncrypted {
+		t.Fatalf("include reasoning shape = first=%t second=%t third=%t", first.IncludeReasoningEncrypted, second.IncludeReasoningEncrypted, third.IncludeReasoningEncrypted)
+	}
+}
+
 func TestResponsesOutboundShapeLogsSessionMetadataSafely(t *testing.T) {
 	var logs strings.Builder
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))

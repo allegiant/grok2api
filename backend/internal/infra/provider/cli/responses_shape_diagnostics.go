@@ -36,6 +36,13 @@ type responsesWireShape struct {
 	UnmatchedCallIDs          int
 	OrphanOutputCallIDs       int
 	DuplicateCallIDs          int
+	TopLevelFieldPresence     string
+	ReasoningFieldPresence    string
+	ToolChoiceShape           string
+	StorePresent              bool
+	StoreFalse                bool
+	IncludeReasoningEncrypted bool
+	SemanticFingerprint       string
 }
 
 const maxDiagnosticItemTypeSequenceBytes = 256
@@ -45,10 +52,39 @@ func inspectResponsesInputShape(body []byte) responsesWireShape {
 		Input []json.RawMessage `json:"input"`
 		Tools []json.RawMessage `json:"tools"`
 	}
-	if json.Unmarshal(body, &payload) != nil {
+	var root map[string]json.RawMessage
+	if json.Unmarshal(body, &payload) != nil || json.Unmarshal(body, &root) != nil {
 		return responsesWireShape{}
 	}
 	shape := responsesWireShape{HasInput: payload.Input != nil, InputItems: len(payload.Input), ToolDeclarations: len(payload.Tools)}
+	shape.TopLevelFieldPresence = jsonFieldPresence(root, []string{
+		"model", "input", "tools", "tool_choice", "store", "include", "reasoning", "response_format", "previous_response_id", "instructions", "truncation", "parallel_tool_calls",
+	})
+	if reasoning, ok := root["reasoning"]; ok {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(reasoning, &fields) == nil {
+			shape.ReasoningFieldPresence = jsonFieldPresence(fields, []string{"effort", "summary", "verbosity"})
+		}
+	}
+	if raw, ok := root["tool_choice"]; ok {
+		shape.ToolChoiceShape = jsonValueKind(raw)
+	}
+	if raw, ok := root["store"]; ok {
+		shape.StorePresent = true
+		var value bool
+		shape.StoreFalse = json.Unmarshal(raw, &value) == nil && !value
+	}
+	if raw, ok := root["include"]; ok {
+		var values []string
+		if json.Unmarshal(raw, &values) == nil {
+			for _, value := range values {
+				if value == "reasoning.encrypted_content" {
+					shape.IncludeReasoningEncrypted = true
+					break
+				}
+			}
+		}
+	}
 	itemTypes := make([]string, 0, len(payload.Input))
 	structureItems := make([]string, 0, len(payload.Input))
 	callIDs := make(map[string]struct{})
@@ -161,7 +197,48 @@ func inspectResponsesInputShape(body []byte) responsesWireShape {
 	}
 	canonical := strings.Join(structureItems, "|") + "||" + strings.Join(toolStructure, "|") + "||pairs=" + strconv.Itoa(shape.UnmatchedCallIDs) + "," + strconv.Itoa(shape.OrphanOutputCallIDs) + "," + strconv.Itoa(shape.DuplicateCallIDs)
 	shape.StructureFingerprint = diagnosticFingerprint(canonical)
+	semantic := strings.Join([]string{
+		shape.TopLevelFieldPresence,
+		shape.ReasoningFieldPresence,
+		shape.ToolChoiceShape,
+		strconv.FormatBool(shape.StorePresent),
+		strconv.FormatBool(shape.StoreFalse),
+		strconv.FormatBool(shape.IncludeReasoningEncrypted),
+		shape.StructureFingerprint,
+	}, "||")
+	shape.SemanticFingerprint = diagnosticFingerprint(semantic)
 	return shape
+}
+
+func jsonFieldPresence(fields map[string]json.RawMessage, orderedNames []string) string {
+	present := make([]string, 0, len(orderedNames))
+	for _, name := range orderedNames {
+		if _, ok := fields[name]; ok {
+			present = append(present, name)
+		}
+	}
+	return strings.Join(present, ",")
+}
+
+func jsonValueKind(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "missing"
+	}
+	switch trimmed[0] {
+	case '{':
+		return "object"
+	case '[':
+		return "array"
+	case '"':
+		return "string"
+	case 't', 'f':
+		return "bool"
+	case 'n':
+		return "null"
+	default:
+		return "number"
+	}
 }
 
 func (s responsesWireShape) inputTypesPresent() bool {
@@ -256,6 +333,27 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 		"raw_body_bytes", len(rawBody),
 		"normalized_body_bytes", len(normalizedBody),
 		"outbound_body_bytes", len(outboundBody),
+		"raw_top_level_fields", raw.TopLevelFieldPresence,
+		"normalized_top_level_fields", normalized.TopLevelFieldPresence,
+		"outbound_top_level_fields", outbound.TopLevelFieldPresence,
+		"raw_reasoning_fields", raw.ReasoningFieldPresence,
+		"normalized_reasoning_fields", normalized.ReasoningFieldPresence,
+		"outbound_reasoning_fields", outbound.ReasoningFieldPresence,
+		"raw_tool_choice_shape", raw.ToolChoiceShape,
+		"normalized_tool_choice_shape", normalized.ToolChoiceShape,
+		"outbound_tool_choice_shape", outbound.ToolChoiceShape,
+		"raw_store_present", raw.StorePresent,
+		"normalized_store_present", normalized.StorePresent,
+		"outbound_store_present", outbound.StorePresent,
+		"raw_store_false", raw.StoreFalse,
+		"normalized_store_false", normalized.StoreFalse,
+		"outbound_store_false", outbound.StoreFalse,
+		"raw_include_reasoning_encrypted", raw.IncludeReasoningEncrypted,
+		"normalized_include_reasoning_encrypted", normalized.IncludeReasoningEncrypted,
+		"outbound_include_reasoning_encrypted", outbound.IncludeReasoningEncrypted,
+		"raw_semantic_fingerprint", raw.SemanticFingerprint,
+		"normalized_semantic_fingerprint", normalized.SemanticFingerprint,
+		"outbound_semantic_fingerprint", outbound.SemanticFingerprint,
 		"raw_item_type_sequence", raw.ItemTypeSequence,
 		"normalized_item_type_sequence", normalized.ItemTypeSequence,
 		"outbound_item_type_sequence", outbound.ItemTypeSequence,
