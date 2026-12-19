@@ -315,8 +315,12 @@ func (c *responsesToolCompatibility) normalizeFunctionLikeCallOutputInput(item m
 	if err != nil {
 		return nil, err
 	}
-	// 按官方 Build 回放结构重建，不携带输出态 id/status。
-	return map[string]any{"type": "function_call_output", "call_id": callID, "output": output}, nil
+	// 按官方 Build 回放结构重建；官方 Responses 历史的 id/status 仅在
+	// 显式 A/B 开关下保留。
+	converted := map[string]any{"type": "function_call_output", "call_id": callID, "output": output}
+	copyNativeHistoryID(item, converted, c.preserveNativeHistoryStatus)
+	copyNativeHistoryStatus(item, converted, c.preserveNativeHistoryStatus)
+	return converted, nil
 }
 
 // isFunctionCallOutputContentArray 区分 Responses 内容数组与普通结构化 JSON 数组。

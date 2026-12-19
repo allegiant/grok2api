@@ -40,14 +40,14 @@ func TestNormalizeResponsesRequest(t *testing.T) {
 	}
 }
 
-func TestNormalizeResponsesRequestPreservesNativeHistoryStatusOnlyWhenEnabled(t *testing.T) {
-	body := []byte(`{"model":"grok-4.7","reasoning":{"effort":"xhigh"},"input":[{"type":"message","role":"assistant","content":"done","status":"completed"},{"type":"reasoning","id":"reasoning-1","encrypted_content":"ciphertext","summary":[],"status":"completed"},{"type":"function_call","call_id":"call-1","name":"checkpoint","arguments":"{}","status":"completed"},{"type":"function_call_output","call_id":"call-1","output":"ok"}]}`)
+func TestNormalizeResponsesRequestPreservesNativeHistoryStatusAndIDsOnlyWhenEnabled(t *testing.T) {
+	body := []byte(`{"model":"grok-4.7","reasoning":{"effort":"xhigh"},"input":[{"type":"message","id":"message-1","role":"assistant","content":"done","status":"completed"},{"type":"reasoning","id":"reasoning-1","encrypted_content":"ciphertext","summary":[],"status":"completed"},{"type":"function_call","id":"function-1","call_id":"call-1","name":"checkpoint","arguments":"{}","status":"completed"},{"type":"function_call_output","id":"output-1","call_id":"call-1","output":"ok","status":"completed"}]}`)
 	for _, test := range []struct {
 		name     string
 		preserve bool
 	}{
-		{name: "default drops status", preserve: false},
-		{name: "experiment preserves status", preserve: true},
+		{name: "default drops native status and ids", preserve: false},
+		{name: "experiment preserves native status and ids", preserve: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			normalized, _, err := normalizeResponsesRequestWithMetadataAndOptions(body, "grok-4.7", nil, responsesNormalizationOptions{preserveNativeHistoryStatus: test.preserve})
@@ -62,22 +62,28 @@ func TestNormalizeResponsesRequestPreservesNativeHistoryStatusOnlyWhenEnabled(t 
 			if !ok || len(items) != 4 {
 				t.Fatalf("normalized input = %#v", payload["input"])
 			}
-			for index, raw := range items[:3] {
+			wantIDs := []string{"message-1", "reasoning-1", "function-1", "output-1"}
+			for index, raw := range items {
 				item, ok := raw.(map[string]any)
 				if !ok {
 					t.Fatalf("input[%d] = %#v", index, raw)
 				}
-				status, exists := item["status"]
+				status, statusExists := item["status"]
+				id, idExists := item["id"]
 				if test.preserve {
-					if !exists || status != "completed" {
-						t.Fatalf("input[%d] status = %#v, exists=%t", index, status, exists)
+					if !statusExists || status != "completed" {
+						t.Fatalf("input[%d] status = %#v, exists=%t", index, status, statusExists)
 					}
-				} else if exists {
+				} else if statusExists {
 					t.Fatalf("input[%d] unexpectedly preserved status: %#v", index, item)
 				}
-			}
-			if _, exists := items[3].(map[string]any)["status"]; exists {
-				t.Fatalf("function_call_output status should not be synthesized: %#v", items[3])
+				if test.preserve || index == 1 {
+					if !idExists || id != wantIDs[index] {
+						t.Fatalf("input[%d] id = %#v, exists=%t", index, id, idExists)
+					}
+				} else if idExists {
+					t.Fatalf("input[%d] unexpectedly preserved id: %#v", index, item)
+				}
 			}
 		})
 	}

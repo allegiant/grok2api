@@ -234,9 +234,10 @@ func (c *responsesToolCompatibility) normalizeFunctionCallInput(item map[string]
 		name = c.functionAlias(responsesToolIdentity{Kind: responsesFunctionTool, Namespace: namespace, Name: name})
 	}
 	// 按官方 Build 回放结构仅保留四个输入字段，避免输出态字段和私有元数据
-	// 干扰 Grok 的 untagged ModelInput 反序列化。status 仅在显式 A/B 开关
-	// 下保留，以便验证官方 CLI 的历史状态字段是否影响 continuation。
+	// 干扰 Grok 的 untagged ModelInput 反序列化。官方历史的 id/status 仅在
+	// 显式 A/B 开关下保留，以便验证它们是否影响 continuation。
 	converted := map[string]any{"type": "function_call", "call_id": callID, "name": name, "arguments": arguments}
+	copyNativeHistoryID(item, converted, c.preserveNativeHistoryStatus)
 	copyNativeHistoryStatus(item, converted, c.preserveNativeHistoryStatus)
 	return converted, nil
 }
@@ -315,6 +316,16 @@ func sanitizeNativeHistoryInput(item map[string]any, itemType string) map[string
 	converted := copyNonNullHistoryFields(item, fields...)
 	converted["type"] = itemType
 	return converted
+}
+
+func copyNativeHistoryID(item, converted map[string]any, enabled bool) {
+	if !enabled {
+		return
+	}
+	id, ok := item["id"].(string)
+	if ok {
+		converted["id"] = id
+	}
 }
 
 func copyNativeHistoryStatus(item, converted map[string]any, enabled bool) {

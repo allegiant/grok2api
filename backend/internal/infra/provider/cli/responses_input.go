@@ -70,9 +70,10 @@ func (c *responsesToolCompatibility) normalizeMessageInput(item map[string]any, 
 	if err != nil {
 		return nil, err
 	}
-	// 仅按白名单重建，避免 Codex 的 phase、metadata、id 等非输入字段
-	// 进入 Grok ModelInput。status 仅在显式 A/B 开关下保留。
+	// 仅按白名单重建，避免 Codex 的 phase、metadata 等非输入字段进入
+	// Grok ModelInput。官方历史的 id/status 仅在显式 A/B 开关下保留。
 	converted := map[string]any{"type": "message", "role": role, "content": content}
+	copyNativeHistoryID(item, converted, c.preserveNativeHistoryStatus)
 	copyNativeHistoryStatus(item, converted, c.preserveNativeHistoryStatus)
 	return converted, nil
 }

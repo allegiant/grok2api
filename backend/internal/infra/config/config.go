@@ -161,8 +161,8 @@ type BuildProviderConfig struct {
 	// x_search/web_search for prompt-cache routing. Client-declared tools stay.
 	// Default false keeps the historical official-Build cache route behavior.
 	DisableNativeSearchToolInjection bool `yaml:"disableNativeSearchToolInjection"`
-	// PreserveNativeResponsesHistoryStatus keeps status fields emitted by the
-	// official Responses client in historical input items for an A/B test.
+	// PreserveNativeResponsesHistoryStatus keeps status and identity fields emitted
+	// by the official Responses client in historical input items for an A/B test.
 	PreserveNativeResponsesHistoryStatus bool `yaml:"preserveNativeResponsesHistoryStatus"`
 	// DisableNativeResponsesEncryptedReasoningInclude stops the Build adapter
 	// from adding reasoning.encrypted_content when the client omitted include.
