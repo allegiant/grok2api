@@ -19,11 +19,13 @@ import (
 )
 
 const (
-	ErrorQualityDegraded      = "quality_degraded"
-	qualityRetryFailOpen      = "fail_open"
-	qualityRetryFailClosed    = "fail_closed"
-	defaultQualityMaxAttempts = 6
-	defaultQualityHoldTimeout = 30 * time.Second
+	ErrorQualityDegraded                   = "quality_degraded"
+	qualityRetryFailOpen                   = "fail_open"
+	qualityRetryFailClosed                 = "fail_closed"
+	defaultQualityMaxAttempts              = 6
+	defaultQualityHoldTimeout              = 30 * time.Second
+	defaultContinuationRecoveryAfter       = 2
+	defaultContinuationRecoveryMaxAttempts = 1
 	// An observation timeout has no usage report, so the account only leaves
 	// the current request. A few minutes keeps the next request from drawing it.
 	qualityObservationPause = 3 * time.Minute
@@ -65,6 +67,12 @@ type QualityRetryRuntime struct {
 	IdleAccountCooldown             time.Duration
 	MinEncryptedBytes               int
 	EncryptedBytesPerReasoningToken int
+	// ContinuationRecoveryEnabled enables one bounded upstream identity fork
+	// after confirmed zero-reasoning failures on distinct accounts. It never
+	// changes the client-facing session or request history.
+	ContinuationRecoveryEnabled     bool
+	ContinuationRecoveryAfter       int
+	ContinuationRecoveryMaxAttempts int
 	SoftTPS                         float64
 	HardTPS                         float64
 	MinGenerationMS                 int64
@@ -145,6 +153,15 @@ func normalizeQualityRetry(cfg QualityRetryRuntime) QualityRetryRuntime {
 	}
 	if cfg.EncryptedBytesPerReasoningToken <= 0 {
 		cfg.EncryptedBytesPerReasoningToken = defaultEncryptedBytesPerReasoningToken
+	}
+	if cfg.ContinuationRecoveryAfter <= 0 {
+		cfg.ContinuationRecoveryAfter = defaultContinuationRecoveryAfter
+	}
+	if cfg.ContinuationRecoveryMaxAttempts <= 0 {
+		cfg.ContinuationRecoveryMaxAttempts = defaultContinuationRecoveryMaxAttempts
+	}
+	if cfg.ContinuationRecoveryMaxAttempts > defaultContinuationRecoveryMaxAttempts {
+		cfg.ContinuationRecoveryMaxAttempts = defaultContinuationRecoveryMaxAttempts
 	}
 	if cfg.SoftTPS <= 0 {
 		cfg.SoftTPS = audit.DefaultDegradeSoftTPS

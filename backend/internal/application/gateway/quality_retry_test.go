@@ -2205,6 +2205,99 @@ func TestMultiTurnMissingReasoningCoolsDegradedAccounts(t *testing.T) {
 	}
 }
 
+func TestContinuationRecoveryForksUpstreamIdentityAfterConfirmedFailures(t *testing.T) {
+	bad := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "xhigh", body: sse(
+		`data: {"type":"response.output_text.delta","delta":"bad continuation"}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":42,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)}
+	good := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "xhigh", body: sse(
+		`data: {"type":"response.reasoning_text.delta","delta":"recovered plan"}`,
+		`data: {"type":"response.output_text.delta","delta":"recovered answer"}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":20,"output_tokens_details":{"reasoning_tokens":5}}}}`,
+	)}
+	fixture := newQualityAttemptFixture(t, bad, bad, good)
+	fixture.service.UpdateQualityRetry(QualityRetryRuntime{
+		Enabled: true, AutoDisable: false, MaxAttempts: 3, MinOutputTokens: 8,
+		OnExhausted: qualityRetryFailClosed, HoldTimeout: time.Second,
+		ContinuationRecoveryEnabled: true, ContinuationRecoveryAfter: 2, ContinuationRecoveryMaxAttempts: 1,
+	})
+	body := []byte(`{"model":"grok-4.7","stream":true,"reasoning":{"effort":"xhigh"},"input":[{"type":"message","role":"user","content":"continue"},{"type":"reasoning","summary":[{"type":"summary_text","text":"prior plan"}],"encrypted_content":"opaque-reasoning"},{"type":"function_call","call_id":"call_1","name":"bash","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)
+	result, err := fixture.service.CreateResponse(t.Context(), Input{
+		RequestID: "continuation-recovery", ClientKey: fixture.key, PublicModel: "grok-4.7", Streaming: true,
+		PromptCacheSeed: "client-session", Body: body,
+	})
+	if err != nil {
+		t.Fatalf("continuation recovery should deliver the recovered response: %v", err)
+	}
+	defer result.Body.Close()
+	wire, readErr := io.ReadAll(result.Body)
+	result.Finalize(Usage{Reported: true, OutputTokens: 20, ReasoningTokens: 5}, "", "")
+	if readErr != nil || !strings.Contains(string(wire), "recovered answer") {
+		t.Fatalf("unexpected recovered response: %q, err=%v", wire, readErr)
+	}
+	attempts := fixture.adapter.Attempts()
+	if len(attempts) != 3 {
+		t.Fatalf("attempts=%v, want three bounded attempts", attempts)
+	}
+	keys := fixture.adapter.PromptCacheKeys()
+	if len(keys) != 3 || keys[0] == "" || keys[0] != keys[1] || keys[2] != nextContinuationRecoverySession(keys[0], 1) {
+		t.Fatalf("unexpected recovery prompt-cache keys=%v", keys)
+	}
+	idempotencyIDs := fixture.adapter.IdempotencyIDs()
+	if len(idempotencyIDs) != 3 || idempotencyIDs[0] == "" || idempotencyIDs[0] != idempotencyIDs[1] || idempotencyIDs[1] != idempotencyIDs[2] {
+		t.Fatalf("recovery changed logical idempotency identity: %v", idempotencyIDs)
+	}
+	if clears := fixture.adapter.ReasoningReplayClears(); len(clears) != 0 {
+		t.Fatalf("recovery cleared encrypted reasoning replay: %v", clears)
+	}
+	for _, id := range attempts[:2] {
+		credential, getErr := fixture.accounts.Get(t.Context(), id)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		if !credential.Enabled || credential.CooldownUntil == nil || credential.LastError != lastErrorMissingThinking {
+			t.Fatalf("confirmed failed account was not cooled %d: %+v", id, credential)
+		}
+	}
+	last, getErr := fixture.accounts.Get(t.Context(), attempts[2])
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	if last.CooldownUntil != nil || last.LastError == lastErrorMissingThinking {
+		t.Fatalf("recovered account was penalized: %+v", last)
+	}
+}
+
+func TestContinuationRecoveryDoesNotTriggerOnObservationTimeout(t *testing.T) {
+	timeout := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "xhigh", headerDelay: 20 * time.Millisecond, body: ""}
+	good := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "xhigh", body: sse(
+		`data: {"type":"response.reasoning_text.delta","delta":"plan"}`,
+		`data: {"type":"response.output_text.delta","delta":"answer"}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":20,"output_tokens_details":{"reasoning_tokens":5}}}}`,
+	)}
+	fixture := newQualityAttemptFixture(t, timeout, good)
+	fixture.service.UpdateQualityRetry(QualityRetryRuntime{
+		Enabled: true, AutoDisable: true, MaxAttempts: 2, MinOutputTokens: 8,
+		OnExhausted: qualityRetryFailClosed, HoldTimeout: time.Millisecond,
+		ContinuationRecoveryEnabled: true, ContinuationRecoveryAfter: 1, ContinuationRecoveryMaxAttempts: 1,
+	})
+	body := []byte(`{"model":"grok-4.7","stream":true,"reasoning":{"effort":"xhigh"},"input":[{"type":"message","role":"user","content":"continue"},{"type":"reasoning","encrypted_content":"opaque-reasoning"},{"type":"function_call","call_id":"call_1","name":"bash","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)
+	result, err := fixture.service.CreateResponse(t.Context(), Input{
+		RequestID: "continuation-timeout", ClientKey: fixture.key, PublicModel: "grok-4.7", Streaming: true,
+		PromptCacheSeed: "client-session", Body: body,
+	})
+	if err != nil {
+		t.Fatalf("timeout should rotate to healthy account: %v", err)
+	}
+	defer result.Body.Close()
+	_, _ = io.ReadAll(result.Body)
+	result.Finalize(Usage{Reported: true, OutputTokens: 20, ReasoningTokens: 5}, "", "")
+	keys := fixture.adapter.PromptCacheKeys()
+	if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
+		t.Fatalf("observation timeout unexpectedly forked session: %v", keys)
+	}
+}
+
 func TestMultiTurnPureToolZeroReasoningRetriesBeforeDelivery(t *testing.T) {
 	badTool := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "xhigh", body: sse(
 		`data: {"type":"response.output_item.added","item":{"id":"fc_bad","type":"function_call","call_id":"call_bad","name":"bash","arguments":"{}"}}`,

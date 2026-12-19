@@ -88,6 +88,17 @@ func (o qualityObservation) penalizesAccount() bool {
 	return o.rule == qualityZeroReasoningToolRule || o.hasTextForPenalty()
 }
 
+// isConfirmedContinuationFailure requires a completed protocol response with
+// explicit zero reasoning. Observation timeouts and incomplete streams do not
+// qualify for an upstream identity recovery probe.
+func (o qualityObservation) isConfirmedContinuationFailure() bool {
+	if o.rule != "missing_reasoning" && o.rule != qualityZeroReasoningToolRule {
+		return false
+	}
+	return o.signals.Terminal && o.signals.Completed && o.signals.UsageReported &&
+		o.signals.ExplicitZeroReasoning && o.signals.ReasoningTokens == 0
+}
+
 func (o qualityObservation) isShortTextRetry() bool {
 	return o.rule == qualityShortTextRule || o.rule == qualityLateShortTextRule || o.rule == qualityRepeatedShortTextRule
 }

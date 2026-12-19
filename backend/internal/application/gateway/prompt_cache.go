@@ -102,6 +102,12 @@ func nextQualityRetrySession(current string, attempt int) string {
 	return digestUUID(fmt.Sprintf("grok2api:quality-retry:v1:%s:%d", current, attempt))
 }
 
+// nextContinuationRecoverySession creates a single bounded upstream recovery
+// identity while leaving the client-facing logical session untouched.
+func nextContinuationRecoverySession(current string, attempt int) string {
+	return digestUUID(fmt.Sprintf("grok2api:continuation-recovery:v1:%s:%d", current, attempt))
+}
+
 func digestUUID(source string) string {
 	digest := sha256.Sum256([]byte(source))
 	hexID := hex.EncodeToString(digest[:16])

@@ -168,6 +168,11 @@ qualityGuard:
     enabled: false
     maxAttempts: 6
     holdTimeout: 30s
+    # Experimental: after confirmed zero-reasoning failures on distinct accounts,
+    # fork the upstream identity once while keeping client history/session unchanged.
+    continuationRecoveryEnabled: false
+    continuationRecoveryAfter: 2
+    continuationRecoveryMaxAttempts: 1
     # For native Responses with a requested or model-default reasoning effort,
     # a completed text reply with explicitly zero reasoning uses its reported output count.
     minOutputTokens: 8

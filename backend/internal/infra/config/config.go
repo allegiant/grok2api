@@ -314,6 +314,12 @@ type QualityGuardRequestRetryConfig struct {
 	IdleAccountCooldown             Duration `yaml:"idleAccountCooldown"`
 	MinEncryptedBytes               int      `yaml:"minEncryptedBytes"`
 	EncryptedBytesPerReasoningToken int      `yaml:"encryptedBytesPerReasoningToken"`
+	// ContinuationRecoveryEnabled enables one bounded upstream session recovery
+	// after confirmed missing-reasoning failures on distinct accounts. It keeps
+	// the client-facing session and history unchanged.
+	ContinuationRecoveryEnabled     bool `yaml:"continuationRecoveryEnabled"`
+	ContinuationRecoveryAfter       int  `yaml:"continuationRecoveryAfter"`
+	ContinuationRecoveryMaxAttempts int  `yaml:"continuationRecoveryMaxAttempts"`
 }
 
 type ClientKeyDefaultsConfig struct {
@@ -860,11 +866,17 @@ func validateQualityGuardConfig(value QualityGuardConfig) error {
 }
 
 func validateQualityGuardRequestRetry(value QualityGuardRequestRetryConfig) error {
-	if !value.Enabled && !value.AutoDisable {
+	if !value.Enabled && !value.AutoDisable && !value.ContinuationRecoveryEnabled {
 		return nil
 	}
 	if value.MaxAttempts != 0 && (value.MaxAttempts < 1 || value.MaxAttempts > 6) {
 		return errors.New("qualityGuard.requestRetry.maxAttempts 必须在 1 到 6 之间")
+	}
+	if value.ContinuationRecoveryAfter != 0 && (value.ContinuationRecoveryAfter < 1 || value.ContinuationRecoveryAfter > 6) {
+		return errors.New("qualityGuard.requestRetry.continuationRecoveryAfter 必须在 1 到 6 之间")
+	}
+	if value.ContinuationRecoveryMaxAttempts != 0 && (value.ContinuationRecoveryMaxAttempts < 1 || value.ContinuationRecoveryMaxAttempts > 1) {
+		return errors.New("qualityGuard.requestRetry.continuationRecoveryMaxAttempts 只能是 1")
 	}
 	if d := value.HoldTimeout.Value(); d != 0 && (d < 200*time.Millisecond || d > 30*time.Second) {
 		return errors.New("qualityGuard.requestRetry.holdTimeout 必须在 200ms 到 30s 之间")

@@ -1020,6 +1020,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			s.logger.Debug("prompt_cache_session_isolated", "request_id", input.RequestID, "model", route.UpstreamModel)
 		}
 	}
+	logicalPromptCacheKey := input.PromptCacheKey
 	adapter, ok := s.providers.Responses(route.Provider)
 	if !ok {
 		return nil, ErrNoAvailableAccount
@@ -1054,6 +1055,9 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	// do not consume the quality retry budget; refreshes stay on the same account.
 	qualityAccountAttempts := 0
 	retriedShortText := false
+	confirmedContinuationFailures := make(map[uint64]struct{})
+	continuationRecoveryUsed := false
+	continuationRecoveryAttempts := 0
 	quotaMode := s.providers.QuotaMode(route.Provider, route.UpstreamModel)
 	quotaProbeAttempted := false
 	selection := preselectedSession
@@ -1744,6 +1748,13 @@ attemptLoop:
 					observation.signals.ToolCall && observation.signals.VisibleTokens == 0
 				multiTurnReasoningFailure := isMultiTurnContinuation && verdict == QualityWithhold &&
 					(observation.rule == "missing_reasoning" || observation.rule == qualityZeroReasoningToolRule)
+				confirmedContinuationFailure := route.Provider == accountdomain.ProviderBuild &&
+					operation == audit.OperationResponses && qualityCrossAccountReplay &&
+					isMultiTurnContinuation && verdict == QualityWithhold &&
+					observation.isConfirmedContinuationFailure()
+				if confirmedContinuationFailure {
+					confirmedContinuationFailures[credential.ID] = struct{}{}
+				}
 				if toolReasoningFailure || multiTurnReasoningFailure {
 					// A stateless continuation still uses the configured retry budget,
 					// but confirmed missing reasoning is an account-quality failure and
@@ -1800,6 +1811,17 @@ attemptLoop:
 						if nextID, err := security.NewOpaqueToken(18); err == nil {
 							idempotencyID = nextID
 						}
+					}
+					if holdCfg.ContinuationRecoveryEnabled && !continuationRecoveryUsed &&
+						continuationRecoveryAttempts < holdCfg.ContinuationRecoveryMaxAttempts &&
+						len(confirmedContinuationFailures) >= holdCfg.ContinuationRecoveryAfter &&
+						hasNextAccount && isMultiTurnContinuation && logicalPromptCacheKey != "" {
+						continuationRecoveryAttempts++
+						continuationRecoveryUsed = true
+						input.PromptCacheKey = nextContinuationRecoverySession(logicalPromptCacheKey, continuationRecoveryAttempts)
+						s.logger.Info("quality_continuation_recovery", "request_id", input.RequestID,
+							"confirmed_accounts", len(confirmedContinuationFailures),
+							"recovery_attempt", continuationRecoveryAttempts)
 					}
 					s.logger.Info("quality_degraded_retry", "request_id", input.RequestID, "account_id", credential.ID, "quality_attempt", qualityAccountAttempts, "output_tokens", observation.OutputTokens, "quality", observation)
 					continue

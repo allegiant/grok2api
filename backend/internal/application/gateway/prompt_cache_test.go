@@ -36,6 +36,19 @@ func TestQualityRetrySessionChangesPerAttempt(t *testing.T) {
 	}
 }
 
+func TestContinuationRecoverySessionIsStableAndSeparate(t *testing.T) {
+	first := nextContinuationRecoverySession("session-a", 1)
+	if first == "" || first == "session-a" || first != nextContinuationRecoverySession("session-a", 1) {
+		t.Fatalf("recovery session = %q", first)
+	}
+	if second := nextContinuationRecoverySession("session-a", 2); second == first {
+		t.Fatalf("recovery attempts shared identity %q", second)
+	}
+	if first == nextQualityRetrySession("session-a", 1) {
+		t.Fatalf("recovery identity reused quality retry identity %q", first)
+	}
+}
+
 func TestEnsureBuildComposerSessionIdentityIsRequestStable(t *testing.T) {
 	empty := buildSessionIdentity{}
 	first := ensureBuildComposerSessionIdentity(empty, 7, accountdomain.ProviderBuild, modeldomain.GrokComposer25Fast, "request-1")
