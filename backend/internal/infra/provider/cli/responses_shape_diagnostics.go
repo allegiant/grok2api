@@ -43,9 +43,14 @@ type responsesWireShape struct {
 	StoreFalse                bool
 	IncludeReasoningEncrypted bool
 	SemanticFingerprint       string
+	ItemFieldPresenceSequence string
+	ToolFieldPresenceSequence string
 }
 
-const maxDiagnosticItemTypeSequenceBytes = 256
+const (
+	maxDiagnosticItemTypeSequenceBytes = 256
+	maxDiagnosticFieldSequenceBytes    = 1024
+)
 
 func inspectResponsesInputShape(body []byte) responsesWireShape {
 	var payload struct {
@@ -195,6 +200,8 @@ func inspectResponsesInputShape(body []byte) responsesWireShape {
 		}
 		toolStructure = append(toolStructure, "tool:"+strings.TrimSpace(typeName)+"{"+strings.Join(toolFields, ",")+"}")
 	}
+	shape.ItemFieldPresenceSequence = truncateDiagnosticSequence(strings.Join(structureItems, "|"))
+	shape.ToolFieldPresenceSequence = truncateDiagnosticSequence(strings.Join(toolStructure, "|"))
 	canonical := strings.Join(structureItems, "|") + "||" + strings.Join(toolStructure, "|") + "||pairs=" + strconv.Itoa(shape.UnmatchedCallIDs) + "," + strconv.Itoa(shape.OrphanOutputCallIDs) + "," + strconv.Itoa(shape.DuplicateCallIDs)
 	shape.StructureFingerprint = diagnosticFingerprint(canonical)
 	semantic := strings.Join([]string{
@@ -218,6 +225,13 @@ func jsonFieldPresence(fields map[string]json.RawMessage, orderedNames []string)
 		}
 	}
 	return strings.Join(present, ",")
+}
+
+func truncateDiagnosticSequence(value string) string {
+	if len(value) <= maxDiagnosticFieldSequenceBytes {
+		return value
+	}
+	return value[:maxDiagnosticFieldSequenceBytes]
 }
 
 func jsonValueKind(raw json.RawMessage) string {
@@ -357,6 +371,12 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 		"raw_item_type_sequence", raw.ItemTypeSequence,
 		"normalized_item_type_sequence", normalized.ItemTypeSequence,
 		"outbound_item_type_sequence", outbound.ItemTypeSequence,
+		"raw_item_field_presence_sequence", raw.ItemFieldPresenceSequence,
+		"normalized_item_field_presence_sequence", normalized.ItemFieldPresenceSequence,
+		"outbound_item_field_presence_sequence", outbound.ItemFieldPresenceSequence,
+		"raw_tool_field_presence_sequence", raw.ToolFieldPresenceSequence,
+		"normalized_tool_field_presence_sequence", normalized.ToolFieldPresenceSequence,
+		"outbound_tool_field_presence_sequence", outbound.ToolFieldPresenceSequence,
 		"raw_structure_fingerprint", raw.StructureFingerprint,
 		"normalized_structure_fingerprint", normalized.StructureFingerprint,
 		"outbound_structure_fingerprint", outbound.StructureFingerprint,

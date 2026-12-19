@@ -55,6 +55,12 @@ func TestInspectResponsesInputShapeSemanticFingerprintTracksWireContract(t *test
 	if !first.IncludeReasoningEncrypted || !second.IncludeReasoningEncrypted || third.IncludeReasoningEncrypted {
 		t.Fatalf("include reasoning shape = first=%t second=%t third=%t", first.IncludeReasoningEncrypted, second.IncludeReasoningEncrypted, third.IncludeReasoningEncrypted)
 	}
+	if first.ItemFieldPresenceSequence == "" || first.ItemFieldPresenceSequence != second.ItemFieldPresenceSequence || first.ToolFieldPresenceSequence != second.ToolFieldPresenceSequence {
+		t.Fatalf("content changed field-presence sequences: first=%+v second=%+v", first, second)
+	}
+	if !strings.Contains(first.ItemFieldPresenceSequence, "reasoning{") || !strings.Contains(first.ItemFieldPresenceSequence, "encrypted_content") || !strings.Contains(first.ItemFieldPresenceSequence, "function_call{") || !strings.Contains(first.ItemFieldPresenceSequence, "function_call_output{") {
+		t.Fatalf("missing history field-presence detail: %q", first.ItemFieldPresenceSequence)
+	}
 }
 
 func TestResponsesOutboundShapeLogsSessionMetadataSafely(t *testing.T) {
@@ -95,6 +101,11 @@ func TestResponsesOutboundShapeLogsSessionMetadataSafely(t *testing.T) {
 	} {
 		if !strings.Contains(logText, field) {
 			t.Fatalf("missing %q in diagnostic: %s", field, logText)
+		}
+	}
+	for _, field := range []string{"raw_item_field_presence_sequence", "normalized_item_field_presence_sequence", "outbound_item_field_presence_sequence", "raw_tool_field_presence_sequence", "normalized_tool_field_presence_sequence", "outbound_tool_field_presence_sequence", "raw_semantic_fingerprint", "outbound_semantic_fingerprint"} {
+		if !strings.Contains(logText, `"`+field+`"`) {
+			t.Fatalf("missing semantic diagnostic field %q: %s", field, logText)
 		}
 	}
 	for _, secret := range []string{"session-secret", "secret-content", "agent-secret", "user-secret", "doom-secret", "repeat-secret"} {
