@@ -107,6 +107,17 @@ func TestNormalizeResponsesRequestEncryptedReasoningIncludeExperiment(t *testing
 	if _, exists := disabledPayload["include"]; exists {
 		t.Fatalf("disabled experiment retained include: %#v", disabledPayload["include"])
 	}
+	secondStage, err := normalizeBuildRequestWithMetadataAndOptions(body, "grok-4.7", conversation.OperationResponses, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secondStagePayload map[string]any
+	if err := json.Unmarshal(secondStage, &secondStagePayload); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := secondStagePayload["include"]; exists {
+		t.Fatalf("second normalization stage re-added include: %#v", secondStagePayload["include"])
+	}
 
 	explicit := []byte(`{"model":"grok-4.7","include":["reasoning.encrypted_content"],"input":[{"type":"message","role":"user","content":"hello"}]}`)
 	explicitBody, _, err := normalizeResponsesRequestWithMetadataAndOptions(explicit, "grok-4.7", nil, responsesNormalizationOptions{disableNativeResponsesEncryptedReasoningInclude: true})

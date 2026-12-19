@@ -294,7 +294,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			}
 			return invalidResponsesResponse(err), nil
 		}
-		body, err = normalizeBuildRequestWithMetadata(body, request.Model, request.Operation, request.NormalizedMetadata)
+		body, err = normalizeBuildRequestWithMetadataAndOptions(body, request.Model, request.Operation, request.NormalizedMetadata, a.config().DisableNativeResponsesEncryptedReasoningInclude)
 		if err != nil {
 			if request.Operation == conversation.OperationChat || request.Operation == conversation.OperationMessages {
 				return invalidConversationResponse(request.Operation, err), nil

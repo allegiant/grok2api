@@ -31,13 +31,9 @@ func normalizeResponsesRequestWithMetadataAndOptions(body []byte, model string, 
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, nil, fmt.Errorf("解析 Responses 请求: %w", err)
 	}
-	clientIncludedEncryptedReasoning := responsesPayloadIncludesEncryptedReasoning(payload)
 	payload["model"] = mustJSON(model)
-	if _, err := normalizeBuildRequestPayloadWithMetadata(payload, model, conversation.OperationResponses, metadata); err != nil {
+	if _, err := normalizeBuildRequestPayloadWithMetadataAndOptions(payload, model, conversation.OperationResponses, metadata, options.disableNativeResponsesEncryptedReasoningInclude); err != nil {
 		return nil, nil, err
-	}
-	if options.disableNativeResponsesEncryptedReasoningInclude && !clientIncludedEncryptedReasoning {
-		removeResponsesEncryptedReasoningInclude(payload)
 	}
 	if responseFormat, exists := payload["response_format"]; exists {
 		var text map[string]json.RawMessage
@@ -75,48 +71,6 @@ func normalizeResponsesRequestWithMetadataAndOptions(body []byte, model string, 
 	return normalized, compatibility, nil
 }
 
-func responsesPayloadIncludesEncryptedReasoning(payload map[string]json.RawMessage) bool {
-	var includes []string
-	if err := json.Unmarshal(payload["include"], &includes); err != nil {
-		return false
-	}
-	for _, value := range includes {
-		if value == "reasoning.encrypted_content" {
-			return true
-		}
-	}
-	return false
-}
-
-func removeResponsesEncryptedReasoningInclude(payload map[string]json.RawMessage) bool {
-	raw, exists := payload["include"]
-	if !exists {
-		return false
-	}
-	var includes []string
-	if err := json.Unmarshal(raw, &includes); err != nil {
-		return false
-	}
-	filtered := includes[:0]
-	removed := false
-	for _, value := range includes {
-		if value == "reasoning.encrypted_content" {
-			removed = true
-			continue
-		}
-		filtered = append(filtered, value)
-	}
-	if !removed {
-		return false
-	}
-	if len(filtered) == 0 {
-		delete(payload, "include")
-	} else {
-		payload["include"] = mustJSON(filtered)
-	}
-	return true
-}
-
 // normalizeBuildRequest applies the stable compatibility boundary shared by Responses,
 // Chat Completions, and Anthropic Messages before the request reaches Grok Build.
 func normalizeBuildRequest(body []byte, model, operation string) ([]byte, error) {
@@ -124,11 +78,15 @@ func normalizeBuildRequest(body []byte, model, operation string) ([]byte, error)
 }
 
 func normalizeBuildRequestWithMetadata(body []byte, model, operation string, metadata *provider.NormalizedRequestMetadata) ([]byte, error) {
+	return normalizeBuildRequestWithMetadataAndOptions(body, model, operation, metadata, false)
+}
+
+func normalizeBuildRequestWithMetadataAndOptions(body []byte, model, operation string, metadata *provider.NormalizedRequestMetadata, disableNativeResponsesEncryptedReasoningInclude bool) ([]byte, error) {
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("解析 Build 请求: %w", err)
 	}
-	changed, err := normalizeBuildRequestPayloadWithMetadata(payload, model, operation, metadata)
+	changed, err := normalizeBuildRequestPayloadWithMetadataAndOptions(payload, model, operation, metadata, disableNativeResponsesEncryptedReasoningInclude)
 	if err != nil {
 		return nil, err
 	}
@@ -152,6 +110,10 @@ func normalizeBuildRequestPayload(payload map[string]json.RawMessage, model, ope
 }
 
 func normalizeBuildRequestPayloadWithMetadata(payload map[string]json.RawMessage, model, operation string, metadata *provider.NormalizedRequestMetadata) (bool, error) {
+	return normalizeBuildRequestPayloadWithMetadataAndOptions(payload, model, operation, metadata, false)
+}
+
+func normalizeBuildRequestPayloadWithMetadataAndOptions(payload map[string]json.RawMessage, model, operation string, metadata *provider.NormalizedRequestMetadata, disableNativeResponsesEncryptedReasoningInclude bool) (bool, error) {
 	requestedEffort := metadata != nil && auditdomain.NormalizeReasoningEffort(metadata.ReasoningEffort) != ""
 	requestedEffort = requestedEffort || hasRecognizedBuildReasoningEffort(payload)
 	changed := false
@@ -186,7 +148,8 @@ func normalizeBuildRequestPayloadWithMetadata(payload map[string]json.RawMessage
 			changed = true
 		}
 	}
-	defaultsChanged, err := applyBuildResponseDefaults(payload)
+	disableEncryptedReasoningInclude := operation == conversation.OperationResponses && disableNativeResponsesEncryptedReasoningInclude
+	defaultsChanged, err := applyBuildResponseDefaults(payload, disableEncryptedReasoningInclude)
 	if err != nil {
 		return false, err
 	}
@@ -246,7 +209,7 @@ func buildReasoningEffort(payload map[string]json.RawMessage) (string, bool) {
 
 // applyBuildResponseDefaults mirrors the official Grok Build client boundary.
 // Explicit store=true remains a caller choice; only an absent/null value is made ZDR-safe.
-func applyBuildResponseDefaults(payload map[string]json.RawMessage) (bool, error) {
+func applyBuildResponseDefaults(payload map[string]json.RawMessage, disableEncryptedReasoningInclude bool) (bool, error) {
 	changed := false
 	if raw, exists := payload["store"]; !exists || isEmptyJSON(raw) {
 		payload["store"] = mustJSON(false)
@@ -263,6 +226,9 @@ func applyBuildResponseDefaults(payload map[string]json.RawMessage) (bool, error
 		if value == "reasoning.encrypted_content" {
 			return changed, nil
 		}
+	}
+	if disableEncryptedReasoningInclude {
+		return changed, nil
 	}
 	includes = append(includes, "reasoning.encrypted_content")
 	payload["include"] = mustJSON(includes)
