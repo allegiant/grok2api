@@ -18,38 +18,48 @@ import (
 // responsesWireShape contains counts and type names only. It must never retain
 // request or response content because it is used by the outbound diagnostics.
 type responsesWireShape struct {
-	HasInput                  bool
-	InputItems                int
-	ToolDeclarations          int
-	ReasoningItems            int
-	ReasoningWithEncrypted    int
-	ReasoningWithSummary      int
-	ReasoningWithoutEncrypted int
-	FunctionCalls             int
-	FunctionCallOutputs       int
-	CustomToolCalls           int
-	CustomToolOutputs         int
-	MessageItems              int
-	OtherItems                int
-	ItemTypeSequence          string
-	StructureFingerprint      string
-	UnmatchedCallIDs          int
-	OrphanOutputCallIDs       int
-	DuplicateCallIDs          int
-	TopLevelFieldPresence     string
-	ReasoningFieldPresence    string
-	ToolChoiceShape           string
-	StorePresent              bool
-	StoreFalse                bool
-	IncludeReasoningEncrypted bool
-	SemanticFingerprint       string
-	ItemFieldPresenceSequence string
-	ToolFieldPresenceSequence string
+	HasInput                     bool
+	InputItems                   int
+	ToolDeclarations             int
+	ReasoningItems               int
+	ReasoningWithEncrypted       int
+	ReasoningWithSummary         int
+	ReasoningWithoutEncrypted    int
+	FunctionCalls                int
+	FunctionCallOutputs          int
+	CustomToolCalls              int
+	CustomToolOutputs            int
+	MessageItems                 int
+	OtherItems                   int
+	ItemTypeSequence             string
+	StructureFingerprint         string
+	UnmatchedCallIDs             int
+	OrphanOutputCallIDs          int
+	DuplicateCallIDs             int
+	TopLevelFieldPresence        string
+	ReasoningFieldPresence       string
+	ToolChoiceShape              string
+	StorePresent                 bool
+	StoreFalse                   bool
+	IncludeReasoningEncrypted    bool
+	SemanticFingerprint          string
+	ItemFieldPresenceSequence    string
+	ToolFieldPresenceSequence    string
+	TopLevelValueFingerprint     string
+	ItemValueFingerprintSequence string
+	ToolValueFingerprintSequence string
 }
 
 const (
 	maxDiagnosticItemTypeSequenceBytes = 256
 	maxDiagnosticFieldSequenceBytes    = 1024
+	maxDiagnosticValueSequenceBytes    = 2048
+)
+
+var (
+	diagnosticItemValueFields     = []string{"type", "id", "role", "content", "encrypted_content", "summary", "call_id", "name", "arguments", "input", "output", "status", "phase"}
+	diagnosticToolValueFields     = []string{"type", "name", "parameters", "input_schema", "function"}
+	diagnosticTopLevelValueFields = []string{"model", "tools", "tool_choice", "store", "include", "reasoning", "response_format", "previous_response_id", "instructions", "truncation", "parallel_tool_calls"}
 )
 
 func inspectResponsesInputShape(body []byte) responsesWireShape {
@@ -65,6 +75,7 @@ func inspectResponsesInputShape(body []byte) responsesWireShape {
 	shape.TopLevelFieldPresence = jsonFieldPresence(root, []string{
 		"model", "input", "tools", "tool_choice", "store", "include", "reasoning", "response_format", "previous_response_id", "instructions", "truncation", "parallel_tool_calls",
 	})
+	shape.TopLevelValueFingerprint = diagnosticFieldValueFingerprintSequence(root, diagnosticTopLevelValueFields)
 	if reasoning, ok := root["reasoning"]; ok {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(reasoning, &fields) == nil {
@@ -92,6 +103,7 @@ func inspectResponsesInputShape(body []byte) responsesWireShape {
 	}
 	itemTypes := make([]string, 0, len(payload.Input))
 	structureItems := make([]string, 0, len(payload.Input))
+	itemValueItems := make([]string, 0, len(payload.Input))
 	callIDs := make(map[string]struct{})
 	outputCallIDs := make(map[string]struct{})
 	for _, raw := range payload.Input {
@@ -100,6 +112,7 @@ func inspectResponsesInputShape(body []byte) responsesWireShape {
 			shape.OtherItems++
 			itemTypes = append(itemTypes, "invalid")
 			structureItems = append(structureItems, "invalid")
+			itemValueItems = append(itemValueItems, "invalid")
 			continue
 		}
 		stringField := func(name string) string {
@@ -117,13 +130,14 @@ func inspectResponsesInputShape(body []byte) responsesWireShape {
 			typeName = "other"
 		}
 		itemTypes = append(itemTypes, typeName)
-		presentFields := make([]string, 0, 12)
-		for _, fieldName := range []string{"type", "id", "role", "content", "encrypted_content", "summary", "call_id", "name", "arguments", "input", "output", "status", "phase"} {
+		presentFields := make([]string, 0, len(diagnosticItemValueFields))
+		for _, fieldName := range diagnosticItemValueFields {
 			if _, ok := fields[fieldName]; ok {
 				presentFields = append(presentFields, fieldName)
 			}
 		}
 		structureItems = append(structureItems, typeName+"{"+strings.Join(presentFields, ",")+"}")
+		itemValueItems = append(itemValueItems, typeName+"{"+diagnosticFieldValueFingerprintSequence(fields, diagnosticItemValueFields)+"}")
 		callID := stringField("call_id")
 		switch typeName {
 		case "reasoning":
@@ -184,24 +198,29 @@ func inspectResponsesInputShape(body []byte) responsesWireShape {
 		shape.ItemTypeSequence = shape.ItemTypeSequence[:maxDiagnosticItemTypeSequenceBytes]
 	}
 	toolStructure := make([]string, 0, len(payload.Tools))
+	toolValueItems := make([]string, 0, len(payload.Tools))
 	for _, raw := range payload.Tools {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(raw, &fields) != nil || fields == nil {
 			toolStructure = append(toolStructure, "invalid")
+			toolValueItems = append(toolValueItems, "invalid")
 			continue
 		}
 		var typeName string
 		_ = json.Unmarshal(fields["type"], &typeName)
-		toolFields := make([]string, 0, 4)
-		for _, fieldName := range []string{"type", "name", "parameters", "input_schema", "function"} {
+		toolFields := make([]string, 0, len(diagnosticToolValueFields))
+		for _, fieldName := range diagnosticToolValueFields {
 			if _, ok := fields[fieldName]; ok {
 				toolFields = append(toolFields, fieldName)
 			}
 		}
 		toolStructure = append(toolStructure, "tool:"+strings.TrimSpace(typeName)+"{"+strings.Join(toolFields, ",")+"}")
+		toolValueItems = append(toolValueItems, "tool{"+diagnosticFieldValueFingerprintSequence(fields, diagnosticToolValueFields)+"}")
 	}
 	shape.ItemFieldPresenceSequence = truncateDiagnosticSequence(strings.Join(structureItems, "|"))
 	shape.ToolFieldPresenceSequence = truncateDiagnosticSequence(strings.Join(toolStructure, "|"))
+	shape.ItemValueFingerprintSequence = truncateDiagnosticValueSequence(strings.Join(itemValueItems, "|"))
+	shape.ToolValueFingerprintSequence = truncateDiagnosticValueSequence(strings.Join(toolValueItems, "|"))
 	canonical := strings.Join(structureItems, "|") + "||" + strings.Join(toolStructure, "|") + "||pairs=" + strconv.Itoa(shape.UnmatchedCallIDs) + "," + strconv.Itoa(shape.OrphanOutputCallIDs) + "," + strconv.Itoa(shape.DuplicateCallIDs)
 	shape.StructureFingerprint = diagnosticFingerprint(canonical)
 	semantic := strings.Join([]string{
@@ -232,6 +251,33 @@ func truncateDiagnosticSequence(value string) string {
 		return value
 	}
 	return value[:maxDiagnosticFieldSequenceBytes]
+}
+
+func truncateDiagnosticValueSequence(value string) string {
+	if len(value) <= maxDiagnosticValueSequenceBytes {
+		return value
+	}
+	return value[:maxDiagnosticValueSequenceBytes]
+}
+
+func diagnosticJSONFingerprint(raw json.RawMessage) string {
+	var value any
+	if err := json.Unmarshal(raw, &value); err == nil {
+		if encoded, marshalErr := json.Marshal(value); marshalErr == nil {
+			return diagnosticFingerprint(string(encoded))
+		}
+	}
+	return diagnosticFingerprint(string(bytes.TrimSpace(raw)))
+}
+
+func diagnosticFieldValueFingerprintSequence(fields map[string]json.RawMessage, orderedNames []string) string {
+	values := make([]string, 0, len(orderedNames))
+	for _, name := range orderedNames {
+		if raw, ok := fields[name]; ok {
+			values = append(values, name+"="+diagnosticJSONFingerprint(raw))
+		}
+	}
+	return strings.Join(values, ",")
 }
 
 func jsonValueKind(raw json.RawMessage) string {
@@ -377,13 +423,25 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 		"raw_tool_field_presence_sequence", raw.ToolFieldPresenceSequence,
 		"normalized_tool_field_presence_sequence", normalized.ToolFieldPresenceSequence,
 		"outbound_tool_field_presence_sequence", outbound.ToolFieldPresenceSequence,
+		"raw_top_level_value_fingerprint", raw.TopLevelValueFingerprint,
+		"normalized_top_level_value_fingerprint", normalized.TopLevelValueFingerprint,
+		"outbound_top_level_value_fingerprint", outbound.TopLevelValueFingerprint,
+		"raw_item_value_fingerprint_sequence", raw.ItemValueFingerprintSequence,
+		"normalized_item_value_fingerprint_sequence", normalized.ItemValueFingerprintSequence,
+		"outbound_item_value_fingerprint_sequence", outbound.ItemValueFingerprintSequence,
+		"raw_tool_value_fingerprint_sequence", raw.ToolValueFingerprintSequence,
+		"normalized_tool_value_fingerprint_sequence", normalized.ToolValueFingerprintSequence,
+		"outbound_tool_value_fingerprint_sequence", outbound.ToolValueFingerprintSequence,
 		"raw_structure_fingerprint", raw.StructureFingerprint,
 		"normalized_structure_fingerprint", normalized.StructureFingerprint,
 		"outbound_structure_fingerprint", outbound.StructureFingerprint,
 		"outbound_unmatched_call_ids", outbound.UnmatchedCallIDs,
 		"outbound_orphan_output_call_ids", outbound.OrphanOutputCallIDs,
 		"outbound_duplicate_call_ids", outbound.DuplicateCallIDs,
+		"idempotency_id_present", strings.TrimSpace(request.IdempotencyID) != "",
+		"idempotency_id_fingerprint", diagnosticFingerprint(request.IdempotencyID),
 		"replay_key_present", strings.TrimSpace(replayKey) != "",
+		"replay_key_fingerprint", diagnosticFingerprint(replayKey),
 		"replay_enabled", replayDiagnostics.Enabled,
 		"replay_cache_hit", replayDiagnostics.CacheHit,
 		"replay_groups_cached", replayDiagnostics.CachedGroups,

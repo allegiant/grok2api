@@ -58,6 +58,9 @@ func TestInspectResponsesInputShapeSemanticFingerprintTracksWireContract(t *test
 	if first.ItemFieldPresenceSequence == "" || first.ItemFieldPresenceSequence != second.ItemFieldPresenceSequence || first.ToolFieldPresenceSequence != second.ToolFieldPresenceSequence {
 		t.Fatalf("content changed field-presence sequences: first=%+v second=%+v", first, second)
 	}
+	if first.ItemValueFingerprintSequence == "" || first.ItemValueFingerprintSequence == second.ItemValueFingerprintSequence || first.ToolValueFingerprintSequence == second.ToolValueFingerprintSequence || first.TopLevelValueFingerprint == second.TopLevelValueFingerprint {
+		t.Fatalf("content/value changes were not fingerprinted: first=%+v second=%+v", first, second)
+	}
 	if !strings.Contains(first.ItemFieldPresenceSequence, "reasoning{") || !strings.Contains(first.ItemFieldPresenceSequence, "id") || !strings.Contains(first.ItemFieldPresenceSequence, "encrypted_content") || !strings.Contains(first.ItemFieldPresenceSequence, "function_call{") || !strings.Contains(first.ItemFieldPresenceSequence, "function_call_output{") {
 		t.Fatalf("missing history field-presence detail: %q", first.ItemFieldPresenceSequence)
 	}
@@ -77,9 +80,11 @@ func TestResponsesOutboundShapeLogsSessionMetadataSafely(t *testing.T) {
 		TransientRetry:           2,
 		GrokDoomLoopCheck:        "doom-secret",
 		GrokExactRepetitionCheck: "repeat-secret",
+		IdempotencyID:            "idempotency-secret",
+		ReasoningReplayKey:       "replay-secret",
 	}
 	body := []byte(`{"input":[{"role":"user","content":"secret-content"}]}`)
-	adapter.logResponsesOutboundShape(request, body, body, body, "", reasoningreplay.ApplyDiagnostics{}, "https://build.example")
+	adapter.logResponsesOutboundShape(request, body, body, body, "replay-secret", reasoningreplay.ApplyDiagnostics{}, "https://build.example")
 	logText := logs.String()
 	for _, field := range []string{
 		`"prompt_cache_key_present":true`,
@@ -96,6 +101,10 @@ func TestResponsesOutboundShapeLogsSessionMetadataSafely(t *testing.T) {
 		`"grok_user_id_fingerprint":"` + diagnosticFingerprint("user-secret") + `"`,
 		`"grok_doom_loop_check_present":true`,
 		`"grok_exact_repetition_check_present":true`,
+		`"idempotency_id_present":true`,
+		`"idempotency_id_fingerprint":"` + diagnosticFingerprint("idempotency-secret") + `"`,
+		`"replay_key_present":true`,
+		`"replay_key_fingerprint":"` + diagnosticFingerprint("replay-secret") + `"`,
 		`"grok_doom_loop_check_fingerprint":"` + diagnosticFingerprint("doom-secret") + `"`,
 		`"grok_exact_repetition_check_fingerprint":"` + diagnosticFingerprint("repeat-secret") + `"`,
 	} {
@@ -103,12 +112,12 @@ func TestResponsesOutboundShapeLogsSessionMetadataSafely(t *testing.T) {
 			t.Fatalf("missing %q in diagnostic: %s", field, logText)
 		}
 	}
-	for _, field := range []string{"raw_item_field_presence_sequence", "normalized_item_field_presence_sequence", "outbound_item_field_presence_sequence", "raw_tool_field_presence_sequence", "normalized_tool_field_presence_sequence", "outbound_tool_field_presence_sequence", "raw_semantic_fingerprint", "outbound_semantic_fingerprint"} {
+	for _, field := range []string{"raw_item_field_presence_sequence", "normalized_item_field_presence_sequence", "outbound_item_field_presence_sequence", "raw_tool_field_presence_sequence", "normalized_tool_field_presence_sequence", "outbound_tool_field_presence_sequence", "raw_top_level_value_fingerprint", "normalized_top_level_value_fingerprint", "outbound_top_level_value_fingerprint", "raw_item_value_fingerprint_sequence", "normalized_item_value_fingerprint_sequence", "outbound_item_value_fingerprint_sequence", "raw_tool_value_fingerprint_sequence", "normalized_tool_value_fingerprint_sequence", "outbound_tool_value_fingerprint_sequence", "raw_semantic_fingerprint", "outbound_semantic_fingerprint"} {
 		if !strings.Contains(logText, `"`+field+`"`) {
 			t.Fatalf("missing semantic diagnostic field %q: %s", field, logText)
 		}
 	}
-	for _, secret := range []string{"session-secret", "secret-content", "agent-secret", "user-secret", "doom-secret", "repeat-secret"} {
+	for _, secret := range []string{"session-secret", "secret-content", "agent-secret", "user-secret", "doom-secret", "repeat-secret", "idempotency-secret", "replay-secret"} {
 		if strings.Contains(logText, secret) {
 			t.Fatalf("diagnostic leaked %q: %s", secret, logText)
 		}
