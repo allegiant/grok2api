@@ -170,7 +170,10 @@ type BuildProviderConfig struct {
 	DisableNativeResponsesEncryptedReasoningInclude bool `yaml:"disableNativeResponsesEncryptedReasoningInclude"`
 	// DisableNativeResponsesToolChoiceAutoInjection keeps a missing client
 	// tool_choice missing instead of adding auto for native Responses A/B tests.
-	DisableNativeResponsesToolChoiceAutoInjection bool     `yaml:"disableNativeResponsesToolChoiceAutoInjection"`
+	DisableNativeResponsesToolChoiceAutoInjection bool `yaml:"disableNativeResponsesToolChoiceAutoInjection"`
+	// DisableNativeResponsesPromptCacheKeyInjection stops the adapter from
+	// writing prompt_cache_key into native Responses bodies for an A/B test.
+	DisableNativeResponsesPromptCacheKeyInjection bool     `yaml:"disableNativeResponsesPromptCacheKeyInjection"`
 	ResponseHeaderTimeout                         Duration `yaml:"-"`
 	StreamIdleTimeout                             Duration `yaml:"-"`
 }

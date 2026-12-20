@@ -327,6 +327,7 @@ func applyDomainConfig(base config.Config, value settingsdomain.Config) config.C
 		PreserveNativeResponsesHistoryStatus:            base.Provider.Build.PreserveNativeResponsesHistoryStatus,
 		DisableNativeResponsesEncryptedReasoningInclude: base.Provider.Build.DisableNativeResponsesEncryptedReasoningInclude,
 		DisableNativeResponsesToolChoiceAutoInjection:   base.Provider.Build.DisableNativeResponsesToolChoiceAutoInjection,
+		DisableNativeResponsesPromptCacheKeyInjection:   base.Provider.Build.DisableNativeResponsesPromptCacheKeyInjection,
 		ResponseHeaderTimeout:                           config.Duration(value.ProviderBuild.ResponseHeaderTimeout),
 		StreamIdleTimeout:                               config.Duration(value.ProviderBuild.StreamIdleTimeout),
 	}

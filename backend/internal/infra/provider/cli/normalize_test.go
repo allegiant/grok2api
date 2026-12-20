@@ -139,6 +139,43 @@ func TestNormalizeResponsesRequestEncryptedReasoningIncludeExperiment(t *testing
 	}
 }
 
+func TestInjectPromptCacheKeyExperiment(t *testing.T) {
+	body := []byte(`{"model":"grok-4.7","input":"hello"}`)
+	defaultBody, err := injectPromptCacheKeyForOperation(body, conversation.OperationResponses, "session-key", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledBody, err := injectPromptCacheKeyForOperation(body, conversation.OperationResponses, "session-key", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatBody, err := injectPromptCacheKeyForOperation(body, conversation.OperationChat, "session-key", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var defaultPayload, disabledPayload, chatPayload map[string]any
+	for name, raw := range map[string][]byte{"default": defaultBody, "disabled": disabledBody, "chat": chatBody} {
+		var payload map[string]any
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatal(err)
+		}
+		switch name {
+		case "default":
+			defaultPayload = payload
+		case "disabled":
+			disabledPayload = payload
+		case "chat":
+			chatPayload = payload
+		}
+	}
+	if defaultPayload["prompt_cache_key"] != "session-key" || chatPayload["prompt_cache_key"] != "session-key" {
+		t.Fatalf("prompt cache key was not injected: default=%#v chat=%#v", defaultPayload, chatPayload)
+	}
+	if _, exists := disabledPayload["prompt_cache_key"]; exists {
+		t.Fatalf("disabled Responses experiment retained prompt_cache_key: %#v", disabledPayload)
+	}
+}
+
 func TestNormalizeBuildResponsesToolChoiceAutoInjectionExperiment(t *testing.T) {
 	body := []byte(`{"model":"grok-4.7","input":"hello","tools":[{"type":"function","name":"checkpoint","parameters":{"type":"object"}}]}`)
 	defaultBody, err := normalizeBuildRequestWithMetadataAndOptions(body, "grok-4.7", conversation.OperationResponses, nil, false, false)

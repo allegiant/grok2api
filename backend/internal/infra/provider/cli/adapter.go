@@ -50,6 +50,7 @@ type Config struct {
 	PreserveNativeResponsesHistoryStatus            bool
 	DisableNativeResponsesEncryptedReasoningInclude bool
 	DisableNativeResponsesToolChoiceAutoInjection   bool
+	DisableNativeResponsesPromptCacheKeyInjection   bool
 	ResponseHeaderTimeout                           time.Duration
 	StreamIdleTimeout                               time.Duration
 }
@@ -324,6 +325,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 				cacheRouteKey = ""
 			}
 			allowClientTools := request.AllowClientToolCacheRoute || (account.RoutingCandidate{Credential: request.Credential, Billing: request.Billing}).IsKnownFreeBuild()
+			buildConfig := a.config()
 			body, cacheRoute, err = prepareBuildPromptCacheRoute(body, request.Operation, request.Model, cacheRouteKey, allowClientTools)
 			if err != nil {
 				err = fmt.Errorf("准备 Build prompt cache 路由: %w", err)
@@ -332,7 +334,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 				}
 				return invalidResponsesResponse(err), nil
 			}
-			body, err = injectPromptCacheKey(body, request.PromptCacheKey)
+			body, err = injectPromptCacheKeyForOperation(body, request.Operation, request.PromptCacheKey, buildConfig.DisableNativeResponsesPromptCacheKeyInjection)
 			if err != nil {
 				err = fmt.Errorf("写入 prompt_cache_key: %w", err)
 				if request.Operation == conversation.OperationChat || request.Operation == conversation.OperationMessages {
@@ -1274,6 +1276,13 @@ const grokConversationGroupIDNamespace = "xai:grok-build:conversation-group:"
 // same session id sent as x-grok-conv-id.
 func grokConversationGroupID(rootSessionID string) string {
 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(grokConversationGroupIDNamespace+rootSessionID)).String()
+}
+
+func injectPromptCacheKeyForOperation(body []byte, operation, clientKey string, disabled bool) ([]byte, error) {
+	if disabled && operation == conversation.OperationResponses {
+		return body, nil
+	}
+	return injectPromptCacheKey(body, clientKey)
 }
 
 func injectPromptCacheKey(body []byte, clientKey string) ([]byte, error) {

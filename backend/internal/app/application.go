@@ -216,6 +216,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 		PreserveNativeResponsesHistoryStatus:            cfg.Provider.Build.PreserveNativeResponsesHistoryStatus,
 		DisableNativeResponsesEncryptedReasoningInclude: cfg.Provider.Build.DisableNativeResponsesEncryptedReasoningInclude,
 		DisableNativeResponsesToolChoiceAutoInjection:   cfg.Provider.Build.DisableNativeResponsesToolChoiceAutoInjection,
+		DisableNativeResponsesPromptCacheKeyInjection:   cfg.Provider.Build.DisableNativeResponsesPromptCacheKeyInjection,
 		ResponseHeaderTimeout:                           cfg.Provider.Build.ResponseHeaderTimeout.Value(),
 		StreamIdleTimeout:                               cfg.Provider.Build.StreamIdleTimeout.Value(),
 	}, cipher)
@@ -403,6 +404,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 			PreserveNativeResponsesHistoryStatus:            next.Provider.Build.PreserveNativeResponsesHistoryStatus,
 			DisableNativeResponsesEncryptedReasoningInclude: next.Provider.Build.DisableNativeResponsesEncryptedReasoningInclude,
 			DisableNativeResponsesToolChoiceAutoInjection:   next.Provider.Build.DisableNativeResponsesToolChoiceAutoInjection,
+			DisableNativeResponsesPromptCacheKeyInjection:   next.Provider.Build.DisableNativeResponsesPromptCacheKeyInjection,
 			ResponseHeaderTimeout:                           next.Provider.Build.ResponseHeaderTimeout.Value(),
 			StreamIdleTimeout:                               next.Provider.Build.StreamIdleTimeout.Value(),
 		})
