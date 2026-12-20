@@ -323,6 +323,7 @@ func applyDomainConfig(base config.Config, value settingsdomain.Config) config.C
 		ClientVersion: value.ProviderBuild.ClientVersion, ClientIdentifier: value.ProviderBuild.ClientIdentifier,
 		TokenAuth: value.ProviderBuild.TokenAuth, UserAgent: value.ProviderBuild.UserAgent,
 		AgentIdentityScope:                              base.Provider.Build.AgentIdentityScope,
+		UserIdentityScope:                               base.Provider.Build.UserIdentityScope,
 		DisableNativeSearchToolInjection:                base.Provider.Build.DisableNativeSearchToolInjection,
 		PreserveNativeResponsesHistoryStatus:            base.Provider.Build.PreserveNativeResponsesHistoryStatus,
 		DisableNativeResponsesEncryptedReasoningInclude: base.Provider.Build.DisableNativeResponsesEncryptedReasoningInclude,

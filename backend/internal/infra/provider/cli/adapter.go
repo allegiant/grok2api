@@ -45,6 +45,7 @@ type Config struct {
 	// "adapter" preserves the historical process/adapter identity; "account"
 	// derives one stable identity per Build account for the A/B experiment.
 	AgentIdentityScope                              string
+	UserIdentityScope                               string
 	UserAgent                                       string
 	DisableNativeSearchToolInjection                bool
 	PreserveNativeResponsesHistoryStatus            bool
@@ -1197,6 +1198,26 @@ func (a *Adapter) agentIDForCredential(credential account.Credential) string {
 	return uuid.NewHash(sha256.New(), uuid.NameSpaceURL, []byte(seed), 5).String()
 }
 
+func normalizeGrokUserIdentityScope(value string) string {
+	if strings.EqualFold(strings.TrimSpace(value), grokAgentIdentityScopeAdapter) {
+		return grokAgentIdentityScopeAdapter
+	}
+	return grokAgentIdentityScopeAccount
+}
+
+func (a *Adapter) userIDForCredential(credential account.Credential) string {
+	if a == nil || normalizeGrokUserIdentityScope(a.config().UserIdentityScope) == grokAgentIdentityScopeAccount {
+		if a == nil {
+			return credential.UserID
+		}
+		return credential.UserID
+	}
+	if a.agentID == "" {
+		return credential.UserID
+	}
+	return uuid.NewHash(sha256.New(), uuid.NameSpaceURL, []byte("grok2api:user:"+a.agentID), 5).String()
+}
+
 func (a *Adapter) applyHeaders(req *http.Request, credential account.Credential, accessToken, model, promptCacheKey string, trace bool) error {
 	cfg := a.config()
 	req.Header.Set("Authorization", "Bearer "+accessToken)
@@ -1225,8 +1246,8 @@ func (a *Adapter) applyHeaders(req *http.Request, credential account.Credential,
 		req.Header.Set("x-grok-req-id", requestID)
 		// The gateway cannot reliably recover the CLI prompt index from a stateless API request.
 		// The field is optional in the official protocol, so do not fabricate x-grok-turn-idx.
-		if credential.UserID != "" {
-			req.Header.Set("x-grok-user-id", credential.UserID)
+		if userID := a.userIDForCredential(credential); userID != "" {
+			req.Header.Set("x-grok-user-id", userID)
 		}
 		traceID, traceErr := randomHex(16)
 		if traceErr != nil {

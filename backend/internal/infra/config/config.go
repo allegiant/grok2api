@@ -157,6 +157,7 @@ type BuildProviderConfig struct {
 	TokenAuth          string `yaml:"tokenAuth"`
 	UserAgent          string `yaml:"userAgent"`
 	AgentIdentityScope string `yaml:"agentIdentityScope"`
+	UserIdentityScope  string `yaml:"userIdentityScope"`
 	// DisableNativeSearchToolInjection stops the Build adapter from auto-adding
 	// x_search/web_search for prompt-cache routing. Client-declared tools stay.
 	// Default false keeps the historical official-Build cache route behavior.
@@ -681,6 +682,11 @@ func (c Config) Validate() error {
 	case "", BuildAgentIdentityScopeAdapter, BuildAgentIdentityScopeAccount:
 	default:
 		return errors.New("provider.build.agentIdentityScope 必须是 adapter 或 account")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Provider.Build.UserIdentityScope)) {
+	case "", BuildAgentIdentityScopeAdapter, BuildAgentIdentityScopeAccount:
+	default:
+		return errors.New("provider.build.userIdentityScope 必须是 adapter 或 account")
 	}
 	if timeout := c.Provider.Build.ResponseHeaderTimeout.Value(); timeout < settingsdomain.MinBuildResponseHeaderTimeout || timeout > settingsdomain.MaxBuildResponseHeaderTimeout {
 		return errors.New("Grok Build 响应头超时必须在 30 秒到 30 分钟之间")

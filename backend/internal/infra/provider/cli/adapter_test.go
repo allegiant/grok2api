@@ -376,6 +376,24 @@ func TestForwardResponseMatchesGrokBuildHeadersAndPreservesReasoning(t *testing.
 	}
 }
 
+func TestUserIDForCredentialScopesByAdapterOrAccount(t *testing.T) {
+	adapter := &Adapter{agentID: "adapter-agent"}
+	first := account.Credential{ID: 7, UserID: "user-7"}
+	second := account.Credential{ID: 8, UserID: "user-8"}
+	if got := adapter.userIDForCredential(first); got != "user-7" || adapter.userIDForCredential(second) != "user-8" {
+		t.Fatalf("default account user IDs = %q, %q", got, adapter.userIDForCredential(second))
+	}
+	adapter.cfg.UserIdentityScope = grokAgentIdentityScopeAdapter
+	firstID := adapter.userIDForCredential(first)
+	if firstID == "" || firstID != adapter.userIDForCredential(second) || firstID != adapter.userIDForCredential(first) {
+		t.Fatalf("adapter user identity is not stable: first=%q second=%q", firstID, adapter.userIDForCredential(second))
+	}
+	parsed, err := uuid.Parse(firstID)
+	if err != nil || parsed.Version() != uuid.Version(5) {
+		t.Fatalf("adapter user ID = %q, err=%v, version=%v; want UUIDv5", firstID, err, parsed.Version())
+	}
+}
+
 func TestAgentIDForCredentialScopesByAdapterOrAccount(t *testing.T) {
 	adapter := &Adapter{agentID: "adapter-agent"}
 	first := account.Credential{ID: 7}
