@@ -15,6 +15,7 @@ import (
 type responsesNormalizationOptions struct {
 	preserveNativeHistoryStatus                     bool
 	disableNativeResponsesEncryptedReasoningInclude bool
+	disableNativeResponsesToolChoiceAutoInjection   bool
 }
 
 // normalizeResponsesRequest 改写路由字段和兼容别名，并为上游不支持的新工具协议建立请求级映射。
@@ -78,10 +79,10 @@ func normalizeBuildRequest(body []byte, model, operation string) ([]byte, error)
 }
 
 func normalizeBuildRequestWithMetadata(body []byte, model, operation string, metadata *provider.NormalizedRequestMetadata) ([]byte, error) {
-	return normalizeBuildRequestWithMetadataAndOptions(body, model, operation, metadata, false)
+	return normalizeBuildRequestWithMetadataAndOptions(body, model, operation, metadata, false, false)
 }
 
-func normalizeBuildRequestWithMetadataAndOptions(body []byte, model, operation string, metadata *provider.NormalizedRequestMetadata, disableNativeResponsesEncryptedReasoningInclude bool) ([]byte, error) {
+func normalizeBuildRequestWithMetadataAndOptions(body []byte, model, operation string, metadata *provider.NormalizedRequestMetadata, disableNativeResponsesEncryptedReasoningInclude bool, disableNativeResponsesToolChoiceAutoInjection bool) ([]byte, error) {
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("解析 Build 请求: %w", err)
@@ -92,11 +93,14 @@ func normalizeBuildRequestWithMetadataAndOptions(body []byte, model, operation s
 	}
 	// The Unified CLI sends auto when tools are available and no choice is set.
 	// Apply this after native Responses tools have been normalized or filtered.
-	if raw := payload["tools"]; !isEmptyJSON(raw) && isEmptyJSON(payload["tool_choice"]) {
-		var tools []json.RawMessage
-		if json.Unmarshal(raw, &tools) == nil && len(tools) > 0 {
-			payload["tool_choice"] = mustJSON("auto")
-			changed = true
+	if !disableNativeResponsesToolChoiceAutoInjection {
+		raw := payload["tools"]
+		if !isEmptyJSON(raw) && isEmptyJSON(payload["tool_choice"]) {
+			var tools []json.RawMessage
+			if json.Unmarshal(raw, &tools) == nil && len(tools) > 0 {
+				payload["tool_choice"] = mustJSON("auto")
+				changed = true
+			}
 		}
 	}
 	if !changed {

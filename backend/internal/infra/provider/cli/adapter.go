@@ -49,6 +49,7 @@ type Config struct {
 	DisableNativeSearchToolInjection                bool
 	PreserveNativeResponsesHistoryStatus            bool
 	DisableNativeResponsesEncryptedReasoningInclude bool
+	DisableNativeResponsesToolChoiceAutoInjection   bool
 	ResponseHeaderTimeout                           time.Duration
 	StreamIdleTimeout                               time.Duration
 }
@@ -279,6 +280,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 				body, request.Model, request.NormalizedMetadata, responsesNormalizationOptions{
 					preserveNativeHistoryStatus:                     adapterConfig.PreserveNativeResponsesHistoryStatus,
 					disableNativeResponsesEncryptedReasoningInclude: adapterConfig.DisableNativeResponsesEncryptedReasoningInclude,
+					disableNativeResponsesToolChoiceAutoInjection:   adapterConfig.DisableNativeResponsesToolChoiceAutoInjection,
 				},
 			)
 			if toolCompatibility != nil {
@@ -294,7 +296,8 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			}
 			return invalidResponsesResponse(err), nil
 		}
-		body, err = normalizeBuildRequestWithMetadataAndOptions(body, request.Model, request.Operation, request.NormalizedMetadata, a.config().DisableNativeResponsesEncryptedReasoningInclude)
+		adapterConfig := a.config()
+		body, err = normalizeBuildRequestWithMetadataAndOptions(body, request.Model, request.Operation, request.NormalizedMetadata, adapterConfig.DisableNativeResponsesEncryptedReasoningInclude, adapterConfig.DisableNativeResponsesToolChoiceAutoInjection)
 		if err != nil {
 			if request.Operation == conversation.OperationChat || request.Operation == conversation.OperationMessages {
 				return invalidConversationResponse(request.Operation, err), nil

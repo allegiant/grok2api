@@ -167,9 +167,12 @@ type BuildProviderConfig struct {
 	// DisableNativeResponsesEncryptedReasoningInclude stops the Build adapter
 	// from adding reasoning.encrypted_content when the client omitted include.
 	// It is an experimental A/B switch and defaults to false.
-	DisableNativeResponsesEncryptedReasoningInclude bool     `yaml:"disableNativeResponsesEncryptedReasoningInclude"`
-	ResponseHeaderTimeout                           Duration `yaml:"-"`
-	StreamIdleTimeout                               Duration `yaml:"-"`
+	DisableNativeResponsesEncryptedReasoningInclude bool `yaml:"disableNativeResponsesEncryptedReasoningInclude"`
+	// DisableNativeResponsesToolChoiceAutoInjection keeps a missing client
+	// tool_choice missing instead of adding auto for native Responses A/B tests.
+	DisableNativeResponsesToolChoiceAutoInjection bool     `yaml:"disableNativeResponsesToolChoiceAutoInjection"`
+	ResponseHeaderTimeout                         Duration `yaml:"-"`
+	StreamIdleTimeout                             Duration `yaml:"-"`
 }
 
 // DefaultBuildFallbackBaseURL 是主 Build API 对可回退推理操作 403 时探测的 XAI API 根地址。

@@ -113,7 +113,7 @@ func TestNormalizeResponsesRequestEncryptedReasoningIncludeExperiment(t *testing
 	if _, exists := disabledPayload["include"]; exists {
 		t.Fatalf("disabled experiment retained include: %#v", disabledPayload["include"])
 	}
-	secondStage, err := normalizeBuildRequestWithMetadataAndOptions(body, "grok-4.7", conversation.OperationResponses, nil, true)
+	secondStage, err := normalizeBuildRequestWithMetadataAndOptions(body, "grok-4.7", conversation.OperationResponses, nil, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,6 +136,31 @@ func TestNormalizeResponsesRequestEncryptedReasoningIncludeExperiment(t *testing
 	}
 	if _, exists := explicitPayload["include"]; !exists {
 		t.Fatal("explicit include was removed")
+	}
+}
+
+func TestNormalizeBuildResponsesToolChoiceAutoInjectionExperiment(t *testing.T) {
+	body := []byte(`{"model":"grok-4.7","input":"hello","tools":[{"type":"function","name":"checkpoint","parameters":{"type":"object"}}]}`)
+	defaultBody, err := normalizeBuildRequestWithMetadataAndOptions(body, "grok-4.7", conversation.OperationResponses, nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledBody, err := normalizeBuildRequestWithMetadataAndOptions(body, "grok-4.7", conversation.OperationResponses, nil, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var defaultPayload, disabledPayload map[string]any
+	if err := json.Unmarshal(defaultBody, &defaultPayload); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(disabledBody, &disabledPayload); err != nil {
+		t.Fatal(err)
+	}
+	if defaultPayload["tool_choice"] != "auto" {
+		t.Fatalf("default tool_choice = %#v", defaultPayload["tool_choice"])
+	}
+	if _, exists := disabledPayload["tool_choice"]; exists {
+		t.Fatalf("disabled experiment retained tool_choice: %#v", disabledPayload["tool_choice"])
 	}
 }
 
