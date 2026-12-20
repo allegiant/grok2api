@@ -333,6 +333,7 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 	promptCacheKeyPresent := strings.TrimSpace(request.PromptCacheKey) != ""
 	sessionID, sessionErr := grokSessionID(request.PromptCacheKey)
 	agentID := a.agentIDForCredential(request.Credential)
+	effectiveUserID := a.userIDForCredential(request.Credential)
 	conversationGroupID := ""
 	if sessionErr == nil && sessionID != "" {
 		conversationGroupID = grokConversationGroupID(sessionID)
@@ -351,8 +352,20 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 		"grok_agent_id_present", strings.TrimSpace(agentID) != "",
 		"grok_agent_id_fingerprint", diagnosticFingerprint(agentID),
 		"grok_agent_id_scope", normalizeGrokAgentIdentityScope(config.AgentIdentityScope),
-		"grok_user_id_present", strings.TrimSpace(request.Credential.UserID) != "",
-		"grok_user_id_fingerprint", diagnosticFingerprint(request.Credential.UserID),
+		"credential_user_id_present", strings.TrimSpace(request.Credential.UserID) != "",
+		"credential_user_id_fingerprint", diagnosticFingerprint(request.Credential.UserID),
+		"grok_user_id_present", strings.TrimSpace(effectiveUserID) != "",
+		"grok_user_id_fingerprint", diagnosticFingerprint(effectiveUserID),
+		"effective_grok_user_id_fingerprint", diagnosticFingerprint(effectiveUserID),
+		"effective_grok_user_id_scope", normalizeGrokUserIdentityScope(config.UserIdentityScope),
+		"upstream_client_mode", "headless",
+		"upstream_user_agent_fingerprint", diagnosticFingerprint(config.UserAgent),
+		"upstream_xai_token_auth_present", strings.TrimSpace(config.TokenAuth) != "",
+		"upstream_authenticate_response_present", true,
+		"upstream_traceparent_generated", true,
+		"upstream_model_override", request.Model,
+		"upstream_accept", map[bool]string{true: "text/event-stream", false: "application/json"}[request.Streaming],
+		"upstream_accept_encoding", map[bool]string{true: "identity", false: "gzip"}[request.Streaming],
 		"grok_session_id_present", sessionErr == nil && sessionID != "",
 		"grok_session_id_fingerprint", diagnosticFingerprint(sessionID),
 		"grok_conv_id_present", sessionErr == nil && sessionID != "",
