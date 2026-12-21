@@ -1704,6 +1704,7 @@ attemptLoop:
 					defaultReasoningEffort: normalizedMetadata.DefaultReasoningEffort,
 					localShell:             qualityInput.localShell && !qualityInput.hostedShell,
 					replyMatch:             qualityReplyMatch{previous: qualityInput.previousReply},
+					fence:                  qualityFenceScan{candidate: qualityInput.afterToolResult},
 				}
 				replay, verdict, observation, _, peekErr := scan.peekQualityStream(ctx, response.Body, holdCfg, responseStartedAt)
 				if peekErr != nil {
@@ -1752,8 +1753,8 @@ attemptLoop:
 				}
 				exhaustion := holdCfg.OnExhausted
 				message := errQualityDegraded.Error()
-				if observation.rule == qualityEmptyOutputRule {
-					// A usage-only response cannot serve as a fail-open fallback.
+				if observation.rule == qualityEmptyOutputRule || observation.rule == qualityBareFenceRule {
+					// Neither a usage-only response nor a bare fence is a usable fallback.
 					exhaustion = qualityRetryFailClosed
 					message = errQualityEmptyStream.Error()
 				}

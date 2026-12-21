@@ -92,6 +92,7 @@ type QualityStreamSignals struct {
 	VisibleTokens         int64
 	ReportedTextTokens    int64 // Final, explicitly zero-reasoning usage attributable to text on a reasoning request.
 	CheckPlainText        bool  // Native Responses text from a turn with an active reasoning effort.
+	BareToolFence         bool  // Only a Markdown code fence after a client tool result.
 	LatePlainText         bool  // The first text arrived after the upstream attempt's observation window.
 	MatchesPreviousReply  bool  // A matching prefix while streaming, an exact match at completion.
 	ExplicitZeroReasoning bool  // The completed Responses usage included reasoning_tokens: 0.
@@ -282,6 +283,9 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 	if !sig.Terminal && !sig.HoldExpired {
 		return QualityWait, ""
 	}
+	if sig.Completed && sig.CheckPlainText && sig.ExplicitZeroReasoning && sig.BareToolFence {
+		return QualityWithhold, qualityBareFenceRule
+	}
 	if output < minOutput {
 		if sig.Completed && sig.ExplicitZeroReasoning && sig.ReportedTextTokens >= lateTextMinOutput {
 			if sig.MatchesPreviousReply {
@@ -431,10 +435,11 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 }
 
 type qualityRequest struct {
-	hosted        bool
-	localShell    bool
-	hostedShell   bool
-	previousReply string
+	hosted          bool
+	localShell      bool
+	hostedShell     bool
+	afterToolResult bool
+	previousReply   string
 }
 
 func (tools qualityRequest) canReplay(ownership *inferencedomain.ResponseOwnership) bool {
@@ -463,13 +468,25 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	// inspect additional_tools items; arbitrary user/schema objects may also
 	// contain a field named "tools" and must not affect the retry policy.
 	for _, rawItem := range items {
-		item, ok := rawItem.(map[string]any)
-		if !ok || jsonNodeString(item["type"]) != "additional_tools" {
+		item, _ := rawItem.(map[string]any)
+		kind := jsonNodeString(item["type"])
+		if kind == "additional_tools" {
+			request.observeTools(item["tools"])
 			continue
 		}
-		request.observeTools(item["tools"])
+		// A later user message starts a new turn, even with tools in the history.
+		request.afterToolResult = isQualityToolResult(kind)
 	}
 	return request
+}
+
+func isQualityToolResult(kind string) bool {
+	switch kind {
+	case "function_call_output", "custom_tool_call_output", "apply_patch_call_output",
+		"local_shell_call_output", "shell_call_output", "tool_search_output", "mcp_tool_call_output":
+		return true
+	}
+	return false
 }
 
 // Find the assistant answer immediately before the current user turn. The
@@ -481,15 +498,16 @@ func previousShortReply(items []any, minOutput int64) string {
 	toolContinuation := false
 	for i := len(items) - 1; i >= 0; i-- {
 		item, _ := items[i].(map[string]any)
-		switch jsonNodeString(item["type"]) {
-		case "additional_tools":
-			continue
-		case "function_call_output", "custom_tool_call_output", "apply_patch_call_output",
-			"local_shell_call_output", "shell_call_output", "tool_search_output", "mcp_tool_call_output":
+		kind := jsonNodeString(item["type"])
+		if isQualityToolResult(kind) {
 			if sawUser {
 				return ""
 			}
 			toolContinuation = true
+			continue
+		}
+		switch kind {
+		case "additional_tools":
 			continue
 		case "reasoning", "function_call", "custom_tool_call", "apply_patch_call",
 			"local_shell_call", "shell_call", "tool_search_call", "file_search_call", "web_search_call",

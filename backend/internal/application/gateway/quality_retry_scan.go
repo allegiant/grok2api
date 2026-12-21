@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
@@ -25,6 +26,7 @@ const (
 	qualityHoldMaxBufferBytes          = 4 << 20
 	qualityBufferLimitRule             = "observation_buffer_limit"
 	qualityEmptyOutputRule             = "empty_output"
+	qualityBareFenceRule               = "bare_tool_code_fence"
 	qualityZeroReasoningToolRule       = "tool_call_zero_reasoning"
 	qualityShortTextRule               = "short_text_zero_reasoning"
 	qualityLateShortTextRule           = "late_short_text_zero_reasoning"
@@ -37,6 +39,7 @@ type qualityScanState struct {
 	defaultReasoningEffort          string
 	textDeadline                    time.Time // Set only for native Responses with a known reasoning effort.
 	replyMatch                      qualityReplyMatch
+	fence                           qualityFenceScan
 	finalZeroReasoningOutput        *int64
 	nonTextOutput                   bool // Non-text evidence other than a client tool call or its arguments.
 	clientToolOutput                bool
@@ -100,7 +103,11 @@ func (o qualityObservation) isConfirmedContinuationFailure() bool {
 }
 
 func (o qualityObservation) isShortTextRetry() bool {
-	return o.rule == qualityShortTextRule || o.rule == qualityLateShortTextRule || o.rule == qualityRepeatedShortTextRule
+	switch o.rule {
+	case qualityShortTextRule, qualityLateShortTextRule, qualityRepeatedShortTextRule, qualityBareFenceRule:
+		return true
+	}
+	return false
 }
 
 func (o qualityObservation) LogValue() slog.Value {
@@ -132,7 +139,9 @@ func (o qualityObservation) LogValue() slog.Value {
 func (s *qualityScanState) classify(sig QualityStreamSignals, cfg QualityRetryRuntime) (QualityVerdict, qualityObservation) {
 	verdict, rule := classifyQualityHold(sig, cfg.MinOutputTokens, cfg.LateTextMinOutputTokens)
 	observation := qualityObservation{Usage: s.usage, rule: rule, minOutputTokens: cfg.MinOutputTokens, signals: sig}
-	if observation.isShortTextRetry() {
+	if rule == qualityBareFenceRule {
+		observation.minOutputTokens = 0 // This rule depends on content alone, regardless of length.
+	} else if observation.isShortTextRetry() {
 		observation.minOutputTokens = cfg.LateTextMinOutputTokens
 	}
 	return verdict, observation
@@ -264,6 +273,7 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		VisibleTokens:         visible,
 		ReportedTextTokens:    reportedText,
 		CheckPlainText:        checkPlainText,
+		BareToolFence:         s.fence.bare(),
 		LatePlainText:         checkPlainText && s.hasVisibleText && !s.firstVisibleAt.Before(s.textDeadline),
 		MatchesPreviousReply:  checkPlainText && s.replyMatch.matches(s.terminal),
 		ExplicitZeroReasoning: s.finalZeroReasoningOutput != nil,
@@ -660,10 +670,10 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		if state.replyMatch.previous != "" {
 			state.replyMatch.parts = state.replyMatch.advance(state.replyMatch.parts, event.Text)
 		}
-		state.noteAggregateRunes(state.textRunes(event.Text))
+		state.noteAggregateRunes(state.textRunes(event.Text, false))
 	case "response.refusal.done":
 		state.nonTextOutput = true
-		state.noteAggregateRunes(state.textRunes(event.Refusal))
+		state.noteAggregateRunes(state.textRunes(event.Refusal, false))
 	case "response.output_audio.delta", "response.audio.delta", "response.output_audio_transcript.delta", "response.audio_transcript.delta":
 		state.nonTextOutput = true
 		if strings.TrimSpace(event.Delta) != "" {
@@ -777,9 +787,9 @@ func (s *qualityScanState) contentPartRunes(part qualityResponsesContent) int {
 	}
 	if part.Refusal != "" {
 		s.nonTextOutput = true
-		return s.textRunes(part.Refusal)
+		return s.textRunes(part.Refusal, false)
 	}
-	return s.textRunes(part.Text)
+	return s.textRunes(part.Text, false)
 }
 
 func observeQualityAnthropic(state *qualityScanState, payload []byte) {
@@ -873,13 +883,52 @@ func noteVisibleContent(state *qualityScanState, text string) {
 	if text == "" {
 		return
 	}
-	state.visibleRunes += state.textRunes(text)
+	state.visibleRunes += state.textRunes(text, true)
 	if state.hasVisibleText {
 		state.lastVisibleAt = time.Now()
 	}
 }
 
-func (s *qualityScanState) textRunes(text string) int {
+// Deltas may split the delimiter. Snapshots can repeat it several times.
+// Any actual content in either representation rules out a bare fence.
+type qualityFenceScan struct {
+	candidate  bool
+	deltaTicks int
+	snapshot   bool
+}
+
+func (f *qualityFenceScan) observe(text string, delta bool) {
+	if !f.candidate {
+		return
+	}
+	ticks := 0
+	if delta {
+		ticks = f.deltaTicks
+	}
+	for _, r := range text {
+		switch {
+		case r == '`' && ticks < 3:
+			ticks++
+		case (ticks == 0 || ticks == 3) && unicode.IsSpace(r):
+			continue
+		default:
+			f.candidate = false
+			return
+		}
+	}
+	if delta {
+		f.deltaTicks = ticks
+	} else if ticks == 3 {
+		f.snapshot = true
+	}
+}
+
+func (f qualityFenceScan) bare() bool {
+	return f.candidate && (f.deltaTicks == 3 || f.snapshot)
+}
+
+func (s *qualityScanState) textRunes(text string, delta bool) int {
+	s.fence.observe(text, delta)
 	if !s.hasVisibleText && strings.TrimSpace(text) != "" {
 		s.hasVisibleText = true
 		s.firstVisibleAt = time.Now()
