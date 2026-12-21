@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
@@ -353,8 +354,12 @@ func normalizeCredentialRefreshErrorCode(code string) string {
 type ResponseResourceRequest struct {
 	// RequestID is a sanitized gateway correlation ID used only for diagnostics.
 	// It must never be copied into an upstream request header or body.
-	RequestID  string
-	Credential account.Credential
+	RequestID string
+	// QualityAttempt and ToolCallGroups are local diagnostics only. Neither
+	// participates in upstream identity, serialization or retry decisions.
+	QualityAttempt int             `json:"-"`
+	ToolCallGroups *ToolCallGroups `json:"-"`
+	Credential     account.Credential
 	// ForcedEgressNodeID is set only by administrator quality probes. It lets a
 	// healthy credential test a quarantined node without changing its binding.
 	ForcedEgressNodeID uint64
@@ -388,6 +393,31 @@ type ResponseResourceRequest struct {
 	// normalization used for the physical upstream request. The caller owns the
 	// value; adapters update it synchronously before network I/O.
 	NormalizedMetadata *NormalizedRequestMetadata
+}
+
+// ToolCallGroups assigns opaque ordinal numbers to equal function batches
+// within a single gateway request. No digest or cross-request ID is logged.
+// An earlier stream may finish closing while the next attempt is reading.
+type ToolCallGroups struct {
+	mu     sync.Mutex
+	groups map[[32]byte]int
+}
+
+func (g *ToolCallGroups) Group(digest [32]byte) int {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.groups == nil {
+		g.groups = make(map[[32]byte]int)
+	}
+	if group, ok := g.groups[digest]; ok {
+		return group
+	}
+	group := len(g.groups) + 1
+	g.groups[digest] = group
+	return group
 }
 
 // NormalizedRequestMetadata contains safe request attributes that may be kept

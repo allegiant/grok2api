@@ -1054,6 +1054,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	// Count accounts that actually reached the upstream. Credential-only skips
 	// do not consume the quality retry budget; refreshes stay on the same account.
 	qualityAccountAttempts := 0
+	var toolCallGroups *provider.ToolCallGroups
+	if qualityHoldEnabled && operation == audit.OperationResponses && route.Provider == accountdomain.ProviderBuild {
+		toolCallGroups = &provider.ToolCallGroups{}
+	}
 	retriedShortText := false
 	confirmedContinuationFailures := make(map[uint64]struct{})
 	continuationRecoveryUsed := false
@@ -1075,7 +1079,17 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		started := time.Now()
 		responseStartedAt = started
 		lease.markSelectorUpstreamStarted()
-		response, err := adapter.ForwardResponse(physicalCallCtx, provider.ResponseResourceRequest{RequestID: input.RequestID, Credential: credential, ForcedEgressNodeID: input.ForcedEgressNodeID, Billing: billing, Method: http.MethodPost, Path: path, Model: route.UpstreamModel, PromptCacheKey: input.PromptCacheKey, ReasoningReplayKey: reasoningReplayKey, AllowClientToolCacheRoute: input.AllowClientToolCacheRoute, GrokTurnIndex: input.GrokTurnIndex, GrokRequestID: input.GrokRequestID, TransientRetry: transientRetry, GrokDoomLoopCheck: input.GrokDoomLoopCheck, GrokExactRepetitionCheck: input.GrokExactRepetitionCheck, IdempotencyID: idempotencyID, Body: input.Body, Streaming: input.Streaming, NormalizeBody: true, Operation: string(operation), NormalizedMetadata: normalizedMetadata})
+		response, err := adapter.ForwardResponse(physicalCallCtx, provider.ResponseResourceRequest{
+			RequestID: input.RequestID, QualityAttempt: qualityAccountAttempts, ToolCallGroups: toolCallGroups,
+			Credential: credential, ForcedEgressNodeID: input.ForcedEgressNodeID, Billing: billing,
+			Method: http.MethodPost, Path: path, Model: route.UpstreamModel,
+			PromptCacheKey: input.PromptCacheKey, ReasoningReplayKey: reasoningReplayKey,
+			AllowClientToolCacheRoute: input.AllowClientToolCacheRoute,
+			GrokTurnIndex:             input.GrokTurnIndex, GrokRequestID: input.GrokRequestID, TransientRetry: transientRetry,
+			GrokDoomLoopCheck: input.GrokDoomLoopCheck, GrokExactRepetitionCheck: input.GrokExactRepetitionCheck,
+			IdempotencyID: idempotencyID, Body: input.Body, Streaming: input.Streaming, NormalizeBody: true,
+			Operation: string(operation), NormalizedMetadata: normalizedMetadata,
+		})
 		auditBase.ReasoningEffort = normalizedMetadata.ReasoningEffort
 		statusCode := 0
 		if response != nil {

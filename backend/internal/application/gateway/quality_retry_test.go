@@ -2336,6 +2336,10 @@ func TestMultiTurnPureToolZeroReasoningRetriesBeforeDelivery(t *testing.T) {
 	if len(attempts) != 2 || attempts[0] != fixture.credentials[0].ID || attempts[1] != fixture.credentials[1].ID {
 		t.Fatalf("expected one bounded quality retry, attempts=%v", attempts)
 	}
+	numbers, groups := fixture.adapter.qualityAttempts, fixture.adapter.toolCallGroups
+	if len(numbers) != 2 || numbers[0] != 1 || numbers[1] != 2 || len(groups) != 2 || groups[0] == nil || groups[0] != groups[1] {
+		t.Fatalf("expected request-scoped tool comparison across quality attempts, got %v", numbers)
+	}
 	keys := fixture.adapter.PromptCacheKeys()
 	if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
 		t.Fatalf("quality probe changed prompt-cache session: %v", keys)

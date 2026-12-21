@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/pkg/reasoningreplay"
@@ -342,6 +343,7 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 	config := a.config()
 	a.logger.Info("responses_outbound_shape",
 		"request_id", request.RequestID,
+		"quality_attempt", request.QualityAttempt,
 		"model", request.Model,
 		"operation", request.Operation,
 		"plane", plane,
@@ -467,100 +469,150 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 type responsesOutputShapeTracker struct {
 	inner       io.ReadCloser
 	logger      *slog.Logger
-	request     provider.ResponseResourceRequest
+	requestID   string
+	model       string
+	operation   string
+	accountID   uint64
+	attempt     int
 	statusCode  int
+	tools       diagnosticToolBatch
+	mu          sync.Mutex
 	pending     []byte
+	skipLine    bool
 	types       map[string]int
+	reasoning   *int64
 	sawDone     bool
 	sawTerminal bool
 	logged      bool
 }
 
-func wrapResponsesOutputShape(body io.ReadCloser, logger *slog.Logger, request provider.ResponseResourceRequest, statusCode int) io.ReadCloser {
+func wrapResponsesOutputShape(body io.ReadCloser, logger *slog.Logger, request provider.ResponseResourceRequest, statusCode int, outbound []byte) io.ReadCloser {
 	if body == nil || logger == nil {
 		return body
 	}
-	return &responsesOutputShapeTracker{
-		inner: body, logger: logger, request: request, statusCode: statusCode,
+	t := &responsesOutputShapeTracker{
+		inner: body, logger: logger, statusCode: statusCode,
+		requestID: request.RequestID, model: request.Model, operation: request.Operation,
+		accountID: request.Credential.ID, attempt: request.QualityAttempt,
 		types: make(map[string]int),
 	}
+	// Match aliases and schemas on the same side of compatibility conversion.
+	t.tools.groups = request.ToolCallGroups
+	if len(outbound) <= maxDiagnosticToolRequestBytes {
+		t.tools.request = outbound
+	}
+	return t
 }
 
 func (t *responsesOutputShapeTracker) Read(p []byte) (int, error) {
 	n, err := t.inner.Read(p)
-	if n > 0 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.logged {
 		t.observe(p[:n])
-	}
-	if err == io.EOF {
-		t.log(false)
-	} else if err != nil {
-		t.log(true)
+		if err == io.EOF && len(t.pending) != 0 {
+			t.observeLine(t.pending)
+		}
+		if err != nil {
+			t.log(err != io.EOF)
+		}
 	}
 	return n, err
 }
 
 func (t *responsesOutputShapeTracker) Close() error {
-	if !t.logged {
-		t.log(true)
-	}
+	t.mu.Lock()
+	t.log(true)
+	t.mu.Unlock()
 	return t.inner.Close()
 }
 
 func (t *responsesOutputShapeTracker) observe(data []byte) {
-	t.pending = append(t.pending, data...)
-	if len(t.pending) > 1<<20 {
-		// A malformed or unusually large line is not worth retaining. The
-		// response body itself continues through the underlying reader.
-		t.pending = nil
+	for len(data) > 0 {
+		line, rest, complete := bytes.Cut(data, []byte{'\n'})
+		if len(t.pending)+len(line) > 1<<20 {
+			// Never interpret the suffix of an oversized line as another event.
+			t.skipLine = true
+			t.tools.partial = true
+			t.pending = nil
+		}
+		if !t.skipLine {
+			t.pending = append(t.pending, line...)
+			if complete {
+				t.observeLine(t.pending)
+				t.pending = t.pending[:0]
+			}
+		}
+		if complete {
+			t.skipLine = false
+		}
+		data = rest
+	}
+}
+
+func (t *responsesOutputShapeTracker) observeLine(line []byte) {
+	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+	if !ok {
 		return
 	}
-	for {
-		index := bytes.IndexByte(t.pending, '\n')
-		if index < 0 {
-			return
-		}
-		line := bytes.TrimSpace(t.pending[:index])
-		t.pending = t.pending[index+1:]
-		if len(line) == 0 || !bytes.HasPrefix(line, []byte("data:")) {
-			continue
-		}
-		payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-		if bytes.Equal(payload, []byte("[DONE]")) {
-			t.sawDone = true
-			continue
-		}
-		var event struct {
-			Type string `json:"type"`
-			Item struct {
-				Type string `json:"type"`
-			} `json:"item"`
-			Response struct {
-				Output []struct {
-					Type string `json:"type"`
-				} `json:"output"`
-			} `json:"response"`
-			Output []struct {
-				Type string `json:"type"`
-			} `json:"output"`
-		}
-		if json.Unmarshal(payload, &event) != nil {
-			continue
-		}
-		switch strings.TrimSpace(event.Type) {
-		case "response.output_item.done":
-			t.note(event.Item.Type)
-		case "response.completed", "response.done":
+	payload = bytes.TrimSpace(payload)
+	if bytes.Equal(payload, []byte("[DONE]")) {
+		t.sawDone = true
+		return
+	}
+	var event struct {
+		Type      string               `json:"type"`
+		Item      diagnosticOutputItem `json:"item"`
+		ItemID    string               `json:"item_id"`
+		Name      string               `json:"name"`
+		Arguments json.RawMessage      `json:"arguments"`
+		Usage     *diagnosticUsage     `json:"usage"`
+		Response  struct {
+			Output json.RawMessage  `json:"output"`
+			Usage  *diagnosticUsage `json:"usage"`
+		} `json:"response"`
+		Output json.RawMessage `json:"output"`
+	}
+	if json.Unmarshal(payload, &event) != nil {
+		t.tools.partial = true
+		return
+	}
+	switch strings.TrimSpace(event.Type) {
+	case "response.output_item.added":
+		t.tools.addName(event.Item)
+	case "response.function_call_arguments.done":
+		t.tools.addArguments(event.ItemID, event.Name, event.Arguments)
+	case "response.output_item.done":
+		t.note(event.Item.Type)
+		t.tools.add(event.Item, "item")
+	case "response.completed", "response.done", "":
+		raw := event.Output
+		if event.Type != "" {
 			t.sawTerminal = true
-			if len(event.Response.Output) > 0 && len(t.types) == 0 {
-				for _, item := range event.Response.Output {
-					t.note(item.Type)
-				}
+			if len(event.Response.Output) != 0 {
+				raw = event.Response.Output
 			}
-		case "":
-			if len(event.Output) > 0 && len(t.types) == 0 {
-				for _, item := range event.Output {
-					t.note(item.Type)
-				}
+		}
+		usage := event.Usage
+		if usage == nil {
+			usage = event.Response.Usage
+		}
+		if usage != nil {
+			t.reasoning = usage.reasoningCount()
+		}
+		output, ok := diagnosticArray[diagnosticOutputItem](raw, 256)
+		if !ok {
+			t.tools.partial = true
+		} else if len(output) > 0 {
+			t.types = make(map[string]int)
+			// A second terminal snapshot replaces the first. Never append
+			// another copy of a batch or merge incomplete representations.
+			t.tools.items = nil
+			t.tools.size = 0
+			t.tools.source = "output"
+			for _, item := range output {
+				t.note(item.Type)
+				t.tools.add(item, "output")
 			}
 		}
 	}
@@ -568,8 +620,14 @@ func (t *responsesOutputShapeTracker) observe(data []byte) {
 
 func (t *responsesOutputShapeTracker) note(typeName string) {
 	typeName = strings.TrimSpace(typeName)
-	if typeName == "" {
+	switch typeName {
+	case "reasoning", "message", "function_call", "custom_tool_call", "local_shell_call", "shell_call",
+		"apply_patch_call", "tool_search_call", "web_search_call", "file_search_call", "mcp_call",
+		"computer_call", "image_generation_call", "code_interpreter_call", "compaction":
+	case "":
 		typeName = "unknown"
+	default:
+		typeName = "other"
 	}
 	t.types[typeName]++
 }
@@ -593,12 +651,16 @@ func (t *responsesOutputShapeTracker) log(incomplete bool) {
 		outputItemCount += count
 	}
 	t.logger.Info("responses_output_shape",
-		"request_id", t.request.RequestID,
-		"model", t.request.Model,
-		"operation", t.request.Operation,
-		"account_id", t.request.Credential.ID,
+		"request_id", t.requestID,
+		"model", t.model,
+		"operation", t.operation,
+		"account_id", t.accountID,
+		"quality_attempt", t.attempt,
 		"status_code", t.statusCode,
 		"stream_complete", !incomplete && (t.sawDone || t.sawTerminal),
+		"output_terminal", t.sawTerminal,
+		"output_reasoning_tokens", t.reasoning,
+		"tool_checks", t.tools.summary(t.sawTerminal),
 		"output_item_types", strings.Join(formatted, ","),
 		"output_item_count", outputItemCount,
 		"output_reasoning_items", t.types["reasoning"],
@@ -606,4 +668,6 @@ func (t *responsesOutputShapeTracker) log(incomplete bool) {
 		"output_custom_tool_calls", t.types["custom_tool_call"],
 		"output_message_items", t.types["message"],
 	)
+	t.pending = nil
+	t.tools = diagnosticToolBatch{}
 }

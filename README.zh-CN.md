@@ -376,6 +376,14 @@ qualityGuard:
 
 开启请求内质量检测后，原生 Responses 的各个有效推理档位都检查纯文本短回复和纯客户端工具调用。即使首段正文很早就到达，网关也会等待本次响应的推理证据或最终用量。如果上游明确报告零推理，输出达到 `lateTextMinOutputTokens` 且低于 `minOutputTokens`（默认 4–7 个 token），网关在允许重放时最多换一个账号。这条规则保留账号资格。再次命中时，`fail_closed` 返回 503，`fail_open` 允许交付短回复。用请求 ID 查询应用日志中的 `quality_short_response_delivered`，可以查看这类 200 响应的判定规则。
 
+排查 Build 原生 Responses 流式工具调用时，按 `request_id`、`account_id` 和 `quality_attempt` 对照 `responses_output_shape` 与 `quality_degraded_retry`、`quality_degraded_rejected` 或 `quality_retry_delivered`。首次成功也会记录输出。上游返回结束事件时 `output_terminal=true`，即使网关在读到 EOF 前关闭了流。推理用量 `output_reasoning_tokens` 为 `null` 表示没有可用计数，只有数值 `0` 表示明确零推理。
+
+`tool_checks` 检查兼容转换前的函数调用，使用实际发给上游的工具声明。新增字段不记录工具名、参数值、调用 ID 或工具结果。
+
+- 同一请求中，相同的非零 `batch_group` 表示按顺序比较的函数名和 JSON 参数相同。比较忽略调用 ID、空白和对象字段顺序，保留数字写法。`0` 或缺失表示未分组。`repeated_history_calls` 统计历史中已有工具返回的相同调用。
+- `invalid_arguments` 统计无法解析为 JSON 对象的参数。`undeclared` 统计未声明的函数。`schemas_checked` 记录参与顶层检查的调用数。检查项包括必填字段、额外字段、简单类型和标量枚举或固定值。`partial=true` 表示调用信息不完整，`request_inspected=false` 表示没有比对请求。
+- `last_result_matches` 统计 `last_result_compared` 个顶层数字或单个词元字符串中，有多少在最近一次函数返回的文本中独立出现。命中可能只是巧合，计算得到的正确值也可能从未出现。这些统计只供排查，不参与交付、重试或账号冷却。
+
 管理页面的“自动停用降智账号”控制 `autoDisable`。开启后，首次确认缺少推理或命中异常速度规则就会禁用账号。有推理证据的回复豁免速度惩罚。上下文压缩豁免两类惩罚，图像和视频请求、指定出口的探测会跳过请求内质量检测。绑定账号的后续请求和声明服务端工具的请求不能跨账号重试。Grok TUI 客户端工具调用在所有推理档位都检测显式零推理结果。
 
 ```bash

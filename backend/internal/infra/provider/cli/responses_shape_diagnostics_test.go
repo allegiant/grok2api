@@ -72,6 +72,7 @@ func TestResponsesOutboundShapeLogsSessionMetadataSafely(t *testing.T) {
 	adapter := &Adapter{logger: logger, agentID: "agent-secret"}
 	request := provider.ResponseResourceRequest{
 		RequestID:                "metadata-test",
+		QualityAttempt:           2,
 		Model:                    "grok-4.7",
 		Operation:                "responses",
 		Credential:               account.Credential{ID: 42, UserID: "user-secret"},
@@ -87,6 +88,7 @@ func TestResponsesOutboundShapeLogsSessionMetadataSafely(t *testing.T) {
 	adapter.logResponsesOutboundShape(request, body, body, body, "replay-secret", reasoningreplay.ApplyDiagnostics{}, "https://build.example")
 	logText := logs.String()
 	for _, field := range []string{
+		`"quality_attempt":2`,
 		`"prompt_cache_key_present":true`,
 		`"grok_session_id_present":true`,
 		`"grok_turn_index_present":true`,
@@ -146,7 +148,7 @@ func TestResponsesOutputShapeTrackerLogsSafeTypes(t *testing.T) {
 		"data: [DONE]",
 		"",
 	}, "\n")))
-	tracked := wrapResponsesOutputShape(body, logger, request, 200)
+	tracked := wrapResponsesOutputShape(body, logger, request, 200, request.Body)
 	if _, err := io.ReadAll(tracked); err != nil {
 		t.Fatal(err)
 	}

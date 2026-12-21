@@ -450,7 +450,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	if request.Streaming && isHTTPSuccess(resp.StatusCode) && resp.Body != nil {
 		resp.Body = wrapBuildSemanticIdle(resp.Body, a.config().StreamIdleTimeout)
 		if request.Operation == "" || request.Operation == conversation.OperationResponses || request.Operation == conversation.OperationCompaction {
-			resp.Body = wrapResponsesOutputShape(resp.Body, a.logger, request, resp.StatusCode)
+			resp.Body = wrapResponsesOutputShape(resp.Body, a.logger, request, resp.StatusCode, body)
 		}
 	}
 	modelCatalogChanged := a.modelCatalogChanged(request.Credential.ID, resp.Header.Get("x-models-etag"))
