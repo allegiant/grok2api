@@ -376,6 +376,8 @@ qualityGuard:
 
 开启请求内质量检测后，原生 Responses 的各个有效推理档位都检查纯文本短回复和纯客户端工具调用。即使首段正文很早就到达，网关也会等待本次响应的推理证据或最终用量。如果上游明确报告零推理，输出达到 `lateTextMinOutputTokens` 且低于 `minOutputTokens`（默认 4–7 个 token），网关在允许重放时最多换一个账号。这条规则保留账号资格。再次命中时，`fail_closed` 返回 503，`fail_open` 允许交付短回复。用请求 ID 查询应用日志中的 `quality_short_response_delivered`，可以查看这类 200 响应的判定规则。
 
+Build 工具续接中，每个因明确零推理而被拦截的账号都会在下一次转发前立即按 `accountCooldown` 冷却，包括最后一次失败的账号。开启 `autoDisable` 时会直接停用。后续账号成功或请求中断都不会撤销已生效的处理。默认情况下，三个不同账号确认失败后停止本次续接，尝试预算更小时提前停止。可用 `quality_continuation_failure` 查看累计失败账号数，用 `quality_degraded_cooldown` 核对冷却时长。
+
 排查 Build 原生 Responses 流式工具调用时，按 `request_id`、`account_id` 和 `quality_attempt` 对照 `responses_output_shape` 与 `quality_degraded_retry`、`quality_degraded_rejected` 或 `quality_retry_delivered`。首次成功也会记录输出。上游返回结束事件时 `output_terminal=true`，即使网关在读到 EOF 前关闭了流。推理用量 `output_reasoning_tokens` 为 `null` 表示没有可用计数，只有数值 `0` 表示明确零推理。
 
 `tool_checks` 检查兼容转换前的函数调用，使用实际发给上游的工具声明。新增字段不记录工具名、参数值、调用 ID 或工具结果。

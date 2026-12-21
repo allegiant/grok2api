@@ -2281,8 +2281,8 @@ func TestContinuationRecoveryForksUpstreamIdentityAfterConfirmedFailures(t *test
 		if getErr != nil {
 			t.Fatal(getErr)
 		}
-		if !credential.Enabled || credential.CooldownUntil != nil || isMissingThinkingStrike(credential.LastError) {
-			t.Fatalf("recovery on a different upstream session must not penalize account %d", id)
+		if !credential.Enabled || credential.CooldownUntil == nil || credential.LastError != lastErrorMissingThinking {
+			t.Fatalf("confirmed failed account %d was not cooled before session recovery", id)
 		}
 	}
 	last, getErr := fixture.accounts.Get(t.Context(), attempts[2])

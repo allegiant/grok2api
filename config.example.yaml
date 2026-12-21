@@ -181,18 +181,17 @@ qualityGuard:
     # This includes early, late and repeated replies at any active reasoning effort.
     # Valid range is 1-256.
     lateTextMinOutputTokens: 4
-    # Every reasoning-enabled effort checks completed client tool calls that
-    # explicitly report zero reasoning before delivery. The check does not cool
-    # the account; exhaustion follows onExhausted below.
+    # A confirmed zero-reasoning client tool call is withheld at every active
+    # reasoning effort. Unsafe continuations fail closed even with fail_open.
     onExhausted: fail_closed # fail_open | fail_closed
     # Immediately disable an account on its first confirmed missing-thinking
     # or degraded output-speed hit (soft-TPS, hard-TPS, or buffered-burst).
     # Also enables request-path detection independently of enabled above.
-    # With autoDisable off, a completed text reply that explicitly reports zero
-    # reasoning applies accountCooldown. Pure client tool calls are intermediate
-    # control turns and are not penalized. An observation that expires before usage
-    # arrives rotates accounts and pauses the current one for 3 minutes. A cooled
-    # account stays out of the pool until a reasoning probe succeeds.
+    # With autoDisable off, confirmed missing reasoning in a text reply or
+    # client tool call immediately applies accountCooldown before any retry.
+    # This includes each failed tool continuation, even on the last attempt.
+    # An observation timeout only pauses the current account for 3 minutes.
+    # Missing-thinking accounts require a successful reasoning recovery probe.
     # Replies with reasoning evidence are exempt from output-speed penalties.
     # Context compaction and forced egress probes remain exempt.
     autoDisable: false

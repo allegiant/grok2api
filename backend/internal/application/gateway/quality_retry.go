@@ -720,36 +720,6 @@ func (cfg QualityRetryRuntime) toolContinuationLimit(promptCacheKey string) int 
 	return min(limit, cfg.MaxAttempts)
 }
 
-// Retain only the account ID and observation time while the replacement
-// streams. A second distinct failure makes this comparison inconclusive.
-type continuationFailures map[uint64]time.Time
-
-func (failures continuationFailures) isolatedFailure(deliveredID uint64) (uint64, time.Time) {
-	if len(failures) == 1 {
-		for id, at := range failures {
-			if id != deliveredID {
-				return id, at
-			}
-		}
-	}
-	return 0, time.Time{}
-}
-
-func (s *Service) applyIsolatedContinuationPenalty(ctx context.Context, requestID string, id uint64, failedAt time.Time, cfg QualityRetryRuntime) error {
-	// The failed account's lease was released before the comparison. Re-read
-	// its health so a later cooldown or account change takes precedence.
-	current, err := s.selector.accounts.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	if current.Provider != accountdomain.ProviderBuild || !current.Enabled || current.AuthStatus != accountdomain.AuthStatusActive ||
-		current.CooldownUntil != nil || current.LastError != "" || current.UpdatedAt.After(failedAt) ||
-		(current.LastUsedAt != nil && current.LastUsedAt.After(failedAt)) {
-		return nil
-	}
-	return s.recordMissingThinkingPenalty(ctx, requestID, current, cfg.AccountCooldown, cfg.AutoDisable)
-}
-
 func (s *Service) pauseAfterObservationTimeout(ctx context.Context, requestID string, credential accountdomain.Credential) {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizationTimeout)
 	defer cancel()
@@ -763,15 +733,10 @@ func (s *Service) pauseAfterObservationTimeout(ctx context.Context, requestID st
 func (s *Service) applyMissingThinkingPenalty(ctx context.Context, requestID string, credential accountdomain.Credential, cooldown time.Duration, autoDisable bool) {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizationTimeout)
 	defer cancel()
-	if err := s.recordMissingThinkingPenalty(writeCtx, requestID, credential, cooldown, autoDisable); err != nil {
-		s.logger.Error("quality_degraded_penalty_failed", "request_id", requestID, "account_id", credential.ID, "error", err)
-	}
-}
-
-func (s *Service) recordMissingThinkingPenalty(ctx context.Context, requestID string, credential accountdomain.Credential, cooldown time.Duration, autoDisable bool) error {
-	action, err := s.selector.markMissingThinking(ctx, credential, cooldown, autoDisable)
+	action, err := s.selector.markMissingThinking(writeCtx, credential, cooldown, autoDisable)
 	if err != nil {
-		return err
+		s.logger.Error("quality_degraded_penalty_failed", "request_id", requestID, "account_id", credential.ID, "error", err)
+		return
 	}
 	switch action {
 	case missingThinkingPenaltyDisabled:
@@ -779,7 +744,6 @@ func (s *Service) recordMissingThinkingPenalty(ctx context.Context, requestID st
 	case missingThinkingPenaltyCooled:
 		s.logger.Info("quality_degraded_cooldown", "request_id", requestID, "account_id", credential.ID, "cooldown", cooldown.String())
 	}
-	return nil
 }
 
 func (s *Service) applyOutputSpeedPenalty(ctx context.Context, record audit.Record, credential accountdomain.Credential, cfg QualityRetryRuntime, exempt bool) error {

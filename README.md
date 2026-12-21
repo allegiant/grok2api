@@ -411,6 +411,8 @@ With request-path quality checks enabled, short plain-text replies and completed
 
 For native Build Responses streams, correlate `responses_output_shape` with `quality_degraded_retry`, `quality_degraded_rejected`, or `quality_retry_delivered` using `request_id`, `account_id`, and `quality_attempt`. First-attempt successes also log the output. An upstream terminal event sets `output_terminal=true` even if the gateway closes the stream before EOF. A null `output_reasoning_tokens` means the count is unavailable. Only a numeric zero indicates an explicit zero.
 
+For Build tool continuations, each account whose reply is withheld for confirmed zero reasoning enters `accountCooldown` immediately, before any retry. This also applies to the last failed attempt. With `autoDisable` enabled, the gateway disables the account instead. A later success or cancellation leaves the penalty in place. By default the gateway stops after three distinct accounts fail or the attempt budget runs out, whichever comes first. Check `quality_continuation_failure` for the count and `quality_degraded_cooldown` for the duration.
+
 `tool_checks` compares upstream function calls with the declarations sent to Build before compatibility conversion. The new fields omit tool names, arguments, call IDs, and results.
 
 - Within a request, matching nonzero `batch_group` values identify equal ordered batches of function names and JSON arguments. Comparison ignores call IDs, formatting, and object key order but preserves number spelling. A zero or missing group means no comparison. `repeated_history_calls` counts calls that already have a result in the request history.

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
 
 const toolHistory = `{"model":"grok-4.7","stream":true,"reasoning":{"effort":"xhigh"},"tools":[{"type":"function","name":"lookup"}],"input":[{"type":"message","role":"user","content":"lookup"},{"type":"reasoning","encrypted_content":"opaque"},{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"private-result"}`
@@ -21,6 +24,60 @@ func continuationReply(reasoned bool) scriptedBuildResponse {
 	return scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "xhigh", body: sse(
 		`data: {"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"bad","name":"lookup","arguments":"{\"n\":647}"}],"usage":{"output_tokens":45,"output_tokens_details":{"reasoning_tokens":0}}}}`,
 	)}
+}
+
+type continuationRetryAdapter struct {
+	*scriptedBuildAdapter
+	beforeRetry func(uint64)
+}
+
+func (a *continuationRetryAdapter) ForwardResponse(ctx context.Context, req provider.ResponseResourceRequest) (*provider.Response, error) {
+	if ids := a.Attempts(); len(ids) > 0 {
+		a.beforeRetry(ids[len(ids)-1])
+	}
+	return a.scriptedBuildAdapter.ForwardResponse(ctx, req)
+}
+
+func TestToolHistoryCoolsBeforeNextAttempt(t *testing.T) {
+	bad := continuationReply(false)
+	f := newQualityAttemptFixture(t, bad, bad, continuationReply(true))
+	f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, MaxAttempts: 5, AccountCooldown: 24 * time.Hour})
+	start := time.Now()
+	cooled := make(map[uint64]time.Time)
+	f.service.providers = provider.NewRegistry(&continuationRetryAdapter{
+		scriptedBuildAdapter: f.adapter,
+		beforeRetry: func(id uint64) {
+			c, err := f.accounts.Get(t.Context(), id)
+			if err != nil || !c.Enabled || c.LastError != lastErrorMissingThinking || c.CooldownUntil == nil || c.FailureCount != 0 {
+				t.Fatalf("previous account %d not cooled before retry, err=%v", id, err)
+			}
+			if c.CooldownUntil.Before(start.Add(24*time.Hour-time.Second)) || c.CooldownUntil.After(time.Now().Add(24*time.Hour+time.Second)) {
+				t.Fatalf("incorrect cooldown deadline %v", c.CooldownUntil)
+			}
+			cooled[id] = *c.CooldownUntil
+		},
+	})
+	result, err := f.service.CreateResponse(t.Context(), Input{
+		RequestID: "immediate", PublicModel: "grok-4.7", ClientKey: f.key, Streaming: true,
+		PromptCacheKey: "session", Body: []byte(toolHistory + `]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer result.Body.Close()
+	if len(cooled) != 2 {
+		t.Fatalf("cooled %d distinct accounts before retries, want 2", len(cooled))
+	}
+	if _, err := io.ReadAll(result.Body); err != nil {
+		t.Fatal(err)
+	}
+	result.Finalize(Usage{Reported: true, ReasoningTokens: 5, OutputTokens: 50}, "", "")
+	for id, deadline := range cooled {
+		c, err := f.accounts.Get(t.Context(), id)
+		if err != nil || c.CooldownUntil == nil || !c.CooldownUntil.Equal(deadline) {
+			t.Fatalf("finalization changed cooldown for %d, err=%v", id, err)
+		}
+	}
 }
 
 func TestToolHistorySharedFailures(t *testing.T) {
@@ -39,14 +96,14 @@ func TestToolHistorySharedFailures(t *testing.T) {
 	}{
 		{"three different accounts", false, 5, false, []scriptedBuildResponse{bad, bad, bad, bad, bad}, 3},
 		{"later user message", true, 5, true, []scriptedBuildResponse{bad, bad, bad, bad, bad}, 3},
-		{"mixed text and tools", false, 5, true, []scriptedBuildResponse{text, bad, text, bad}, 3},
+		{"mixed text and tools", false, 5, false, []scriptedBuildResponse{text, bad, text, bad}, 3},
 		{"completed text after tool results", false, 5, true, []scriptedBuildResponse{text, text, text, text}, 3},
 		{"lower configured budget", false, 2, false, []scriptedBuildResponse{bad, bad, bad}, 2},
-		{"no replacement", false, 5, true, []scriptedBuildResponse{bad}, 1},
+		{"no replacement", false, 5, false, []scriptedBuildResponse{bad}, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newQualityAttemptFixture(t, test.responses...)
-			f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, AutoDisable: test.autoDisable, MaxAttempts: test.maxAttempts, OnExhausted: qualityRetryFailOpen})
+			f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, AutoDisable: test.autoDisable, AccountCooldown: time.Hour, MaxAttempts: test.maxAttempts, OnExhausted: qualityRetryFailOpen})
 			var logs strings.Builder
 			f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
 			body := toolHistory
@@ -66,8 +123,15 @@ func TestToolHistorySharedFailures(t *testing.T) {
 			}
 			for _, id := range f.adapter.Attempts() {
 				c, err := f.accounts.Get(t.Context(), id)
-				if err != nil || !c.Enabled || c.CooldownUntil != nil || isMissingThinkingStrike(c.LastError) {
-					t.Fatalf("unexpected penalty for account %d, err=%v", id, err)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if test.autoDisable {
+					if c.Enabled || c.CooldownUntil != nil || c.LastError != lastErrorMissingThinkingDisabled {
+						t.Fatalf("failed account %d was not disabled", id)
+					}
+				} else if !c.Enabled || c.CooldownUntil == nil || c.LastError != lastErrorMissingThinking || time.Until(*c.CooldownUntil) < 59*time.Minute || time.Until(*c.CooldownUntil) > time.Hour {
+					t.Fatalf("missing configured cooldown for account %d", id)
 				}
 			}
 			records, _, err := f.audits.List(t.Context(), 0, 10)
@@ -88,26 +152,29 @@ func TestToolHistorySharedFailures(t *testing.T) {
 			if final != 1 {
 				t.Fatalf("expected one 503 audit, got %d", final)
 			}
-			if strings.Contains(logs.String(), "private-result") || !strings.Contains(logs.String(), "quality_continuation_penalty_deferred") {
+			action := "quality_degraded_cooldown"
+			if test.autoDisable {
+				action = "quality_degraded_disabled"
+			}
+			if strings.Contains(logs.String(), "private-result") || strings.Count(logs.String(), "quality_continuation_failure") != test.want || strings.Count(logs.String(), action) != test.want {
 				t.Fatal("missing or unsafe continuation diagnostics")
 			}
 		})
 	}
 }
 
-func TestToolHistoryReplacementEvidence(t *testing.T) {
+func TestToolHistoryCooldownSurvivesReplacement(t *testing.T) {
 	bad, good := continuationReply(false), continuationReply(true)
 	for _, test := range []struct {
-		name         string
-		replies      []scriptedBuildResponse
-		finalError   string
-		usage        Usage
-		wantCooldown bool
+		name       string
+		replies    []scriptedBuildResponse
+		finalError string
+		usage      Usage
 	}{
-		{"one isolated failure", []scriptedBuildResponse{bad, good}, "", Usage{Reported: true, OutputTokens: 50, ReasoningTokens: 5}, true},
-		{"third account recovers", []scriptedBuildResponse{bad, bad, good}, "", Usage{Reported: true, OutputTokens: 50, ReasoningTokens: 5}, false},
-		{"aborted stream", []scriptedBuildResponse{bad, good}, "request_canceled", Usage{Reported: true, ReasoningTokens: 5}, false},
-		{"unreported usage", []scriptedBuildResponse{bad, good}, "", Usage{}, false},
+		{"replacement succeeds", []scriptedBuildResponse{bad, good}, "", Usage{Reported: true, OutputTokens: 50, ReasoningTokens: 5}},
+		{"third account recovers", []scriptedBuildResponse{bad, bad, good}, "", Usage{Reported: true, OutputTokens: 50, ReasoningTokens: 5}},
+		{"aborted stream", []scriptedBuildResponse{bad, good}, "request_canceled", Usage{Reported: true, ReasoningTokens: 5}},
+		{"unreported usage", []scriptedBuildResponse{bad, good}, "", Usage{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newQualityAttemptFixture(t, test.replies...)
@@ -121,19 +188,15 @@ func TestToolHistoryReplacementEvidence(t *testing.T) {
 			if err != nil || !strings.Contains(string(wire), "549") || strings.Contains(string(wire), "647") {
 				t.Fatalf("unexpected tool delivered, err=%v", err)
 			}
-			first, err := f.accounts.Get(t.Context(), f.adapter.Attempts()[0])
-			if err != nil || first.CooldownUntil != nil || !first.Enabled {
-				t.Fatalf("penalized before stream finalization, err=%v", err)
-			}
 			result.Finalize(test.usage, "", test.finalError)
 			for i, id := range f.adapter.Attempts() {
 				c, err := f.accounts.Get(t.Context(), id)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if i == 0 && test.wantCooldown {
-					if c.CooldownUntil == nil || time.Until(*c.CooldownUntil) < 23*time.Hour || c.LastError != lastErrorMissingThinking {
-						t.Fatal("missing isolated account penalty")
+				if i < len(test.replies)-1 {
+					if !c.Enabled || c.CooldownUntil == nil || time.Until(*c.CooldownUntil) < 23*time.Hour || c.LastError != lastErrorMissingThinking {
+						t.Fatalf("failed account %d did not stay cooled", id)
 					}
 				} else if !c.Enabled || c.CooldownUntil != nil || isMissingThinkingStrike(c.LastError) {
 					t.Fatalf("unexpected penalty for %d", id)
@@ -170,26 +233,13 @@ func TestToolHistoryTimeoutIsNotAConfirmedFailureOrFallback(t *testing.T) {
 	}
 	for i, id := range attempts {
 		c, err := f.accounts.Get(t.Context(), id)
-		if err != nil || (c.CooldownUntil != nil) != (i == 0) || (i == 0 && c.LastError != "observation_timeout") || isMissingThinkingStrike(c.LastError) {
+		want := lastErrorMissingThinking
+		if i == 0 {
+			want = "observation_timeout"
+		}
+		if err != nil || !c.Enabled || c.CooldownUntil == nil || c.LastError != want {
 			t.Fatalf("unexpected penalty on attempt %d, err=%v", i+1, err)
 		}
-	}
-}
-
-func TestToolHistoryDelayedPenaltyPreservesNewerCooldown(t *testing.T) {
-	f := newQualityAttemptFixture(t, continuationReply(false))
-	failedAt := time.Now().UTC()
-	previous := f.credentials[0]
-	until := failedAt.Add(time.Hour)
-	if err := f.accounts.UpdateHealth(t.Context(), previous.ID, previous.Provider, 1, &until, "newer_failure", false); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.service.applyIsolatedContinuationPenalty(t.Context(), "newer", previous.ID, failedAt, QualityRetryRuntime{AutoDisable: true}); err != nil {
-		t.Fatal(err)
-	}
-	c, err := f.accounts.Get(t.Context(), previous.ID)
-	if err != nil || !c.Enabled || c.CooldownUntil == nil || c.LastError != "newer_failure" || c.FailureCount != 1 {
-		t.Fatalf("a delayed decision replaced a newer health record, err=%v", err)
 	}
 }
 
@@ -216,10 +266,11 @@ func TestToolHistoryRespectsConfiguredSessionRecovery(t *testing.T) {
 		if err != nil || len(keys) != after+1 || keys[after] != nextContinuationRecoverySession(keys[0], 1) {
 			t.Fatalf("configured recovery after %d failures did not run, err=%v", after, err)
 		}
-		for _, id := range f.adapter.Attempts() {
+		for i, id := range f.adapter.Attempts() {
 			c, err := f.accounts.Get(t.Context(), id)
-			if err != nil || !c.Enabled || c.CooldownUntil != nil || isMissingThinkingStrike(c.LastError) {
-				t.Fatalf("changed session penalized account %d, err=%v", id, err)
+			wantCooldown := i < after
+			if err != nil || !c.Enabled || (c.CooldownUntil != nil) != wantCooldown || isMissingThinkingStrike(c.LastError) != wantCooldown {
+				t.Fatalf("unexpected cooldown on attempt %d after session recovery, err=%v", i+1, err)
 			}
 		}
 	}
