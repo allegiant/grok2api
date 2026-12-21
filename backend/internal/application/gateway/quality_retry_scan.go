@@ -986,40 +986,11 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 			switchTimer.Stop()
 		}
 	}()
-	disarmDegradedSwitch := func() {
-		if switchTimer == nil {
-			return
-		}
-		sig := state.signals()
-		guardedTool := state.reasoningExpected && state.clientToolOutput
-		if !sig.HasThinking && !sig.HasReasoningDelta && !sig.HasReasoningSnapshot && sig.ReasoningTokens == 0 && !state.nonTextOutput && !state.otherOutput && (!state.clientToolOutput || guardedTool) {
-			return
-		}
-		switchTimer.Stop()
-		switchTimer = nil
-		switchFired = nil
-	}
-	// Arm once plain text passes the floor, or a client tool starts at an active
-	// reasoning effort, while the stream still has no reasoning evidence. Replies
-	// that are still short, and reasoning-disabled tools, stay untimed.
-	armDegradedSwitch := func() {
-		if switchTimer != nil || state.nonTextOutput || state.otherOutput {
-			return
-		}
-		sig := state.signals()
-		if sig.HasThinking || sig.HasReasoningDelta || sig.HasReasoningSnapshot || sig.ReasoningTokens > 0 {
-			return
-		}
-		guardedTool := state.reasoningExpected && state.clientToolOutput
-		if !guardedTool && (state.clientToolOutput || sig.VisibleTokens < cfg.MinOutputTokens) {
-			return
-		}
-		grace := qualityDegradedSwitchGrace
-		if holdTimeout > 0 && grace > holdTimeout {
-			grace = holdTimeout
-		}
-		switchTimer = time.NewTimer(grace)
-		switchFired = switchTimer.C
+	// Only plain text can trigger an early switch. Tool arguments can stream
+	// before the final usage or reasoning arrives, so wait for the normal hold.
+	shouldSwitchText := func(sig QualityStreamSignals) bool {
+		return sig.VisibleTokens >= cfg.MinOutputTokens && !sig.HasThinking && sig.ReasoningTokens == 0 &&
+			!state.clientToolOutput && !sig.ToolCall && !state.nonTextOutput && !sig.OtherOutput
 	}
 	expireHold := func() (io.ReadCloser, QualityVerdict, qualityObservation, string, error, bool) {
 		state.holdExpired = true
@@ -1037,8 +1008,16 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 		if verdict != QualityWait {
 			return newPrefixReplay(&held, pump), verdict, observation, state.responseID, nil
 		}
-		disarmDegradedSwitch()
-		armDegradedSwitch()
+		if !shouldSwitchText(sig) {
+			if switchTimer != nil {
+				switchTimer.Stop()
+				switchTimer = nil
+				switchFired = nil
+			}
+		} else if switchTimer == nil {
+			switchTimer = time.NewTimer(qualityDegradedSwitchGrace)
+			switchFired = switchTimer.C
+		}
 		// A completed empty stream must rotate immediately. Waiting for idle
 		// timeout after response.completed / [DONE] surfaces HTTP 200 with 0
 		// tokens and makes Grok TUI retry for 50–120s.
@@ -1085,9 +1064,7 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 				}
 			default:
 			}
-			sig = state.signals()
-			guardedTool := state.reasoningExpected && state.clientToolOutput && !state.nonTextOutput && !state.otherOutput
-			if sig.HasThinking || sig.HasReasoningDelta || sig.HasReasoningSnapshot || sig.ReasoningTokens > 0 || state.nonTextOutput || state.otherOutput || (state.clientToolOutput && !guardedTool) {
+			if !shouldSwitchText(state.signals()) {
 				continue
 			}
 			if replay, verdict, observation, responseID, err, done := expireHold(); done {

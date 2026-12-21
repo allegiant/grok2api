@@ -998,7 +998,7 @@ func TestPeekQualityStreamHoldTimeoutInterruptsBlockedReadAndPreservesRemainder(
 	}
 }
 
-func TestPeekQualityStreamSwitchesOnceAnswerHasNoReasoning(t *testing.T) {
+func TestPeekQualityStreamEarlySwitchOnlyForPlainText(t *testing.T) {
 	content := strings.Repeat("abcd", 40)
 	first := sse(`data: {"type":"response.output_text.delta","delta":"` + content + `"}`)
 	dump := sse(
@@ -1026,23 +1026,40 @@ func TestPeekQualityStreamSwitchesOnceAnswerHasNoReasoning(t *testing.T) {
 		`data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","name":"read_file","arguments":"{}","status":"completed"}}`,
 		`data: {"type":"response.completed","response":{"usage":{"output_tokens":40,"output_tokens_details":{"reasoning_tokens":12}}}}`,
 	)
+	toolUsage := sse(
+		`data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","name":"read_file","arguments":"{}","status":"completed"}}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":40,"output_tokens_details":{"reasoning_tokens":12}}}}`,
+	)
+	chatTool := sse(`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"read_file"}}]}}]}`)
+	chatReasoning := sse(`data: {"choices":[{"delta":{"reasoning_content":"reviewed"}}]}`)
+	messageText := sse(`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"` + content + `"}}`)
+	messageTool := sse(`data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"tc_1","name":"read_file"}}`)
+	messageReasoning := sse(`data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"reviewed"}}`)
 	cfg := QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: 30 * time.Second}
+	late := qualityDegradedSwitchGrace + time.Second
 	for _, tc := range []struct {
 		name     string
 		protocol string
 		effort   string
 		prefix   string
+		middle   string
 		wait     time.Duration
 		tail     string
 		want     QualityVerdict
 		rule     string
+		timeout  time.Duration
 	}{
-		{name: "responses dump switches at grace", protocol: qualityProtocolResponses, effort: "high", prefix: first, wait: qualityDegradedSwitchGrace + time.Second, tail: dump, want: QualityWithhold, rule: "observation_timeout"},
-		{name: "chat dump switches at grace", protocol: qualityProtocolChat, effort: "high", prefix: chatFirst, wait: qualityDegradedSwitchGrace + time.Second, tail: chatDump, want: QualityWithhold, rule: "observation_timeout"},
+		{name: "responses dump switches at grace", protocol: qualityProtocolResponses, effort: "high", prefix: first, wait: late, tail: dump, want: QualityWithhold, rule: "observation_timeout", timeout: qualityDegradedSwitchGrace},
+		{name: "chat dump switches at grace", protocol: qualityProtocolChat, effort: "high", prefix: chatFirst, wait: late, tail: chatDump, want: QualityWithhold, rule: "observation_timeout", timeout: qualityDegradedSwitchGrace},
 		{name: "reasoning inside grace stays", protocol: qualityProtocolResponses, effort: "high", prefix: first, wait: qualityDegradedSwitchGrace / 2, tail: reasoning, want: QualityDeliver, rule: "reasoning_delta"},
-		{name: "xhigh tool switches at grace", protocol: qualityProtocolResponses, effort: "xhigh", prefix: toolStart, wait: qualityDegradedSwitchGrace + time.Second, tail: toolTail, want: QualityWithhold, rule: "observation_timeout"},
+		{name: "xhigh tool waits for explicit zero", protocol: qualityProtocolResponses, effort: "xhigh", prefix: toolStart, wait: late, tail: toolTail, want: QualityWithhold, rule: qualityZeroReasoningToolRule},
 		{name: "xhigh tool reasoning inside grace stays", protocol: qualityProtocolResponses, effort: "xhigh", prefix: toolStart, wait: qualityDegradedSwitchGrace / 2, tail: toolReasoning, want: QualityDeliver, rule: "tool_call"},
-		{name: "high tool switches at grace", protocol: qualityProtocolResponses, effort: "high", prefix: toolStart, wait: qualityDegradedSwitchGrace + time.Second, tail: toolTail, want: QualityWithhold, rule: "observation_timeout"},
+		{name: "high tool waits for final usage", protocol: qualityProtocolResponses, effort: "high", prefix: toolStart, wait: late, tail: toolUsage, want: QualityDeliver, rule: "tool_call"},
+		{name: "xhigh tool waits for late reasoning", protocol: qualityProtocolResponses, effort: "xhigh", prefix: toolStart, wait: late, tail: toolReasoning, want: QualityDeliver, rule: "tool_call"},
+		{name: "tool cancels running text timer", protocol: qualityProtocolResponses, effort: "xhigh", prefix: first, middle: toolStart, wait: late, tail: toolReasoning, want: QualityDeliver, rule: "reasoning_delta"},
+		{name: "chat tool cancels running text timer", protocol: qualityProtocolChat, effort: "high", prefix: chatFirst, middle: chatTool, wait: late, tail: chatReasoning, want: QualityDeliver, rule: "reasoning_delta"},
+		{name: "messages tool cancels running text timer", protocol: qualityProtocolAnthropic, effort: "high", prefix: messageText, middle: messageTool, wait: late, tail: messageReasoning, want: QualityDeliver, rule: "reasoning_delta"},
+		{name: "stalled tool still hits hold deadline", protocol: qualityProtocolResponses, effort: "xhigh", prefix: toolStart, wait: cfg.HoldTimeout + time.Second, tail: toolTail, want: QualityWithhold, rule: "observation_timeout", timeout: cfg.HoldTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1053,7 +1070,16 @@ func TestPeekQualityStreamSwitchesOnceAnswerHasNoReasoning(t *testing.T) {
 						writeErr <- err
 						return
 					}
-					time.Sleep(tc.wait)
+					delay := tc.wait
+					if tc.middle != "" {
+						time.Sleep(qualityDegradedSwitchGrace / 2)
+						delay -= qualityDegradedSwitchGrace / 2
+						if _, err := io.WriteString(writer, tc.middle); err != nil {
+							writeErr <- err
+							return
+						}
+					}
+					time.Sleep(delay)
 					_, err := io.WriteString(writer, tc.tail)
 					if err == nil {
 						err = writer.Close()
@@ -1072,9 +1098,9 @@ func TestPeekQualityStreamSwitchesOnceAnswerHasNoReasoning(t *testing.T) {
 				if err != nil || verdict != tc.want || observation.rule != tc.rule {
 					t.Fatalf("verdict=%s rule=%s elapsed=%s err=%v", verdict, observation.rule, elapsed, err)
 				}
-				limit := qualityDegradedSwitchGrace
-				if tc.want == QualityDeliver {
-					limit = tc.wait
+				limit := tc.wait
+				if tc.timeout != 0 {
+					limit = tc.timeout
 				}
 				if elapsed != limit {
 					t.Fatalf("decided after %s, want %s", elapsed, limit)
