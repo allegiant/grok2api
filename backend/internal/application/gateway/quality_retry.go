@@ -26,6 +26,9 @@ const (
 	defaultQualityHoldTimeout              = 30 * time.Second
 	defaultContinuationRecoveryAfter       = 2
 	defaultContinuationRecoveryMaxAttempts = 1
+	// Two accounts can fail on the same tool history before a third succeeds.
+	// Beyond that, avoid spending the rest of the pool on this continuation.
+	toolContinuationFailureLimit = 3
 	// An observation timeout has no usage report, so the account only leaves
 	// the current request. A few minutes keeps the next request from drawing it.
 	qualityObservationPause = 3 * time.Minute
@@ -438,6 +441,7 @@ type qualityRequest struct {
 	hosted          bool
 	localShell      bool
 	hostedShell     bool
+	hasToolResult   bool
 	afterToolResult bool
 	previousReply   string
 }
@@ -476,6 +480,7 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 		}
 		// A later user message starts a new turn, even with tools in the history.
 		request.afterToolResult = isQualityToolResult(kind)
+		request.hasToolResult = request.hasToolResult || request.afterToolResult
 	}
 	return request
 }
@@ -630,12 +635,9 @@ func jsonStringEquals(raw json.RawMessage, want string) bool {
 	return json.Unmarshal(raw, &value) == nil && strings.EqualFold(strings.TrimSpace(value), want)
 }
 
-// qualityRequestIsMultiTurnContinuation identifies requests whose history
-// already contains a prior assistant/tool/reasoning turn. A missing-thinking
-// result on such a continuation is not strong evidence that the selected
-// account is bad: Build can legally emit a short semantic continuation after
-// opaque reasoning replay. The caller uses this only to avoid a cooldown
-// cascade, not to suppress ordinary first-turn quality checks.
+// qualityRequestIsMultiTurnContinuation identifies history that needs to
+// retain its logical session on retry. Tool results are tracked separately
+// because a reasoning item alone is not evidence of a tool continuation.
 func qualityRequestIsMultiTurnContinuation(body []byte) bool {
 	if len(body) == 0 {
 		return false
@@ -655,8 +657,12 @@ func qualityRequestIsMultiTurnContinuation(body []byte) bool {
 				var itemType, role string
 				_ = json.Unmarshal(item["type"], &itemType)
 				_ = json.Unmarshal(item["role"], &role)
-				switch strings.ToLower(strings.TrimSpace(itemType)) {
-				case "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "reasoning", "compaction", "tool_result", "local_shell_call", "local_shell_call_output", "shell_call", "shell_call_output", "apply_patch_call", "apply_patch_call_output", "mcp_call", "mcp_tool_call_output":
+				kind := strings.ToLower(strings.TrimSpace(itemType))
+				if isQualityToolResult(kind) {
+					return true
+				}
+				switch kind {
+				case "function_call", "custom_tool_call", "reasoning", "compaction", "tool_result", "local_shell_call", "shell_call", "apply_patch_call", "mcp_call":
 					return true
 				}
 				switch strings.ToLower(strings.TrimSpace(role)) {
@@ -682,6 +688,46 @@ func qualityRequestIsMultiTurnContinuation(body []byte) bool {
 	return false
 }
 
+// A configured session recovery still gets its probe within the routing and
+// quality budgets, even when it starts after the usual third account.
+func (cfg QualityRetryRuntime) toolContinuationLimit(promptCacheKey string) int {
+	limit := toolContinuationFailureLimit
+	if cfg.ContinuationRecoveryEnabled && promptCacheKey != "" {
+		limit = max(limit, cfg.ContinuationRecoveryAfter+1)
+	}
+	return min(limit, cfg.MaxAttempts)
+}
+
+// Retain only the account ID and observation time while the replacement
+// streams. A second distinct failure makes this comparison inconclusive.
+type continuationFailures map[uint64]time.Time
+
+func (failures continuationFailures) isolatedFailure(deliveredID uint64) (uint64, time.Time) {
+	if len(failures) == 1 {
+		for id, at := range failures {
+			if id != deliveredID {
+				return id, at
+			}
+		}
+	}
+	return 0, time.Time{}
+}
+
+func (s *Service) applyIsolatedContinuationPenalty(ctx context.Context, requestID string, id uint64, failedAt time.Time, cfg QualityRetryRuntime) error {
+	// The failed account's lease was released before the comparison. Re-read
+	// its health so a later cooldown or account change takes precedence.
+	current, err := s.selector.accounts.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if current.Provider != accountdomain.ProviderBuild || !current.Enabled || current.AuthStatus != accountdomain.AuthStatusActive ||
+		current.CooldownUntil != nil || current.LastError != "" || current.UpdatedAt.After(failedAt) ||
+		(current.LastUsedAt != nil && current.LastUsedAt.After(failedAt)) {
+		return nil
+	}
+	return s.recordMissingThinkingPenalty(ctx, requestID, current, cfg.AccountCooldown, cfg.AutoDisable)
+}
+
 func (s *Service) pauseAfterObservationTimeout(ctx context.Context, requestID string, credential accountdomain.Credential) {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizationTimeout)
 	defer cancel()
@@ -695,10 +741,15 @@ func (s *Service) pauseAfterObservationTimeout(ctx context.Context, requestID st
 func (s *Service) applyMissingThinkingPenalty(ctx context.Context, requestID string, credential accountdomain.Credential, cooldown time.Duration, autoDisable bool) {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizationTimeout)
 	defer cancel()
-	action, err := s.selector.markMissingThinking(writeCtx, credential, cooldown, autoDisable)
+	if err := s.recordMissingThinkingPenalty(writeCtx, requestID, credential, cooldown, autoDisable); err != nil {
+		s.logger.Error("quality_degraded_penalty_failed", "request_id", requestID, "account_id", credential.ID, "error", err)
+	}
+}
+
+func (s *Service) recordMissingThinkingPenalty(ctx context.Context, requestID string, credential accountdomain.Credential, cooldown time.Duration, autoDisable bool) error {
+	action, err := s.selector.markMissingThinking(ctx, credential, cooldown, autoDisable)
 	if err != nil {
-		s.logger.Error("quality_degraded_penalty_failed", "request_id", requestID, "account_id", credential.ID, "action", action, "error", err)
-		return
+		return err
 	}
 	switch action {
 	case missingThinkingPenaltyDisabled:
@@ -706,6 +757,7 @@ func (s *Service) applyMissingThinkingPenalty(ctx context.Context, requestID str
 	case missingThinkingPenaltyCooled:
 		s.logger.Info("quality_degraded_cooldown", "request_id", requestID, "account_id", credential.ID, "cooldown", cooldown.String())
 	}
+	return nil
 }
 
 func (s *Service) applyOutputSpeedPenalty(ctx context.Context, record audit.Record, credential accountdomain.Credential, cfg QualityRetryRuntime, exempt bool) error {

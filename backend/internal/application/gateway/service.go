@@ -1059,7 +1059,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		toolCallGroups = &provider.ToolCallGroups{}
 	}
 	retriedShortText := false
-	confirmedContinuationFailures := make(map[uint64]struct{})
+	confirmedContinuationFailures := make(continuationFailures)
 	continuationRecoveryUsed := false
 	continuationRecoveryAttempts := 0
 	quotaMode := s.providers.QuotaMode(route.Provider, route.UpstreamModel)
@@ -1141,6 +1141,17 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 						"short_min_output_tokens", holdCfg.LateTextMinOutputTokens, "output_tokens", usage.OutputTokens, "quality", observation)
 				}
 				budget := newFinalizationBudget(string(operation), string(route.Provider))
+				// A delivered prefix can still end in a stream error. Wait for
+				// final usage from a different account on the same session.
+				if successful && usage.Reported && usage.ReasoningTokens > 0 && qualityInput.hasToolResult && !continuationRecoveryUsed {
+					if failedID, at := confirmedContinuationFailures.isolatedFailure(accountID); failedID != 0 {
+						if err := budget.run("quality_continuation", finalizationHealthBudget, func(stageCtx context.Context) error {
+							return s.applyIsolatedContinuationPenalty(stageCtx, input.RequestID, failedID, at, holdCfg)
+						}); err != nil {
+							s.logger.Error("quality_degraded_penalty_failed", "request_id", input.RequestID, "account_id", failedID, "error", err)
+						}
+					}
+				}
 				if isUpstreamStreamFailure(errorCode) {
 					status, retryAfter := streamFailureHealthPenalty(errorCode, usage, s.qualityRetryConfig().IdleAccountCooldown)
 					if err := budget.run("account_health", finalizationHealthBudget, func(stageCtx context.Context) error {
@@ -1768,17 +1779,28 @@ attemptLoop:
 					isMultiTurnContinuation && verdict == QualityWithhold &&
 					observation.isConfirmedContinuationFailure()
 				if confirmedContinuationFailure {
-					confirmedContinuationFailures[credential.ID] = struct{}{}
+					confirmedContinuationFailures[credential.ID] = time.Now().UTC()
 				}
-				if toolReasoningFailure || multiTurnReasoningFailure {
-					// A stateless continuation still uses the configured retry budget,
-					// but confirmed missing reasoning is an account-quality failure and
-					// is penalized below. A pure tool call is checked before delivery so
-					// its possibly bad decision cannot contaminate the next client turn.
+				deferPenalty := confirmedContinuationFailure && qualityInput.hasToolResult
+				if deferPenalty {
+					// A prior timeout may have saved a partial fail-open stream.
+					// It must not override a later fail-closed rejection.
+					discardFallback(true)
+					// Each attempt is still excluded from this request. Only an
+					// isolated failure with a successful comparison warrants a
+					// persistent account penalty.
+					limit := holdCfg.toolContinuationLimit(logicalPromptCacheKey)
+					hasNextAccount = hasNextAccount && len(confirmedContinuationFailures) < limit
+					s.logger.Info("quality_continuation_penalty_deferred", "request_id", input.RequestID,
+						"account_id", credential.ID, "confirmed_accounts", len(confirmedContinuationFailures),
+						"limit", limit, "has_next_account", hasNextAccount)
+				}
+				if toolReasoningFailure || multiTurnReasoningFailure || (qualityInput.hasToolResult && len(confirmedContinuationFailures) > 0) {
+					// Keep delivery fail-closed independently of account attribution.
 					exhaustion = qualityRetryFailClosed
 				}
 				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, exhaustion)
-				if verdict == QualityWithhold && observation.penalizesAccount() {
+				if verdict == QualityWithhold && observation.penalizesAccount() && !deferPenalty {
 					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
 				} else if verdict == QualityWithhold && observation.rule == "observation_timeout" {
 					s.pauseAfterObservationTimeout(ctx, input.RequestID, credential)

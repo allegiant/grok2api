@@ -2176,7 +2176,7 @@ func TestLateShortTextOnlyRetriesOnceWithoutAccountPenalty(t *testing.T) {
 	}
 }
 
-func TestMultiTurnMissingReasoningCoolsDegradedAccounts(t *testing.T) {
+func TestMultiTurnMissingReasoningWithoutToolResultsCoolsDegradedAccounts(t *testing.T) {
 	bad := scriptedBuildResponse{status: http.StatusOK, reasoningEffort: "xhigh", body: sse(
 		`data: {"type":"response.output_text.delta","delta":"short continuation"}`,
 		`data: {"type":"response.completed","response":{"usage":{"output_tokens":42,"output_tokens_details":{"reasoning_tokens":0}}}}`,
@@ -2186,7 +2186,7 @@ func TestMultiTurnMissingReasoningCoolsDegradedAccounts(t *testing.T) {
 		Enabled: true, AutoDisable: true, MaxAttempts: 3, MinOutputTokens: 8,
 		OnExhausted: qualityRetryFailOpen, HoldTimeout: time.Second,
 	})
-	body := []byte(`{"model":"grok-4.7","stream":true,"reasoning":{"effort":"xhigh"},"input":[{"type":"message","role":"user","content":"continue"},{"type":"function_call","call_id":"call_1","name":"bash","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)
+	body := []byte(`{"model":"grok-4.7","stream":true,"reasoning":{"effort":"xhigh"},"input":[{"type":"reasoning","encrypted_content":"prior-plan"},{"type":"message","role":"assistant","content":"prior answer"},{"type":"message","role":"user","content":"continue"}]}`)
 	result, err := fixture.service.CreateResponse(t.Context(), Input{
 		RequestID: "multi-turn-missing-reasoning", ClientKey: fixture.key, PublicModel: "grok-4.7", Streaming: true,
 		PromptCacheSeed: "client-session", Body: body,
@@ -2281,8 +2281,8 @@ func TestContinuationRecoveryForksUpstreamIdentityAfterConfirmedFailures(t *test
 		if getErr != nil {
 			t.Fatal(getErr)
 		}
-		if !credential.Enabled || credential.CooldownUntil == nil || credential.LastError != lastErrorMissingThinking {
-			t.Fatalf("confirmed failed account was not cooled %d: %+v", id, credential)
+		if !credential.Enabled || credential.CooldownUntil != nil || isMissingThinkingStrike(credential.LastError) {
+			t.Fatalf("recovery on a different upstream session must not penalize account %d", id)
 		}
 	}
 	last, getErr := fixture.accounts.Get(t.Context(), attempts[2])
