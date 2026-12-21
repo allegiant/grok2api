@@ -44,6 +44,7 @@ type qualityScanState struct {
 	nonTextOutput                   bool // Non-text evidence other than a client tool call or its arguments.
 	clientToolOutput                bool
 	completedClientTool             bool
+	onlyEncryptedReasoning          bool
 	reasoningExpected               bool
 	localShell                      bool
 	pending                         []byte
@@ -138,6 +139,13 @@ func (o qualityObservation) LogValue() slog.Value {
 
 func (s *qualityScanState) classify(sig QualityStreamSignals, cfg QualityRetryRuntime) (QualityVerdict, qualityObservation) {
 	verdict, rule := classifyQualityHold(sig, cfg.MinOutputTokens, cfg.LateTextMinOutputTokens)
+	// A completed response can spend every output token on private reasoning.
+	// Keep the normal empty-output retry and never penalize the account for it.
+	if rule == "encrypted_reasoning" && s.onlyEncryptedReasoning && sig.Completed &&
+		sig.UsageReported && sig.OutputTokens > 0 && sig.OutputTokens == sig.ReasoningTokens &&
+		sig.VisibleTokens == 0 && !sig.OtherOutput && !sig.ToolCall && !s.clientToolOutput {
+		verdict, rule = QualityWithhold, qualityEmptyOutputRule
+	}
 	observation := qualityObservation{Usage: s.usage, rule: rule, minOutputTokens: cfg.MinOutputTokens, signals: sig}
 	if rule == qualityBareFenceRule {
 		observation.minOutputTokens = 0 // This rule depends on content alone, regardless of length.
@@ -700,12 +708,16 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 	if event.Response != nil {
 		if event.Type == "response.completed" {
 			state.replyMatch.complete(event.Response.Output)
+			state.onlyEncryptedReasoning = len(event.Response.Output) > 0 && (event.Response.Usage != nil || event.Usage != nil)
 		}
 		if state.responseID == "" {
 			state.responseID = event.Response.ID
 		}
 		for _, item := range event.Response.Output {
 			noteResponsesReasoningItem(state, item)
+			if item.Type != "reasoning" || strings.TrimSpace(item.EncryptedContent) == "" {
+				state.onlyEncryptedReasoning = false
+			}
 		}
 		if event.Response.Model != "" {
 			state.usage.ResponseModel = event.Response.Model
