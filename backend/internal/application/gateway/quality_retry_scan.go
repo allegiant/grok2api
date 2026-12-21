@@ -15,6 +15,7 @@ import (
 
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	modeldomain "github.com/chenyme/grok2api/backend/internal/domain/model"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
 
 const (
@@ -559,6 +560,7 @@ func noteResponsesReasoningItem(state *qualityScanState, item qualityResponsesOu
 }
 
 type qualityResponsesUsage struct {
+	provider.ResponseCacheUsage
 	InputTokens            int64 `json:"input_tokens"`
 	InputTokensCamel       int64 `json:"inputTokens"`
 	OutputTokens           int64 `json:"output_tokens"`
@@ -591,6 +593,9 @@ func (state *qualityScanState) observeResponsesUsage(u *qualityResponsesUsage, c
 	}
 	state.usage.Reported = true
 	state.usage.InputTokens = max(u.InputTokens, u.InputTokensCamel)
+	if cached := u.CachedTokens(); cached != nil {
+		state.usage.CachedInputTokens = *cached
+	}
 	state.usage.TotalTokens = max(u.TotalTokens, u.TotalTokensCamel)
 	state.usage.OutputTokens = output
 	state.outputTokens = output

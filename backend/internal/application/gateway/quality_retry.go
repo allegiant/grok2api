@@ -793,6 +793,7 @@ func (s *Service) recordQualityDegraded(ctx context.Context, base audit.Record, 
 	record.ReasoningTokens = usage.ReasoningTokens
 	record.TotalTokens = usage.TotalTokens
 	record.InputTokens = usage.InputTokens
+	record.CachedInputTokens = usage.CachedInputTokens
 	if usage.Reported {
 		record.UsageSource = audit.UsageSourceUpstream
 	}

@@ -2751,6 +2751,22 @@ func TestZeroReasoningClientToolChecksEveryReasoningEffort(t *testing.T) {
 				if !stored.Enabled || stored.CooldownUntil == nil || stored.LastError != lastErrorMissingThinking {
 					t.Fatalf("tool quality decision must cool account: enabled=%v cooldown=%v last_error=%q", stored.Enabled, stored.CooldownUntil, stored.LastError)
 				}
+				records, _, err := f.audits.List(t.Context(), 0, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for _, r := range records {
+					if r.StatusCode == http.StatusOK && r.ErrorCode == ErrorQualityDegraded {
+						found = true
+						if r.InputTokens != 222569 || r.CachedInputTokens != 222528 {
+							t.Fatalf("withheld attempt input=%d cached=%d", r.InputTokens, r.CachedInputTokens)
+						}
+					}
+				}
+				if !found {
+					t.Fatal("missing withheld attempt audit")
+				}
 			} else if !stored.Enabled || stored.CooldownUntil != nil || stored.LastError != "" {
 				t.Fatalf("reasoning-disabled or hosted tool must not be penalized: enabled=%v cooldown=%v last_error=%q", stored.Enabled, stored.CooldownUntil, stored.LastError)
 			}

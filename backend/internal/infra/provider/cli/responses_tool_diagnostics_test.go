@@ -29,6 +29,7 @@ const diagnosticRequestFixture = `{
 type diagnosticRecord struct {
 	Attempt   int            `json:"quality_attempt"`
 	Reasoning *int64         `json:"output_reasoning_tokens"`
+	Cached    *int64         `json:"output_cached_input_tokens"`
 	Calls     int            `json:"output_function_calls"`
 	Complete  bool           `json:"stream_complete"`
 	Terminal  bool           `json:"output_terminal"`
@@ -72,6 +73,31 @@ func (record diagnosticRecord) expect(t *testing.T, fields map[string]any) {
 		if !ok || fmt.Sprint(got) != fmt.Sprint(want) {
 			t.Errorf("%s = %v, want %v, checks = %v", key, got, want, record.Checks)
 		}
+	}
+}
+
+func TestToolDiagnosticsDistinguishUnreportedCachedInput(t *testing.T) {
+	for _, tc := range []struct {
+		name, details string
+		want          int64
+	}{
+		{"positive", `,"input_tokens_details":{"cached_tokens":128,"other":"private_value"}`, 128},
+		{"zero", `,"input_tokens_details":{"cached_tokens":0}`, 0},
+		{"prompt", `,"prompt_tokens_details":{"cached_tokens":64}`, 64},
+		{"absent", "", -1},
+		{"negative", `,"input_tokens_details":{"cached_tokens":-5}`, -1},
+		{"malformed", `,"input_tokens_details":{"cached_tokens":"private_value"}`, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := `data: {"type":"response.completed","response":{"usage":{"input_tokens":320,"output_tokens_details":{"reasoning_tokens":0}` + tc.details + `}}}` + "\n\n"
+			got := traceToolStream(t, provider.ResponseResourceRequest{}, diagnosticRequestFixture, stream, false)
+			if !got.Terminal || got.Reasoning == nil || *got.Reasoning != 0 {
+				t.Fatal("cache data interfered with terminal reasoning diagnostics")
+			}
+			if tc.want < 0 && got.Cached != nil || tc.want >= 0 && (got.Cached == nil || *got.Cached != tc.want) {
+				t.Fatalf("cached count %v, want %d (-1 means unreported)", got.Cached, tc.want)
+			}
+		})
 	}
 }
 

@@ -481,6 +481,7 @@ type responsesOutputShapeTracker struct {
 	skipLine    bool
 	types       map[string]int
 	reasoning   *int64
+	cachedInput *int64
 	sawDone     bool
 	sawTerminal bool
 	logged      bool
@@ -599,6 +600,9 @@ func (t *responsesOutputShapeTracker) observeLine(line []byte) {
 		}
 		if usage != nil {
 			t.reasoning = usage.reasoningCount()
+			if cached := usage.CachedTokens(); cached != nil {
+				t.cachedInput = cached
+			}
 		}
 		output, ok := diagnosticArray[diagnosticOutputItem](raw, 256)
 		if !ok {
@@ -660,6 +664,7 @@ func (t *responsesOutputShapeTracker) log(incomplete bool) {
 		"stream_complete", !incomplete && (t.sawDone || t.sawTerminal),
 		"output_terminal", t.sawTerminal,
 		"output_reasoning_tokens", t.reasoning,
+		"output_cached_input_tokens", t.cachedInput,
 		"tool_checks", t.tools.summary(t.sawTerminal),
 		"output_item_types", strings.Join(formatted, ","),
 		"output_item_count", outputItemCount,

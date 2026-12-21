@@ -395,6 +395,31 @@ type ResponseResourceRequest struct {
 	NormalizedMetadata *NormalizedRequestMetadata
 }
 
+// ResponseCacheUsage reads optional cache counts independently of the rest
+// of a Responses usage event. Invalid cache metadata must not mask reasoning.
+type ResponseCacheUsage struct {
+	InputTokensDetails  json.RawMessage `json:"input_tokens_details"`
+	PromptTokensDetails json.RawMessage `json:"prompt_tokens_details"`
+}
+
+// CachedTokens distinguishes explicit zero from missing or invalid metadata.
+func (u ResponseCacheUsage) CachedTokens() *int64 {
+	var count *int64
+	for _, raw := range []json.RawMessage{u.InputTokensDetails, u.PromptTokensDetails} {
+		var details struct {
+			Cached *int64 `json:"cached_tokens"`
+		}
+		if len(raw) == 0 || json.Unmarshal(raw, &details) != nil || details.Cached == nil || *details.Cached < 0 {
+			continue
+		}
+		count = details.Cached
+		if *count > 0 {
+			break
+		}
+	}
+	return count
+}
+
 // ToolCallGroups assigns opaque ordinal numbers to equal function batches
 // within a single gateway request. No digest or cross-request ID is logged.
 // An earlier stream may finish closing while the next attempt is reading.

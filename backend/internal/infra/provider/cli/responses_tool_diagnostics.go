@@ -23,6 +23,7 @@ const (
 )
 
 type diagnosticUsage struct {
+	provider.ResponseCacheUsage
 	Output struct {
 		Reasoning *int64 `json:"reasoning_tokens"`
 		Thinking  *int64 `json:"thinking_tokens"`
