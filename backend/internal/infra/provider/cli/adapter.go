@@ -707,7 +707,14 @@ func (a *Adapter) doResponseRequest(ctx context.Context, request provider.Respon
 		requestCtx, responseIdleCancel = context.WithCancelCause(requestCtx)
 		req = req.WithContext(requestCtx)
 	}
+	var timing *responsesHTTPTrace
+	if request.Streaming && a.logger != nil && (request.Operation == conversation.OperationResponses || request.Operation == "") {
+		req, timing = traceResponsesHTTP(req)
+	}
 	resp, err := a.http.Do(req)
+	if timing != nil {
+		timing.log(a.logger, request, plane, resp, err)
+	}
 	if err != nil {
 		if responseIdleCancel != nil {
 			responseIdleCancel(nil)

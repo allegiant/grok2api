@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/pkg/reasoningreplay"
@@ -467,24 +468,32 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 }
 
 type responsesOutputShapeTracker struct {
-	inner       io.ReadCloser
-	logger      *slog.Logger
-	requestID   string
-	model       string
-	operation   string
-	accountID   uint64
-	attempt     int
-	statusCode  int
-	tools       diagnosticToolBatch
-	mu          sync.Mutex
-	pending     []byte
-	skipLine    bool
-	types       map[string]int
-	reasoning   *int64
-	cachedInput *int64
-	sawDone     bool
-	sawTerminal bool
-	logged      bool
+	inner            io.ReadCloser
+	logger           *slog.Logger
+	requestID        string
+	model            string
+	operation        string
+	accountID        uint64
+	attempt          int
+	statusCode       int
+	tools            diagnosticToolBatch
+	mu               sync.Mutex
+	pending          []byte
+	skipLine         bool
+	types            map[string]int
+	reasoning        *int64
+	cachedInput      *int64
+	started          time.Time
+	firstReadMS      int64
+	firstDataMS      int64
+	firstToolMS      int64
+	firstReasoningMS int64
+	firstTextMS      int64
+	bytesRead        int64
+	dataEvents       int
+	sawDone          bool
+	sawTerminal      bool
+	logged           bool
 }
 
 func wrapResponsesOutputShape(body io.ReadCloser, logger *slog.Logger, request provider.ResponseResourceRequest, statusCode int, outbound []byte) io.ReadCloser {
@@ -495,7 +504,8 @@ func wrapResponsesOutputShape(body io.ReadCloser, logger *slog.Logger, request p
 		inner: body, logger: logger, statusCode: statusCode,
 		requestID: request.RequestID, model: request.Model, operation: request.Operation,
 		accountID: request.Credential.ID, attempt: request.QualityAttempt,
-		types: make(map[string]int),
+		types:   make(map[string]int),
+		started: time.Now(), firstReadMS: -1, firstDataMS: -1, firstToolMS: -1, firstReasoningMS: -1, firstTextMS: -1,
 	}
 	// Match aliases and schemas on the same side of compatibility conversion.
 	t.tools.groups = request.ToolCallGroups
@@ -510,12 +520,16 @@ func (t *responsesOutputShapeTracker) Read(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !t.logged {
+		if n > 0 {
+			t.markFirst(&t.firstReadMS)
+			t.bytesRead += int64(n)
+		}
 		t.observe(p[:n])
 		if err == io.EOF && len(t.pending) != 0 {
 			t.observeLine(t.pending)
 		}
 		if err != nil {
-			t.log(err != io.EOF)
+			t.log(err)
 		}
 	}
 	return n, err
@@ -523,7 +537,7 @@ func (t *responsesOutputShapeTracker) Read(p []byte) (int, error) {
 
 func (t *responsesOutputShapeTracker) Close() error {
 	t.mu.Lock()
-	t.log(true)
+	t.log(nil)
 	t.mu.Unlock()
 	return t.inner.Close()
 }
@@ -578,6 +592,20 @@ func (t *responsesOutputShapeTracker) observeLine(line []byte) {
 		t.tools.partial = true
 		return
 	}
+	t.dataEvents++
+	t.markFirst(&t.firstDataMS)
+	// Event timing is independent of the final output counts. An early
+	// reasoning placeholder is not proof that reasoning tokens were used.
+	switch event.Type {
+	case "response.output_item.added", "response.output_item.done":
+		t.markItem(event.Item.Type)
+	case "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
+		t.markFirst(&t.firstToolMS)
+	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
+		t.markFirst(&t.firstReasoningMS)
+	case "response.output_text.delta":
+		t.markFirst(&t.firstTextMS)
+	}
 	switch strings.TrimSpace(event.Type) {
 	case "response.output_item.added":
 		t.tools.addName(event.Item)
@@ -615,6 +643,7 @@ func (t *responsesOutputShapeTracker) observeLine(line []byte) {
 			t.tools.size = 0
 			t.tools.source = "output"
 			for _, item := range output {
+				t.markItem(item.Type)
 				t.note(item.Type)
 				t.tools.add(item, "output")
 			}
@@ -636,7 +665,22 @@ func (t *responsesOutputShapeTracker) note(typeName string) {
 	t.types[typeName]++
 }
 
-func (t *responsesOutputShapeTracker) log(incomplete bool) {
+func (t *responsesOutputShapeTracker) markFirst(offset *int64) {
+	if *offset < 0 {
+		*offset = time.Since(t.started).Milliseconds()
+	}
+}
+
+func (t *responsesOutputShapeTracker) markItem(kind string) {
+	switch kind {
+	case "reasoning":
+		t.markFirst(&t.firstReasoningMS)
+	case "function_call", "custom_tool_call", "local_shell_call", "shell_call", "apply_patch_call", "tool_search_call":
+		t.markFirst(&t.firstToolMS)
+	}
+}
+
+func (t *responsesOutputShapeTracker) log(err error) {
 	if t == nil || t.logged {
 		return
 	}
@@ -661,7 +705,16 @@ func (t *responsesOutputShapeTracker) log(incomplete bool) {
 		"account_id", t.accountID,
 		"quality_attempt", t.attempt,
 		"status_code", t.statusCode,
-		"stream_complete", !incomplete && (t.sawDone || t.sawTerminal),
+		"stream_complete", err == io.EOF && (t.sawDone || t.sawTerminal),
+		"stream_end", responsesStreamEnd(err),
+		"stream_elapsed_ms", time.Since(t.started).Milliseconds(),
+		"stream_bytes", t.bytesRead,
+		"data_events", t.dataEvents,
+		"first_read_ms", t.firstReadMS,
+		"first_data_ms", t.firstDataMS,
+		"first_reasoning_event_ms", t.firstReasoningMS,
+		"first_tool_event_ms", t.firstToolMS,
+		"first_text_delta_ms", t.firstTextMS,
 		"output_terminal", t.sawTerminal,
 		"output_reasoning_tokens", t.reasoning,
 		"output_cached_input_tokens", t.cachedInput,

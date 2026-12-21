@@ -310,6 +310,28 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 	return QualityWithhold, "missing_reasoning"
 }
 
+// Report only a bounded category. The read error may contain upstream data.
+func qualityPeekFailureCode(err error, clientCanceled bool) string {
+	switch {
+	case clientCanceled:
+		return "request_canceled"
+	case errors.Is(err, errQualityEmptyStream):
+		return "upstream_stream_empty"
+	case neterrorpkg.IsUpstreamStreamIdleTimeout(err):
+		return "upstream_stream_idle_timeout"
+	case neterrorpkg.IsUpstreamResponseEmpty(err):
+		return "upstream_response_empty"
+	case neterrorpkg.IsUpstreamOutputLoop(err):
+		return "upstream_output_loop"
+	case errors.Is(err, neterrorpkg.ErrUpstreamStreamIncomplete):
+		return "upstream_stream_incomplete"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "upstream_timeout"
+	default:
+		return "upstream_stream_interrupted"
+	}
+}
+
 // qualityPeekAbortError prefers the idle-timeout cause over a plain
 // context.Canceled so the attempt loop can retry instead of treating the
 // abort as a client 499.

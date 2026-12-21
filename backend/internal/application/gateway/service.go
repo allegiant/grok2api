@@ -1717,8 +1717,17 @@ attemptLoop:
 					replyMatch:             qualityReplyMatch{previous: qualityInput.previousReply},
 					fence:                  qualityFenceScan{candidate: qualityInput.afterToolResult},
 				}
+				peekStarted := time.Now()
 				replay, verdict, observation, _, peekErr := scan.peekQualityStream(ctx, response.Body, holdCfg, responseStartedAt)
 				if peekErr != nil {
+					// The upstream already sent 2xx headers, but this stream never
+					// reached handoffResponse and has no finalizer to audit it.
+					clientCanceled := isClientRequestCancel(ctx, peekErr)
+					code := qualityPeekFailureCode(peekErr, clientCanceled)
+					failureAttempts.ensureStreamFailureAttempt(credential, responseStartedAt, response, code)
+					s.logger.Warn("quality_peek_failed", "request_id", input.RequestID, "account_id", credential.ID,
+						"quality_attempt", qualityAccountAttempts, "error_code", code,
+						"before_peek_ms", peekStarted.Sub(responseStartedAt).Milliseconds(), "peek_ms", time.Since(peekStarted).Milliseconds())
 					if replay != nil {
 						_ = replay.Close()
 					} else {
@@ -1726,7 +1735,7 @@ attemptLoop:
 					}
 					lease.Release()
 					lastErr = peekErr
-					if isClientRequestCancel(ctx, peekErr) {
+					if clientCanceled {
 						lastFailure = &UpstreamFailure{HTTPStatus: 499, Code: "request_canceled", PublicMessage: "请求已取消", AccountID: credential.ID, AccountName: credential.Name, Cause: firstError(ctx.Err(), peekErr)}
 						break
 					}
