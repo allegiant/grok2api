@@ -4408,6 +4408,7 @@ func TestGatewayPinnedResponseReturnsCachedTeamRateLimitWithoutSpinning(t *testi
 }
 
 type scriptedBuildResponse struct {
+	err             error
 	status          int
 	body            string
 	stream          io.ReadCloser
@@ -4521,6 +4522,9 @@ func (a *scriptedBuildAdapter) ForwardResponse(_ context.Context, request provid
 	next := queue[0]
 	a.responses[request.Credential.ID] = queue[1:]
 	time.Sleep(next.headerDelay)
+	if next.err != nil {
+		return nil, next.err
+	}
 	if request.NormalizedMetadata != nil {
 		request.NormalizedMetadata.ReasoningEffort = next.reasoningEffort
 	}

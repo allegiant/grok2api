@@ -196,6 +196,9 @@ qualityGuard:
     # Replies with reasoning evidence are exempt from output-speed penalties.
     # Context compaction and forced egress probes remain exempt.
     autoDisable: false
+    # A Grok Build HTTP/2 stream reset with PROTOCOL_ERROR from the peer
+    # immediately uses this duration, even with quality checks off. It never
+    # disables an account or requires a reasoning probe to resume service.
     accountCooldown: 12h
     # Empty SSE / idle-timeout penalty. Independent of accountCooldown.
     # Single-account pools should set this lower; toggling enabled does not

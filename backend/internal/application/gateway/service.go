@@ -1075,6 +1075,18 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	normalizedMetadata := &provider.NormalizedRequestMetadata{}
 	responseStartedAt := startedAt
 	transientRetry := input.GrokTransientRetry
+	protocolCooldown := route.Provider == accountdomain.ProviderBuild && input.ForcedEgressNodeID == 0 && !input.ThinkingRecovery
+	coolOnPeerReset := func(credential accountdomain.Credential, err error, stage string) bool {
+		if !protocolCooldown || ctx.Err() != nil || !isPeerProtocolReset(err) {
+			return false
+		}
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizationTimeout)
+		defer cancel()
+		if markErr := s.recordProtocolCooldown(writeCtx, input.RequestID, credential, holdCfg.AccountCooldown, stage); markErr != nil {
+			s.logger.Warn("build_protocol_error_cooldown_failed", "request_id", input.RequestID, "account_id", credential.ID, "error", markErr)
+		}
+		return true
+	}
 	forwardResponse := func(lease *accountLease, credential accountdomain.Credential, billing *accountdomain.Billing) (*provider.Response, error) {
 		started := time.Now()
 		responseStartedAt = started
@@ -1123,12 +1135,17 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	}
 	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, observation qualityObservation) *Result {
 		accountID := credential.ID
+		body := &finalizingBody{ReadCloser: response.Body}
 		// A reasoned reply can deliver all visible text in a single chunk.
 		skipSpeedPenalty := input.ForcedEgressNodeID != 0 || observation.signals.HasThinking || observation.signals.ReasoningTokens > 0 ||
 			(observation.rule == qualityBufferLimitRule || observation.signals.Terminal || observation.signals.HoldExpired) && !observation.hasTextForPenalty()
 		var once sync.Once
 		finalize := func(usage Usage, responseID, errorCode string) {
 			once.Do(func() {
+				peerReset := protocolCooldown && body.peerReset.Load() && errorCode != "client_stream_interrupted" && errorCode != "request_canceled"
+				if peerReset {
+					errorCode = peerProtocolErrorCode
+				}
 				// HTTP 状态码保留线上真实值；流在 2xx 响应头之后失败时由 errorCode
 				// 决定最终结果，避免把协议状态与业务结果混为一谈。
 				successful := auditRequestSucceeded(response.StatusCode, errorCode)
@@ -1152,9 +1169,12 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 						}
 					}
 				}
-				if isUpstreamStreamFailure(errorCode) {
-					status, retryAfter := streamFailureHealthPenalty(errorCode, usage, s.qualityRetryConfig().IdleAccountCooldown)
+				if peerReset || isUpstreamStreamFailure(errorCode) {
 					if err := budget.run("account_health", finalizationHealthBudget, func(stageCtx context.Context) error {
+						if peerReset {
+							return s.recordProtocolCooldown(stageCtx, input.RequestID, credential, holdCfg.AccountCooldown, "response_stream")
+						}
+						status, retryAfter := streamFailureHealthPenalty(errorCode, usage, s.qualityRetryConfig().IdleAccountCooldown)
 						return s.selector.MarkFailureAfterSuccess(stageCtx, credential, status, retryAfter)
 					}); err != nil {
 						s.logger.Warn("stream_failure_health_write_failed", "account_id", credential.ID, "provider", credential.Provider, "error", err)
@@ -1286,7 +1306,8 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			markFirstToken = firstToken.mark
 		}
 		timingHandedOff = true
-		return &Result{StatusCode: response.StatusCode, Status: response.Status, Header: response.Header, Body: &finalizingBody{ReadCloser: response.Body, finalize: func() { finalize(Usage{}, "", "stream_closed") }}, MarkFirstToken: markFirstToken, RecordStreamFailure: recordStreamFailure, Finalize: finalize}
+		body.finalize = func() { finalize(Usage{}, "", "stream_closed") }
+		return &Result{StatusCode: response.StatusCode, Status: response.Status, Header: response.Header, Body: body, MarkFirstToken: markFirstToken, RecordStreamFailure: recordStreamFailure, Finalize: finalize}
 	}
 	// fail_open retains at most one successful no-thinking stream. The account
 	// lease is released immediately; the read pump applies upstream backpressure
@@ -1443,7 +1464,7 @@ attemptLoop:
 				} else {
 					s.logger.Warn("upstream_response_health_retry", "request_id", input.RequestID, "account_id", credential.ID, "status", status, "minimum_cooldown", retryAfter)
 				}
-			} else {
+			} else if !coolOnPeerReset(credential, err, "transport") {
 				s.selector.MarkFailure(ctx, credential, 0, 0)
 			}
 			// The failed response is safe to retry on another account only when
@@ -1500,6 +1521,7 @@ attemptLoop:
 					if !isRetryableTransportFailure(credential.Provider, err) {
 						break attemptLoop
 					}
+					coolOnPeerReset(credential, err, "transport")
 					if shouldStopForNonAccountFingerprint(failureFingerprints, lastFailure) {
 						break attemptLoop
 					}
@@ -1626,6 +1648,7 @@ attemptLoop:
 					if !isRetryableTransportFailure(credential.Provider, err) {
 						break attemptLoop
 					}
+					coolOnPeerReset(credential, err, "transport")
 					if shouldStopForNonAccountFingerprint(failureFingerprints, lastFailure) {
 						break attemptLoop
 					}
@@ -1724,6 +1747,9 @@ attemptLoop:
 					// reached handoffResponse and has no finalizer to audit it.
 					clientCanceled := isClientRequestCancel(ctx, peekErr)
 					code := qualityPeekFailureCode(peekErr, clientCanceled)
+					if !clientCanceled && coolOnPeerReset(credential, peekErr, "quality_peek") {
+						code = peerProtocolErrorCode
+					}
 					failureAttempts.ensureStreamFailureAttempt(credential, responseStartedAt, response, code)
 					s.logger.Warn("quality_peek_failed", "request_id", input.RequestID, "account_id", credential.ID,
 						"quality_attempt", qualityAccountAttempts, "error_code", code,
@@ -2333,7 +2359,18 @@ func parseFreeQuotaExhaustion(body []byte) (int64, int64, bool) {
 
 type finalizingBody struct {
 	io.ReadCloser
-	finalize func()
+	finalize  func()
+	peerReset atomic.Bool
+}
+
+// Only an upstream read may trigger account cooldown. A transport error
+// from writing to the downstream client must never penalize the account.
+func (b *finalizingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF && isPeerProtocolReset(err) {
+		b.peerReset.Store(true)
+	}
+	return n, err
 }
 
 func (b *finalizingBody) Close() error {
