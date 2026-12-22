@@ -543,26 +543,6 @@ func mergeReplayTurnGroups(existing, normalized [][]byte, normalizedOK bool, max
 
 func applyReplayItemsToBody(body []byte, items [][]byte) ([]byte, int, string) {
 	groups := splitReplayTurnGroups(items)
-	if len(groups) == 0 {
-		return body, 0, "filtered"
-	}
-	if len(groups) == 1 {
-		if updated, injected, matched := injectAnchoredReplayGroup(body, groups[0]); matched {
-			if injected == 0 {
-				return body, 0, "filtered"
-			}
-			return updated, injected, ""
-		}
-		filtered := filterReplayItemsForInput(body, groups[0])
-		if len(filtered) == 0 {
-			return body, 0, "filtered"
-		}
-		updated, ok := insertReplayItems(body, filtered, groups[0])
-		if !ok {
-			return body, 0, "insert_failed"
-		}
-		return updated, len(filtered), ""
-	}
 	current := body
 	totalInjected := 0
 	for index, group := range groups {
@@ -574,15 +554,22 @@ func applyReplayItemsToBody(body []byte, items [][]byte) ([]byte, int, string) {
 			}
 			continue
 		}
-		if index == len(groups)-1 && !hasInputAssistantOrToolItems(current) {
-			filtered := filterReplayItemsForInput(current, group)
-			if len(filtered) > 0 {
-				if fallbackUpdated, ok := insertReplayItems(current, filtered, group); ok {
-					current = fallbackUpdated
-					totalInjected += len(filtered)
-				}
-			}
+		// A repeated request can contain earlier tool results but no trace of
+		// the cached answer. Only fall back to the latest group for clients
+		// that omitted assistant and tool history entirely.
+		if index != len(groups)-1 || hasInputAssistantOrToolItems(current) {
+			continue
 		}
+		filtered := filterReplayItemsForInput(current, group)
+		if len(filtered) == 0 {
+			continue
+		}
+		updated, ok := insertReplayItems(current, filtered, group)
+		if !ok {
+			return body, 0, "insert_failed"
+		}
+		current = updated
+		totalInjected += len(filtered)
 	}
 	if totalInjected == 0 {
 		return body, 0, "filtered"
