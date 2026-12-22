@@ -58,7 +58,7 @@ func TestToolHistoryMessagesPreserveRounds(t *testing.T) {
 	items = append(items, old[1:]...)
 	envelope["input"] = mustJSON(items)
 	original := mustJSON(envelope)
-	got, rounds := rewriteEarlierToolHistory(original)
+	got, rounds := rewriteEarlierToolHistory(original, toolHistoryFlat)
 	if rounds != 2 {
 		t.Fatalf("rewritten rounds = %d", rounds)
 	}
@@ -93,9 +93,30 @@ func TestToolHistoryMessagesPreserveRounds(t *testing.T) {
 	if !bytes.Equal(mustJSON(envelope), got) {
 		t.Fatal("non-input fields changed")
 	}
-	twice, n := rewriteEarlierToolHistory(got)
+	twice, n := rewriteEarlierToolHistory(got, toolHistoryFlat)
 	if n != 0 || !bytes.Equal(twice, got) {
 		t.Fatal("rewriting is not idempotent")
+	}
+
+	// The second round has calls a,b and receipts b,a. Only the JSON inside
+	// each earlier assistant message may change, including single-call rounds.
+	paired, rounds := rewriteEarlierToolHistory(original, toolHistoryPaired)
+	want := historyItems(t, got)
+	for index, pairs := range map[int][][2]json.RawMessage{
+		1: {{extra[0], extra[1]}},
+		4: {{old[2], old[5]}, {old[3], old[4]}},
+	} {
+		want[index] = mustJSON(map[string]any{
+			"type": "message", "role": "assistant",
+			"content": []any{map[string]any{"type": "output_text", "text": historicalToolDataLabel + string(mustJSON(pairs))}},
+		})
+	}
+	envelope["input"] = mustJSON(want)
+	if rounds != 2 || !bytes.Equal(paired, mustJSON(envelope)) {
+		t.Fatal("wrong call pairing or unexpected changes outside archived JSON")
+	}
+	if twice, n := rewriteEarlierToolHistory(paired, toolHistoryPaired); n != 0 || !bytes.Equal(twice, paired) {
+		t.Fatal("paired history was converted twice")
 	}
 }
 
@@ -109,6 +130,14 @@ func TestToolHistoryMessagesLeaveOtherInputsAlone(t *testing.T) {
 	pair := a + "," + ar
 	second := b + "," + br
 	both := pair + "," + second
+	unchanged := func(t *testing.T, body []byte) {
+		t.Helper()
+		for _, format := range []toolHistoryFormat{toolHistoryFlat, toolHistoryPaired} {
+			if got, n := rewriteEarlierToolHistory(body, format); n != 0 || !bytes.Equal(got, body) {
+				t.Fatalf("%s modified an ineligible input", format)
+			}
+		}
+	}
 	for name, items := range map[string]string{
 		"single": pair, "one parallel round": a + "," + b + "," + br + "," + ar,
 		"new user turn": both + `,{"type":"message","role":"user","content":"new"}`,
@@ -127,16 +156,24 @@ func TestToolHistoryMessagesLeaveOtherInputsAlone(t *testing.T) {
 			if !json.Valid(body) {
 				t.Fatal("invalid fixture")
 			}
-			if got, n := rewriteEarlierToolHistory(body); n != 0 || !bytes.Equal(got, body) {
-				t.Fatal("modified an ineligible input")
-			}
+			unchanged(t, body)
 		})
 	}
 	for _, setting := range []string{`"store":true`, `"store":false,"previous_response_id":"resp_1"`, `"store":false,"conversation":{"id":"conv_1"}`} {
 		body := []byte(`{` + setting + `,"input":[` + both + `]}`)
-		if got, n := rewriteEarlierToolHistory(body); n != 0 || !bytes.Equal(got, body) {
-			t.Fatal("modified stateful request")
-		}
+		unchanged(t, body)
+	}
+}
+
+func TestToolHistoryMessagesPreferenceWithoutTools(t *testing.T) {
+	body := []byte(`{"input":"hello","client_metadata":{"grok2api_tool_history_format":"paired"}}`)
+	actual, compat, err := normalizeResponsesRequest(body, "grok-4.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline, _, err := normalizeResponsesRequest([]byte(`{"input":"hello"}`), "grok-4.7")
+	if err != nil || compat != nil || !bytes.Equal(actual, baseline) {
+		t.Fatal("history preference changed plain text request")
 	}
 }
 
@@ -175,7 +212,7 @@ func TestForwardResponseToolHistoryMessagesSwitch(t *testing.T) {
 			strings.Contains(logs.String(), "responses_tool_history_messages") != expected {
 			t.Fatalf("wrong experiment diagnostics, expected %t", expected)
 		}
-		for _, secret := range []string{"external-data", "first-opaque", "result-a"} {
+		for _, secret := range []string{"external-data", "first-opaque", "result-a", "private-value"} {
 			if strings.Contains(logs.String(), secret) {
 				t.Fatal("history leaked to logs")
 			}
@@ -186,13 +223,34 @@ func TestForwardResponseToolHistoryMessagesSwitch(t *testing.T) {
 		return outbound
 	}
 	initial := send(false)
+	withFormat := func(value any) []byte {
+		metadata := mustJSON(map[string]any{"grok2api_tool_history_format": value, "cwd": "private-value"})
+		return []byte(strings.Replace(historyTestBody, "{", `{"client_metadata":`+string(metadata)+",", 1))
+	}
+	req.Body = withFormat("paired")
+	if !bytes.Equal(send(false), initial) {
+		t.Fatal("client preference enabled the experiment or leaked metadata")
+	}
+	req.Body = []byte(historyTestBody)
 	cfg := a.config()
 	cfg.ExperimentalToolHistoryMessages = true
 	a.UpdateConfig(cfg)
-	expected, rounds := rewriteEarlierToolHistory(initial)
-	if rounds != 1 || !bytes.Equal(send(true), expected) {
+	expected, rounds := rewriteEarlierToolHistory(initial, toolHistoryFlat)
+	if rounds != 1 || !bytes.Equal(send(true), expected) || !strings.Contains(logs.String(), "history_format=flat") {
 		t.Fatal("unexpected enabled adapter payload")
 	}
+	paired, rounds := rewriteEarlierToolHistory(initial, toolHistoryPaired)
+	req.Body = withFormat("paired")
+	if rounds != 1 || bytes.Equal(expected, paired) || !bytes.Equal(send(true), paired) || !strings.Contains(logs.String(), "history_format=paired") {
+		t.Fatal("paired format was not applied and logged for the selected request")
+	}
+	for _, value := range []any{"flat", "private-value", true, nil} {
+		req.Body = withFormat(value)
+		if !bytes.Equal(send(true), expected) || !strings.Contains(logs.String(), "history_format=flat") {
+			t.Fatalf("preference %v changed the default payload or log format", value)
+		}
+	}
+	req.Body = []byte(historyTestBody)
 	req.NormalizeBody = false
 	if !bytes.Equal(send(false), req.Body) {
 		t.Fatal("raw operation rewritten")

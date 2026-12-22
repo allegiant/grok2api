@@ -33,6 +33,8 @@ func normalizeResponsesRequestWithMetadataAndOptions(body []byte, model string, 
 		return nil, nil, fmt.Errorf("解析 Responses 请求: %w", err)
 	}
 	payload["model"] = mustJSON(model)
+	// Build normalization strips client_metadata before tool processing.
+	clientMetadata := payload["client_metadata"]
 	if _, err := normalizeBuildRequestPayloadWithMetadataAndOptions(payload, model, conversation.OperationResponses, metadata, options.disableNativeResponsesEncryptedReasoningInclude); err != nil {
 		return nil, nil, err
 	}
@@ -64,6 +66,9 @@ func normalizeResponsesRequestWithMetadataAndOptions(body []byte, model string, 
 	compatibility, err := normalizeResponsesTools(payload, options.preserveNativeHistoryStatus)
 	if err != nil {
 		return nil, nil, err
+	}
+	if compatibility != nil {
+		compatibility.toolHistoryFormat = requestedToolHistoryFormat(clientMetadata)
 	}
 	normalized, err := json.Marshal(payload)
 	if err != nil {

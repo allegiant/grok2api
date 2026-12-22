@@ -433,6 +433,8 @@ Web、Console、手动刷新和定时维护共用一个浏览器任务名额。�
 
 **Build 工具历史实验（默认关闭）** 在 `config.yaml` 中设置 `provider.build.experimentalToolHistoryMessages` 后重启网关。设为 `true` 时，无状态原生 Responses 请求若以完整工具回执结束且包含至少两轮函数调用，网关会保留最近一轮原生调用和回执，将更早的记录编码为标记了不可信来源的助手 JSON 消息。原有推理项保持不变。转换时日志会记录 `responses_tool_history_messages` 和转换轮数。
 
+开启实验后，可在单次 `POST /v1/responses` 请求中将 `client_metadata.grok2api_tool_history_format` 设为 `"paired"`。网关会按 `call_id` 匹配较早的调用和回执，在每条助手消息中按调用顺序写入 `[[调用, 回执], ...]`。默认格式 `"flat"` 保留原记录顺序。省略选项或传入未知值时沿用默认格式。网关会在转发前移除 `client_metadata`，转换日志中的 `history_format` 记录实际格式。
+
 仅建议在隔离环境验证。即使记录完整，改变消息角色也可能影响模型理解工具数据的方式。不完整的调用、含图片或文件的回执以及服务端保存的会话不参与实验。将开关设为 `false` 或移除该配置并重启即可恢复原生格式。
 
 | 场景 | 数据库 | 运行态 | 媒体 |

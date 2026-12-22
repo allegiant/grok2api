@@ -471,6 +471,8 @@ When a fixed proxy enters cooldown after a transport failure, grok2api starts an
 
 **Build tool history experiment (off by default)** Set `provider.build.experimentalToolHistoryMessages` in `config.yaml` and restart the gateway. With the flag enabled, stateless native Responses requests ending in tool results with at least two complete function rounds keep the latest round native. The adapter encodes earlier calls and results as JSON in assistant messages marked as untrusted data. It preserves reasoning items and logs `responses_tool_history_messages` with the number of converted rounds.
 
+When the experiment is enabled, set `client_metadata.grok2api_tool_history_format` to `"paired"` on an individual `POST /v1/responses` request to group each earlier call with its result by `call_id`. The JSON in each assistant message then contains `[[call, result], ...]` in call order. The default `"flat"` keeps the original record order. Missing or unrecognized values use `"flat"`. The gateway strips `client_metadata` before forwarding and logs the applied `history_format` on conversion.
+
 Use an isolated environment for evaluation. Changing the message role can affect how the model interprets tool data even when all records are present. The adapter skips incomplete calls, results with images or files, and server-managed conversations. Set the flag to `false` or remove it and restart to restore native history.
 
 

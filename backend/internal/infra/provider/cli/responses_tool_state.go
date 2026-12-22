@@ -51,6 +51,7 @@ type responsesToolCompatibility struct {
 	webSearchDisabled           bool
 	preserveNativeHistoryStatus bool
 	skipToolHistoryMessages     bool
+	toolHistoryFormat           toolHistoryFormat
 	compactionRequested         bool
 	warnings                    []string
 	warningSet                  map[string]struct{}

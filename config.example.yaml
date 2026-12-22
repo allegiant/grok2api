@@ -127,6 +127,7 @@ provider:
   build:
     # [实验，默认关闭] 仅用于无状态原生 Responses 工具续接，修改后重启网关。
     # 最近一轮保持原生，较早的完整调用和回执标记为不可信数据并写入助手消息。
+    # 开启后默认平铺，单次请求可设 client_metadata.grok2api_tool_history_format 为 paired，按 call_id 配对。
     # 消息角色会变化，建议先在隔离环境验证。关闭可恢复全原生历史。
     experimentalToolHistoryMessages: false
 

@@ -367,12 +367,13 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		outbound, key, diagnostics := a.applyReasoningReplay(ctx, request, replayBaseBody, planeBase)
 		if toolHistoryMessages {
 			var rounds int
-			outbound, rounds = rewriteEarlierToolHistory(outbound)
+			outbound, rounds = rewriteEarlierToolHistory(outbound, toolCompatibility.toolHistoryFormat)
 			if rounds > 0 {
 				toolCompatibility.addWarning("experimental_tool_history_messages")
 				if a.logger != nil {
 					a.logger.Info("responses_tool_history_messages", "request_id", request.RequestID,
-						"quality_attempt", request.QualityAttempt, "converted_rounds", rounds)
+						"quality_attempt", request.QualityAttempt, "converted_rounds", rounds,
+						"history_format", toolCompatibility.toolHistoryFormat)
 				}
 			}
 		}
