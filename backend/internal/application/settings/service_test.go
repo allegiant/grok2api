@@ -683,6 +683,22 @@ func TestUpdateEmptyFrontendOverrideFallsBackToYAML(t *testing.T) {
 	}
 }
 
+func TestToolHistoryMessagesSurvivesRuntimeSettingsUpdates(t *testing.T) {
+	base := testConfig(t)
+	persisted := toDomainConfig(base)
+	for _, enabled := range []bool{false, true} {
+		base.Provider.Build.ExperimentalToolHistoryMessages = enabled
+		loaded := applyDomainConfig(base, persisted)
+		updated, err := mergeEditable(loaded, toEditable(loaded))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loaded.Provider.Build.ExperimentalToolHistoryMessages != enabled || updated.Provider.Build.ExperimentalToolHistoryMessages != enabled {
+			t.Fatalf("settings changed the YAML experiment flag, want %t", enabled)
+		}
+	}
+}
+
 func TestApplyDomainConfigKeepsNativeSearchInjectionByDefault(t *testing.T) {
 	base := testConfig(t)
 	base.Provider.Build.AgentIdentityScope = "account"

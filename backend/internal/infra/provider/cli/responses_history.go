@@ -25,6 +25,17 @@ func (c *responsesToolCompatibility) normalizeInputItems(items []any) ([]any, []
 		if itemType == "" && strings.TrimSpace(stringField(item, "role")) != "" {
 			itemType = "message"
 		}
+		// Check before normalization drops status or maps non-function tools to
+		// function aliases. Only native, completed calls are experiment inputs.
+		switch itemType {
+		case "message", "reasoning":
+		case "function_call", "function_call_output":
+			if status := stringField(item, "status"); status != "" && status != "completed" {
+				c.skipToolHistoryMessages = true
+			}
+		default:
+			c.skipToolHistoryMessages = true
+		}
 		switch itemType {
 		case "message":
 			converted, err := c.normalizeMessageInput(item, param)

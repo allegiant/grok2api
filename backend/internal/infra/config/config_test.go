@@ -320,6 +320,30 @@ func TestBuildResponseHeaderTimeoutIsRuntimeOnly(t *testing.T) {
 	}
 }
 
+func TestExperimentalToolHistoryMessagesRequiresOptIn(t *testing.T) {
+	if defaultConfig().Provider.Build.ExperimentalToolHistoryMessages {
+		t.Fatal("tool history experiment enabled by default")
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	data := []byte(`provider:
+  build:
+    experimentalToolHistoryMessages: true
+secrets:
+  jwtSecret: "12345678901234567890123456789012"
+  credentialEncryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Provider.Build.ExperimentalToolHistoryMessages {
+		t.Fatal("tool history experiment was not enabled")
+	}
+}
+
 func TestDefaultGrokBuildClientFingerprintMatchesUnifiedBaseline(t *testing.T) {
 	build := defaultConfig().Provider.Build
 	if RecommendedBuildClientVersion != "2.0.15" {

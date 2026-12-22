@@ -326,6 +326,7 @@ func applyDomainConfig(base config.Config, value settingsdomain.Config) config.C
 		UserIdentityScope:                               base.Provider.Build.UserIdentityScope,
 		DisableNativeSearchToolInjection:                base.Provider.Build.DisableNativeSearchToolInjection,
 		PreserveNativeResponsesHistoryStatus:            base.Provider.Build.PreserveNativeResponsesHistoryStatus,
+		ExperimentalToolHistoryMessages:                 base.Provider.Build.ExperimentalToolHistoryMessages,
 		DisableNativeResponsesEncryptedReasoningInclude: base.Provider.Build.DisableNativeResponsesEncryptedReasoningInclude,
 		DisableNativeResponsesToolChoiceAutoInjection:   base.Provider.Build.DisableNativeResponsesToolChoiceAutoInjection,
 		DisableNativeResponsesPromptCacheKeyInjection:   base.Provider.Build.DisableNativeResponsesPromptCacheKeyInjection,

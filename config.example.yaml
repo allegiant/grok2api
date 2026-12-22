@@ -123,6 +123,13 @@ audit:
   ledgerUnhealthyGrace: 10s
   ledgerQueueHighWatermarkPercent: 90
 
+provider:
+  build:
+    # [实验，默认关闭] 仅用于无状态原生 Responses 工具续接，修改后重启网关。
+    # 最近一轮保持原生，较早的完整调用和回执标记为不可信数据并写入助手消息。
+    # 消息角色会变化，建议先在隔离环境验证。关闭可恢复全原生历史。
+    experimentalToolHistoryMessages: false
+
 # [按需启用] Grok Build 出口质量守护。仅配置后仍不会自动启动 sidecar；
 # 使用 docker compose --profile quality-guard up -d --build 启动。
 qualityGuard:

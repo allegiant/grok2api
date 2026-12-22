@@ -165,6 +165,9 @@ type BuildProviderConfig struct {
 	// PreserveNativeResponsesHistoryStatus keeps status and identity fields emitted
 	// by the official Responses client in historical input items for an A/B test.
 	PreserveNativeResponsesHistoryStatus bool `yaml:"preserveNativeResponsesHistoryStatus"`
+	// ExperimentalToolHistoryMessages encodes older complete function rounds
+	// as untrusted assistant history on stateless native Responses continuations.
+	ExperimentalToolHistoryMessages bool `yaml:"experimentalToolHistoryMessages"`
 	// DisableNativeResponsesEncryptedReasoningInclude stops the Build adapter
 	// from adding reasoning.encrypted_content when the client omitted include.
 	// It is an experimental A/B switch and defaults to false.

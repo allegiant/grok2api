@@ -49,6 +49,7 @@ type Config struct {
 	UserAgent                                       string
 	DisableNativeSearchToolInjection                bool
 	PreserveNativeResponsesHistoryStatus            bool
+	ExperimentalToolHistoryMessages                 bool
 	DisableNativeResponsesEncryptedReasoningInclude bool
 	DisableNativeResponsesToolChoiceAutoInjection   bool
 	DisableNativeResponsesPromptCacheKeyInjection   bool
@@ -255,6 +256,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	}
 	body := request.Body
 	var toolCompatibility *responsesToolCompatibility
+	var toolHistoryMessages bool
 	var conversationOptions conversation.ResponseOptions
 	cacheRoute := buildPromptCacheRoute{}
 	compactionRequested := false
@@ -287,6 +289,9 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			)
 			if toolCompatibility != nil {
 				compactionRequested = toolCompatibility.compactionRequested
+				toolHistoryMessages = adapterConfig.ExperimentalToolHistoryMessages && !toolCompatibility.skipToolHistoryMessages &&
+					request.Method == http.MethodPost && request.Path == "/responses" &&
+					(request.Operation == "" || request.Operation == conversation.OperationResponses)
 				if driftedCompactions > 0 {
 					toolCompatibility.addWarning("compaction_session_drifted")
 				}
@@ -358,8 +363,23 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	// bridge is scoped to the client session, model, and physical plane only;
 	// encrypted reasoning is portable across accounts on that plane.
 	replayBaseBody := body
-	body, replayKey, replayDiagnostics := a.applyReasoningReplay(ctx, request, replayBaseBody, base)
-	a.logResponsesOutboundShape(request, request.Body, replayBaseBody, body, replayKey, replayDiagnostics, base)
+	prepareOutbound := func(planeBase string) ([]byte, string) {
+		outbound, key, diagnostics := a.applyReasoningReplay(ctx, request, replayBaseBody, planeBase)
+		if toolHistoryMessages {
+			var rounds int
+			outbound, rounds = rewriteEarlierToolHistory(outbound)
+			if rounds > 0 {
+				toolCompatibility.addWarning("experimental_tool_history_messages")
+				if a.logger != nil {
+					a.logger.Info("responses_tool_history_messages", "request_id", request.RequestID,
+						"quality_attempt", request.QualityAttempt, "converted_rounds", rounds)
+				}
+			}
+		}
+		a.logResponsesOutboundShape(request, request.Body, replayBaseBody, outbound, key, diagnostics, planeBase)
+		return outbound, key
+	}
+	body, replayKey := prepareOutbound(base)
 	call := a.doResponseRequest(ctx, request, accessToken, body, base)
 	if call.err != nil {
 		return nil, call.err
@@ -389,8 +409,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		} else {
 			fallbackBase := a.fallbackBaseURL()
 			if fallbackBase != "" && !strings.EqualFold(fallbackBase, base) {
-				fallbackBody, fallbackReplayKey, fallbackReplayDiagnostics := a.applyReasoningReplay(ctx, request, replayBaseBody, fallbackBase)
-				a.logResponsesOutboundShape(request, request.Body, replayBaseBody, fallbackBody, fallbackReplayKey, fallbackReplayDiagnostics, fallbackBase)
+				fallbackBody, fallbackReplayKey := prepareOutbound(fallbackBase)
 				fallbackCtx := infraegress.WithPhysicalCallStage(ctx, "plane_fallback")
 				fallbackCall := a.doResponseRequest(fallbackCtx, request, accessToken, fallbackBody, fallbackBase)
 				fallbackErr := fallbackCall.err

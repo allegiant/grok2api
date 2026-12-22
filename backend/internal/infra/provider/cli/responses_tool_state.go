@@ -50,6 +50,7 @@ type responsesToolCompatibility struct {
 	nativeShell                 bool
 	webSearchDisabled           bool
 	preserveNativeHistoryStatus bool
+	skipToolHistoryMessages     bool
 	compactionRequested         bool
 	warnings                    []string
 	warningSet                  map[string]struct{}
