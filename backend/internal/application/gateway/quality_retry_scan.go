@@ -36,6 +36,8 @@ const (
 
 type qualityScanState struct {
 	protocol                        string
+	awaitToolChoice                 bool
+	completedTextOnly               bool
 	reasoningEffort                 string
 	defaultReasoningEffort          string
 	textDeadline                    time.Time // Set only for native Responses with a known reasoning effort.
@@ -74,6 +76,7 @@ type qualityScanState struct {
 
 type qualityObservation struct {
 	Usage
+	retryToolChoice bool
 	rule            string
 	minOutputTokens int64
 	signals         QualityStreamSignals
@@ -148,6 +151,15 @@ func (s *qualityScanState) classify(sig QualityStreamSignals, cfg QualityRetryRu
 		verdict, rule = QualityWithhold, qualityEmptyOutputRule
 	}
 	observation := qualityObservation{Usage: s.usage, rule: rule, minOutputTokens: cfg.MinOutputTokens, signals: sig}
+	// A reasoning delta is normally enough to start delivery. Only a client
+	// explicitly waiting for a function may delay that handoff until completion.
+	if s.awaitToolChoice && verdict == QualityDeliver && !sig.HoldExpired && !s.clientToolOutput &&
+		!s.nonTextOutput && !sig.OtherOutput && !sig.ToolCall {
+		if !sig.Terminal {
+			return QualityWait, observation
+		}
+		observation.retryToolChoice = sig.Completed && s.completedTextOnly && sig.ReasoningTokens > 0
+	}
 	if rule == qualityBareFenceRule {
 		observation.minOutputTokens = 0 // This rule depends on content alone, regardless of length.
 	} else if observation.isShortTextRetry() {
@@ -459,6 +471,7 @@ type qualityResponsesContent struct {
 
 type qualityResponsesOutputItem struct {
 	ID               string                    `json:"id"`
+	Role             string                    `json:"role"`
 	CallID           string                    `json:"call_id"`
 	Name             string                    `json:"name"`
 	Status           string                    `json:"status"`
@@ -607,7 +620,8 @@ func (state *qualityScanState) observeResponsesUsage(u *qualityResponsesUsage, c
 		}
 	}
 	state.usage.ReasoningTokens = state.reasoningTokens
-	if u.NumServerSideToolsUsed > 0 || u.NumSourcesUsed > 0 || u.OutputTokensDetails.AudioTokens > 0 || state.reasoningTokens > 0 {
+	if u.NumServerSideToolsUsed > 0 || u.NumSourcesUsed > 0 || u.OutputTokensDetails.AudioTokens > 0 ||
+		(state.reasoningTokens > 0 && !state.awaitToolChoice) {
 		state.nonTextOutput = true
 	}
 	if completed && hasZero && state.reasoningTokens == 0 {
@@ -630,6 +644,8 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		Response  *struct {
 			ID     string                       `json:"id"`
 			Model  string                       `json:"model"`
+			Status string                       `json:"status"`
+			Error  json.RawMessage              `json:"error"`
 			Output []qualityResponsesOutputItem `json:"output"`
 			Usage  *qualityResponsesUsage       `json:"usage"`
 		} `json:"response"`
@@ -666,6 +682,12 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		state.noteAggregateRunes(state.contentPartRunes(event.Part))
 	case "response.output_item.added", "response.output_item.done":
 		noteResponsesReasoningItem(state, event.Item)
+		if state.awaitToolChoice && event.Type == "response.output_item.done" && event.Item.Type == "message" {
+			// Some streams only carry usage in response.completed. Accept one
+			// complete assistant message from the item stream in that case.
+			state.awaitToolChoice = !state.completedTextOnly && completedAssistantText([]qualityResponsesOutputItem{event.Item})
+			state.completedTextOnly = state.awaitToolChoice
+		}
 		if event.Type == "response.output_item.done" && state.replyMatch.previous != "" {
 			state.replyMatch.items = state.replyMatch.message(state.replyMatch.items, event.Item)
 		}
@@ -709,6 +731,14 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		// An unrecognized event may carry tool arguments, media or other
 		// non-text output included in the same usage total.
 		state.nonTextOutput = true
+	}
+	if state.awaitToolChoice && event.Type == "response.completed" {
+		if event.Response == nil || event.Response.Status != "" && event.Response.Status != "completed" ||
+			len(event.Response.Error) > 0 && string(event.Response.Error) != "null" {
+			state.awaitToolChoice = false
+		} else if len(event.Response.Output) != 0 {
+			state.completedTextOnly = completedAssistantText(event.Response.Output)
+		}
 	}
 	if event.Response != nil {
 		if event.Type == "response.completed" {

@@ -375,6 +375,9 @@ type ResponseResourceRequest struct {
 	// AllowClientToolCacheRoute allows the Build native cache route to supplement existing client tools.
 	// This is a protocol compatibility signal, not a client authentication result.
 	AllowClientToolCacheRoute bool
+	// ClientFunctionsOnly keeps both legs of an opted-in tool retry free of
+	// injected hosted tools, including on accounts that normally enable them.
+	ClientFunctionsOnly bool
 	// GrokTurnIndex is the explicit Grok Shell client turn; it is validated before Build egress and never fabricated by the server.
 	GrokTurnIndex string
 	// TransientRetry is the one-based turn resubmission attempt. Zero marks the

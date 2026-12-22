@@ -461,6 +461,7 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 
 type qualityRequest struct {
 	hosted          bool
+	retryToolChoice bool
 	localShell      bool
 	hostedShell     bool
 	hasToolResult   bool
@@ -489,6 +490,7 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	}
 	request.observeTools(payload["tools"])
 	items, _ := payload["input"].([]any)
+	request.retryToolChoice = !request.hosted && requestsToolChoiceRetry(payload, items)
 	request.previousReply = previousShortReply(items, minOutput)
 	// Responses Tool Search can load declarations later in the request. Only
 	// inspect additional_tools items; arbitrary user/schema objects may also
@@ -768,13 +770,17 @@ func (s *Service) applyOutputSpeedPenalty(ctx context.Context, record audit.Reco
 }
 
 func (s *Service) recordQualityDegraded(ctx context.Context, base audit.Record, credential accountdomain.Credential, usage Usage, startedAt time.Time, trace *infraegress.Trace, provider accountdomain.Provider) {
+	s.recordWithheldResponse(ctx, base, credential, usage, startedAt, trace, provider, ErrorQualityDegraded)
+}
+
+func (s *Service) recordWithheldResponse(ctx context.Context, base audit.Record, credential accountdomain.Credential, usage Usage, startedAt time.Time, trace *infraegress.Trace, provider accountdomain.Provider, code string) {
 	record := base
 	record.EventID = newAuditEventID()
 	accountID := credential.ID
 	record.AccountID = &accountID
 	record.AccountName = credential.Name
 	record.StatusCode = http.StatusOK
-	record.ErrorCode = ErrorQualityDegraded
+	record.ErrorCode = code
 	record.OutputTokens = usage.OutputTokens
 	record.ReasoningTokens = usage.ReasoningTokens
 	record.TotalTokens = usage.TotalTokens
@@ -789,6 +795,6 @@ func (s *Service) recordQualityDegraded(ctx context.Context, base audit.Record, 
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizationTimeout)
 	defer cancel()
 	if err := s.audits.Create(writeCtx, record); err != nil {
-		s.logger.Error("quality_degraded_audit_failed", "event_id", record.EventID, "request_id", record.RequestID, "error", err)
+		s.logger.Error(code+"_audit_failed", "event_id", record.EventID, "request_id", record.RequestID, "error", err)
 	}
 }

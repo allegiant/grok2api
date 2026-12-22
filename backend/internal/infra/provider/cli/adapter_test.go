@@ -1543,6 +1543,38 @@ func TestForwardResponseSkipsNativeSearchInjectionWhenDisabled(t *testing.T) {
 	}
 }
 
+func TestClientFunctionRetryKeepsOnlyDeclaredTools(t *testing.T) {
+	a, encrypted := newReasoningRecoveryTestAdapter(t)
+	for _, choice := range []string{"auto", "required"} {
+		a.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			var body struct {
+				Tools    []struct{ Type, Name string }
+				Choice   string          `json:"tool_choice"`
+				Metadata json.RawMessage `json:"client_metadata"`
+			}
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if len(body.Tools) != 1 || body.Tools[0].Type != "function" || body.Tools[0].Name != "lookup" ||
+				body.Choice != choice || body.Metadata != nil {
+				t.Fatal("cache injection or metadata changed a client-only tool request")
+			}
+			return jsonHTTPResponse(req, 200, `{"id":"resp","status":"completed","output":[]}`), nil
+		})
+		response, err := a.ForwardResponse(t.Context(), provider.ResponseResourceRequest{
+			Credential: account.Credential{ID: 7, Provider: account.ProviderBuild, EncryptedAccessToken: encrypted},
+			Method:     http.MethodPost, Path: "/responses", Model: "grok-4.7", NormalizeBody: true,
+			Operation: conversation.OperationResponses, PromptCacheKey: "test", AllowClientToolCacheRoute: true,
+			ClientFunctionsOnly: true,
+			Body:                []byte(`{"input":"test","client_metadata":{"grok2api_tool_retry":"required"},"tool_choice":"` + choice + `","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+	}
+}
+
 func TestForwardResponseRejectsInvalidChatWebSearchBeforeUpstream(t *testing.T) {
 	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	if err != nil {

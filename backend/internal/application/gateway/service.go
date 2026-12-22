@@ -1075,6 +1075,9 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	normalizedMetadata := &provider.NormalizedRequestMetadata{}
 	responseStartedAt := startedAt
 	transientRetry := input.GrokTransientRetry
+	pendingToolTurn := qualityHoldEnabled && qualityInput.retryToolChoice && qualityCrossAccountReplay &&
+		operation == audit.OperationResponses && route.Provider == accountdomain.ProviderBuild &&
+		input.ForcedAccountID == 0 && !input.ThinkingRecovery && holdCfg.MaxAttempts > 1 && attemptPolicy.hasNext(0)
 	protocolCooldown := route.Provider == accountdomain.ProviderBuild && input.ForcedEgressNodeID == 0 && !input.ThinkingRecovery
 	coolOnPeerReset := func(credential accountdomain.Credential, err error, stage string) bool {
 		if !protocolCooldown || ctx.Err() != nil || !isPeerProtocolReset(err) {
@@ -1087,7 +1090,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		}
 		return true
 	}
-	forwardResponse := func(lease *accountLease, credential accountdomain.Credential, billing *accountdomain.Billing) (*provider.Response, error) {
+	forwardResponse := func(lease *accountLease, credential accountdomain.Credential, billing *accountdomain.Billing, body []byte, requestKey string) (*provider.Response, error) {
 		started := time.Now()
 		responseStartedAt = started
 		lease.markSelectorUpstreamStarted()
@@ -1097,9 +1100,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			Method: http.MethodPost, Path: path, Model: route.UpstreamModel,
 			PromptCacheKey: input.PromptCacheKey, ReasoningReplayKey: reasoningReplayKey,
 			AllowClientToolCacheRoute: input.AllowClientToolCacheRoute,
+			ClientFunctionsOnly:       pendingToolTurn,
 			GrokTurnIndex:             input.GrokTurnIndex, GrokRequestID: input.GrokRequestID, TransientRetry: transientRetry,
 			GrokDoomLoopCheck: input.GrokDoomLoopCheck, GrokExactRepetitionCheck: input.GrokExactRepetitionCheck,
-			IdempotencyID: idempotencyID, Body: input.Body, Streaming: input.Streaming, NormalizeBody: true,
+			IdempotencyID: requestKey, Body: body, Streaming: input.Streaming, NormalizeBody: true,
 			Operation: string(operation), NormalizedMetadata: normalizedMetadata,
 		})
 		auditBase.ReasoningEffort = normalizedMetadata.ReasoningEffort
@@ -1330,6 +1334,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		fallback = nil
 	}
 	isMultiTurnContinuation := qualityHoldEnabled && ownership == nil && qualityRequestIsMultiTurnContinuation(input.Body)
+	toolRetryAvailable := pendingToolTurn
 attemptLoop:
 	for attempt := 0; attemptPolicy.allows(attempt); attempt++ {
 		if qualityHoldEnabled && qualityAccountAttempts >= holdCfg.MaxAttempts {
@@ -1421,11 +1426,13 @@ attemptLoop:
 			lastFailure = newCredentialUpstreamFailure(err, lease.Credential.ID, lease.Credential.Name)
 			continue
 		}
+		attemptBody, attemptKey := input.Body, idempotencyID
+	sendAttempt:
 		if qualityHoldEnabled {
 			qualityAccountAttempts++
 			ownershipPromptCacheKey = input.PromptCacheKey
 		}
-		response, err := forwardResponse(lease, credential, lease.Billing)
+		response, err := forwardResponse(lease, credential, lease.Billing, attemptBody, attemptKey)
 		if err != nil {
 			lease.Release()
 			lastErr = err
@@ -1491,7 +1498,7 @@ attemptLoop:
 			authRecoveryAttempted[credential.ID] = true
 			refreshed, refreshErr := ensureCredential(credential, true)
 			if refreshErr == nil {
-				response, err = forwardResponse(lease, refreshed, lease.Billing)
+				response, err = forwardResponse(lease, refreshed, lease.Billing, attemptBody, attemptKey)
 				credential = refreshed
 			}
 			if refreshErr != nil || err != nil {
@@ -1624,7 +1631,7 @@ attemptLoop:
 					lastFailure = newCredentialUpstreamFailure(refreshErr, credential.ID, credential.Name)
 					continue attemptLoop
 				}
-				response, err = forwardResponse(lease, refreshed, lease.Billing)
+				response, err = forwardResponse(lease, refreshed, lease.Billing, attemptBody, attemptKey)
 				credential = refreshed
 				if err != nil {
 					lease.Release()
@@ -1723,6 +1730,7 @@ attemptLoop:
 			if qualityHoldEnabled {
 				scan := qualityScanState{
 					protocol:               qualityProtocolForOperation(operation),
+					awaitToolChoice:        toolRetryAvailable && attemptPolicy.hasNext(attempt) && qualityAccountAttempts < holdCfg.MaxAttempts,
 					reasoningEffort:        normalizedMetadata.ReasoningEffort,
 					defaultReasoningEffort: normalizedMetadata.DefaultReasoningEffort,
 					localShell:             qualityInput.localShell && !qualityInput.hostedShell,
@@ -1778,6 +1786,23 @@ attemptLoop:
 				}
 				response.Body = replay
 				heldObservation = observation
+				if observation.retryToolChoice && ctx.Err() == nil {
+					// The caller marked this turn as unfinished. Nothing from the
+					// first answer has been handed off. Spend one normal attempt on
+					// the same lease, with a fresh key and no assistant text appended.
+					required, bodyErr := requireToolChoice(input.Body)
+					key, keyErr := security.NewOpaqueToken(18)
+					if bodyErr == nil && keyErr == nil {
+						toolRetryAvailable = false
+						_ = response.Body.Close()
+						s.recordWithheldResponse(ctx, auditBase, credential, observation.Usage, responseStartedAt, egressTrace, route.Provider, "tool_choice_retry")
+						s.logger.Info("tool_choice_retry", "request_id", input.RequestID, "account_id", credential.ID,
+							"quality_attempt", qualityAccountAttempts, "reasoning_tokens", observation.ReasoningTokens)
+						attemptBody, attemptKey = required, key
+						attempt++
+						goto sendAttempt
+					}
+				}
 				hasNextAccount := qualityCrossAccountReplay && attemptPolicy.hasNext(attempt) && qualityAccountAttempts < holdCfg.MaxAttempts
 				if observation.isShortTextRetry() {
 					hasNextAccount = hasNextAccount && !retriedShortText

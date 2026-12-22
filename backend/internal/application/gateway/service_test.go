@@ -4488,6 +4488,7 @@ func (a *barePermissionEgressAdapter) ForwardResponse(context.Context, provider.
 type scriptedBuildAdapter struct {
 	mu                    sync.Mutex
 	attempts              []uint64
+	requestBodies         [][]byte
 	qualityAttempts       []int
 	toolCallGroups        []*provider.ToolCallGroups
 	transientRetries      []int
@@ -4509,6 +4510,7 @@ func (a *scriptedBuildAdapter) Definition() provider.Definition {
 func (a *scriptedBuildAdapter) ForwardResponse(_ context.Context, request provider.ResponseResourceRequest) (*provider.Response, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.requestBodies = append(a.requestBodies, append([]byte(nil), request.Body...))
 	a.attempts = append(a.attempts, request.Credential.ID)
 	a.qualityAttempts = append(a.qualityAttempts, request.QualityAttempt)
 	a.toolCallGroups = append(a.toolCallGroups, request.ToolCallGroups)

@@ -326,7 +326,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	if len(body) > 0 && request.Method == http.MethodPost {
 		if !compactionRequested {
 			cacheRouteKey := request.PromptCacheKey
-			if a.config().DisableNativeSearchToolInjection {
+			if a.config().DisableNativeSearchToolInjection || request.ClientFunctionsOnly {
 				// Keep validating client tools and filtering internal search subcalls.
 				cacheRouteKey = ""
 			}

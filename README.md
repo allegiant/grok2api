@@ -475,6 +475,22 @@ When the experiment is enabled, set `client_metadata.grok2api_tool_history_forma
 
 Use an isolated environment for evaluation. Changing the message role can affect how the model interprets tool data even when all records are present. The adapter skips incomplete calls, results with images or files, and server-managed conversations. Set the flag to `false` or remove it and restart to restore native history.
 
+**Retry a text-only Build reply when another function is needed**
+
+Enable `qualityGuard.requestRetry.enabled` and use a reasoning model. This option works independently of the history experiment. Include these fields on a streaming `POST /v1/responses` turn only when the client knows that more work requires a function call. Omit the retry marker on turns that can finish with text.
+
+```json
+{
+  "stream": true,
+  "store": false,
+  "tool_choice": "auto",
+  "client_metadata": { "grok2api_tool_retry": "required" }
+}
+```
+
+Declare only client functions in `tools` and send the full history in `input`, ending with matched `function_call_output` items. Server-managed conversations and hosted tools are excluded. The gateway skips search tool injection on eligible requests.
+
+If the first reply completes with positive reasoning usage and only assistant text before delivery, the gateway can retry once with `tool_choice: "required"` on the same account and session. The retry uses the original history, a fresh idempotency key and one remaining attempt. The gateway logs the withheld reply as `tool_choice_retry`. Waiting for completion can delay streaming up to the configured hold timeout. A retry consumes additional tokens and cannot guarantee a valid call. The client still validates and executes any returned function.
 
 | Deployment         | Database   | Runtime store | Media                       |
 | ------------------ | ---------- | ------------- | --------------------------- |
