@@ -7,9 +7,17 @@ import (
 
 // The caller knows whether work is outstanding. A tool result or a sentence
 // resembling a command is not enough to authorize another model turn.
-func requestsToolChoiceRetry(payload map[string]any, items []any) bool {
+func requestedToolRetryChoice(payload map[string]any, items []any) string {
 	meta, _ := payload["client_metadata"].(map[string]any)
-	if meta["grok2api_tool_retry"] != "required" || payload["store"] != false ||
+	mode, _ := meta["grok2api_tool_retry"].(string)
+	if (mode == "auto" || mode == "required") && canRetryToolChoice(payload, items) {
+		return mode
+	}
+	return ""
+}
+
+func canRetryToolChoice(payload map[string]any, items []any) bool {
+	if payload["store"] != false ||
 		payload["previous_response_id"] != nil || payload["conversation"] != nil ||
 		payload["background"] == true || payload["max_tool_calls"] != nil {
 		return false

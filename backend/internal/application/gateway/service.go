@@ -1075,7 +1075,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	normalizedMetadata := &provider.NormalizedRequestMetadata{}
 	responseStartedAt := startedAt
 	transientRetry := input.GrokTransientRetry
-	pendingToolTurn := qualityHoldEnabled && qualityInput.retryToolChoice && qualityCrossAccountReplay &&
+	pendingToolTurn := qualityHoldEnabled && qualityInput.toolRetryChoice != "" && qualityCrossAccountReplay &&
 		operation == audit.OperationResponses && route.Provider == accountdomain.ProviderBuild &&
 		input.ForcedAccountID == 0 && !input.ThinkingRecovery && holdCfg.MaxAttempts > 1 && attemptPolicy.hasNext(0)
 	protocolCooldown := route.Provider == accountdomain.ProviderBuild && input.ForcedEgressNodeID == 0 && !input.ThinkingRecovery
@@ -1790,15 +1790,20 @@ attemptLoop:
 					// The caller marked this turn as unfinished. Nothing from the
 					// first answer has been handed off. Spend one normal attempt on
 					// the same lease, with a fresh key and no assistant text appended.
-					required, bodyErr := requireToolChoice(input.Body)
+					retryBody := input.Body
+					var bodyErr error
+					if qualityInput.toolRetryChoice == "required" {
+						retryBody, bodyErr = requireToolChoice(input.Body)
+					}
 					key, keyErr := security.NewOpaqueToken(18)
 					if bodyErr == nil && keyErr == nil {
 						toolRetryAvailable = false
 						_ = response.Body.Close()
 						s.recordWithheldResponse(ctx, auditBase, credential, observation.Usage, responseStartedAt, egressTrace, route.Provider, "tool_choice_retry")
 						s.logger.Info("tool_choice_retry", "request_id", input.RequestID, "account_id", credential.ID,
-							"quality_attempt", qualityAccountAttempts, "reasoning_tokens", observation.ReasoningTokens)
-						attemptBody, attemptKey = required, key
+							"quality_attempt", qualityAccountAttempts, "reasoning_tokens", observation.ReasoningTokens,
+							"retry_tool_choice", qualityInput.toolRetryChoice)
+						attemptBody, attemptKey = retryBody, key
 						attempt++
 						goto sendAttempt
 					}

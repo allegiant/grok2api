@@ -484,13 +484,21 @@ Enable `qualityGuard.requestRetry.enabled` and use a reasoning model. This optio
   "stream": true,
   "store": false,
   "tool_choice": "auto",
-  "client_metadata": { "grok2api_tool_retry": "required" }
+  "client_metadata": { "grok2api_tool_retry": "auto" }
 }
 ```
 
 Declare only client functions in `tools` and send the full history in `input`, ending with matched `function_call_output` items. Server-managed conversations and hosted tools are excluded. The gateway skips search tool injection on eligible requests.
 
-If the first reply completes with positive reasoning usage and only assistant text before delivery, the gateway can retry once with `tool_choice: "required"` on the same account and session. The retry uses the original history, a fresh idempotency key and one remaining attempt. The gateway logs the withheld reply as `tool_choice_retry`. Waiting for completion can delay streaming up to the configured hold timeout. A retry consumes additional tokens and cannot guarantee a valid call. The client still validates and executes any returned function.
+| `client_metadata.grok2api_tool_retry` | Handling a text-only reply |
+| --- | --- |
+| Omitted or unknown | Disabled. Setting the top-level `tool_choice` to `"auto"` alone leaves this retry disabled. |
+| `"auto"` | Retry once with the original request body and tool choice. |
+| `"required"` | Change `tool_choice` to `"required"` for the retry only. |
+
+When the first reply completes before delivery with positive reasoning usage and one assistant text message, the gateway can spend one remaining attempt on the same account and session. It uses a fresh idempotency key and omits the withheld text from the retry. A tool event, a protocol-level refusal or expiry of `holdTimeout` prevents this retry. The gateway records the first reply's usage under `tool_choice_retry` and logs the mode as `retry_tool_choice`.
+
+Waiting for completion can delay streaming. A retry consumes additional tokens. The gateway checks protocol events, so refusals, completion claims and simulated calls written as ordinary prose can all count as text. The second reply may still contain prose, stale calls or incorrect arguments. Check pending work, call IDs and arguments before executing any native call.
 
 | Deployment         | Database   | Runtime store | Media                       |
 | ------------------ | ---------- | ------------- | --------------------------- |

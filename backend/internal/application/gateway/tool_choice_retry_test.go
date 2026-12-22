@@ -26,6 +26,8 @@ func TestToolChoiceRetryRequest(t *testing.T) {
 		eligible bool
 	}{
 		{"", "", true},
+		{`"grok2api_tool_retry":"required"`, `"grok2api_tool_retry":"auto"`, true},
+		{`"grok2api_tool_retry":"required"`, `"grok2api_tool_retry":"unknown"`, false},
 		{`"tool_choice":"auto",`, "", true},
 		{`"grok2api_tool_retry":"required"`, `"other":"required"`, false},
 		{`"grok2api_tool_retry":"required"`, `"grok2api_tool_retry":true`, false},
@@ -50,8 +52,8 @@ func TestToolChoiceRetryRequest(t *testing.T) {
 		if !json.Valid(body) {
 			t.Fatal("invalid request fixture", tc)
 		}
-		if got := inspectQualityRequest(body, 8).retryToolChoice; got != tc.eligible {
-			t.Errorf("replacement %q got %t", tc.to, got)
+		if got := inspectQualityRequest(body, 8).toolRetryChoice; (got != "") != tc.eligible {
+			t.Errorf("replacement %q got %q", tc.to, got)
 		}
 	}
 }
@@ -124,6 +126,15 @@ func TestToolChoiceRetryHoldTimeout(t *testing.T) {
 }
 
 func TestToolChoiceRetrySameLease(t *testing.T) {
+	for _, mode := range []string{"auto", "required"} {
+		t.Run(mode, func(t *testing.T) {
+			testToolChoiceRetrySameLease(t, mode)
+		})
+	}
+}
+
+func testToolChoiceRetrySameLease(t *testing.T, mode string) {
+	body := strings.Replace(pendingToolBody, `"required"`, `"`+mode+`"`, 1)
 	for _, tc := range []struct {
 		name, first, second string
 		maxAttempts, want   int
@@ -131,6 +142,8 @@ func TestToolChoiceRetrySameLease(t *testing.T) {
 		{"recovered", sse(pendingReasoning, pendingText), sse(pendingReasoning, pendingCall), 3, 2},
 		{"still text", sse(pendingReasoning, pendingText), sse(strings.Replace(pendingText, "plain reply", "second reply", 1)), 3, 2},
 		{"already called", sse(pendingReasoning, pendingCall), "", 3, 1},
+		{"refused", sse(pendingReasoning, strings.Replace(pendingText, `"output_text"`, `"refusal"`, 1)), "", 3, 1},
+		{"partial tool", sse(pendingReasoning, `data: {"type":"response.output_item.added","item":{"type":"function_call"}}`, pendingText), "", 3, 1},
 		{"budget exhausted", sse(pendingReasoning, pendingText), "", 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -141,7 +154,7 @@ func TestToolChoiceRetrySameLease(t *testing.T) {
 			first := f.credentials[0].ID
 			f.adapter.responses[first] = append(f.adapter.responses[first], reply(tc.second), reply(sse(pendingText)))
 			f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, MaxAttempts: tc.maxAttempts, HoldTimeout: time.Second})
-			input := Input{RequestID: "retry-tools", ClientKey: f.key, PublicModel: "grok-4.7", Streaming: true, Body: []byte(pendingToolBody), PromptCacheKey: "tool-session"}
+			input := Input{RequestID: "retry-tools", ClientKey: f.key, PublicModel: "grok-4.7", Streaming: true, Body: []byte(body), PromptCacheKey: "tool-session"}
 			result, err := f.service.CreateResponse(t.Context(), input)
 			if err != nil {
 				t.Fatal(err)
@@ -156,7 +169,7 @@ func TestToolChoiceRetrySameLease(t *testing.T) {
 			if len(ids) != tc.want || ids[0] != first {
 				t.Fatalf("attempts %v want %d", ids, tc.want)
 			}
-			if string(input.Body) != pendingToolBody || !bytes.Equal(f.adapter.requestBodies[0], input.Body) {
+			if string(input.Body) != body || !bytes.Equal(f.adapter.requestBodies[0], input.Body) {
 				t.Fatal("mutated input")
 			}
 			if tc.want == 1 {
@@ -177,7 +190,11 @@ func TestToolChoiceRetrySameLease(t *testing.T) {
 			if json.Unmarshal(f.adapter.requestBodies[1], &retry) != nil || json.Unmarshal(input.Body, &expected) != nil {
 				t.Fatal("invalid request")
 			}
-			expected["tool_choice"] = json.RawMessage(`"required"`)
+			if mode == "required" {
+				expected["tool_choice"] = json.RawMessage(`"required"`)
+			} else if !bytes.Equal(f.adapter.requestBodies[1], input.Body) {
+				t.Fatal("auto retry must preserve the exact request body")
+			}
 			a, _ := json.Marshal(retry)
 			b, _ := json.Marshal(expected)
 			if !bytes.Equal(a, b) {

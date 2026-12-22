@@ -446,13 +446,21 @@ Web、Console、手动刷新和定时维护共用一个浏览器任务名额。�
   "stream": true,
   "store": false,
   "tool_choice": "auto",
-  "client_metadata": { "grok2api_tool_retry": "required" }
+  "client_metadata": { "grok2api_tool_retry": "auto" }
 }
 ```
 
 `tools` 只声明客户端函数，`input` 提供完整历史，末尾为已配对的 `function_call_output`。服务端保存的会话和托管工具不参与重试。符合条件的请求不会自动补入搜索工具。
 
-如果首轮在交付前就已完成，推理 token 大于零且只返回助手文字，网关会在剩余尝试次数内用同一账号、同一会话和原始历史重试一次。重试使用新的幂等键和 `tool_choice: "required"`，首轮用量以 `tool_choice_retry` 记录。等待完整回复可能延迟首段输出，最长受 `holdTimeout` 限制。重试会额外消耗额度，无法保证模型一定返回有效调用。客户端仍需校验和执行函数。
+| `client_metadata.grok2api_tool_retry` | 纯文字回复的处理 |
+| --- | --- |
+| 省略或未知值 | 关闭此项补试。仅设置顶层 `tool_choice` 为 `"auto"` 不会启用补试。 |
+| `"auto"` | 沿用原始请求正文和工具选择策略补试一次。 |
+| `"required"` | 仅在补试时将 `tool_choice` 改为 `"required"`。 |
+
+首发在交付前完整结束、推理 token 大于零且只有一条助手文字消息时，网关可在剩余预算内用同一账号和会话补试一次。它使用新幂等键，不把首发文字追加到请求中。已出现工具事件、协议级拒绝或超出 `holdTimeout` 时跳过此项补试。首发用量以 `tool_choice_retry` 记录，同名日志中的 `retry_tool_choice` 标明策略。
+
+等待首发完成会延迟输出，补试会额外消耗额度。网关按协议事件判断，普通文字中的拒绝、完成声明或模拟调用都可能被视作文字。补试仍可能返回文字、重复旧任务或给出错误参数。客户端应在执行前核对待办任务、调用 ID 和参数，只执行通过校验的原生调用。
 
 | 场景 | 数据库 | 运行态 | 媒体 |
 | :-- | :-- | :-- | :-- |

@@ -461,7 +461,7 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 
 type qualityRequest struct {
 	hosted          bool
-	retryToolChoice bool
+	toolRetryChoice string
 	localShell      bool
 	hostedShell     bool
 	hasToolResult   bool
@@ -490,7 +490,9 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	}
 	request.observeTools(payload["tools"])
 	items, _ := payload["input"].([]any)
-	request.retryToolChoice = !request.hosted && requestsToolChoiceRetry(payload, items)
+	if !request.hosted {
+		request.toolRetryChoice = requestedToolRetryChoice(payload, items)
+	}
 	request.previousReply = previousShortReply(items, minOutput)
 	// Responses Tool Search can load declarations later in the request. Only
 	// inspect additional_tools items; arbitrary user/schema objects may also
