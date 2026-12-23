@@ -17,11 +17,10 @@ func TestThinkingRecoveryRequestMatchesProductionLoad(t *testing.T) {
 	}
 }
 
-func TestResponseShowsReasoning(t *testing.T) {
-	if responseShowsReasoning([]byte(`data: {"type":"response.output_text.delta","delta":"OK"}`)) {
-		t.Fatal("plain text counted as reasoning")
-	}
-	if !responseShowsReasoning([]byte(`data: {"type":"response.reasoning_summary_text.delta","delta":"checked"}`)) {
-		t.Fatal("reasoning delta was missed")
+func TestProgressCannotRestoreAccount(t *testing.T) {
+	for _, body := range []string{`data: {"type":"response.output_text.delta","delta":"OK"}`, `data: {"type":"response.reasoning_summary_text.delta","delta":"checked"}`} {
+		if verdict, _ := checkVerificationResponse([]byte(body), "", QualityRetryRuntime{}); verdict != probeInconclusive {
+			t.Fatalf("progress without completion: %s", verdict)
+		}
 	}
 }

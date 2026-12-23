@@ -160,8 +160,9 @@ qualityGuard:
   # Optional request-path withhold/retry for thinking models.
   # Recommended lab values are filled in; enabled and autoDisable stay false
   # so stock installs do not intercept. Either switch enables detection.
-  # Deliver replies with reported reasoning tokens, actual reasoning text, or
-  # ciphertext meeting the configured floor, regardless of reply length or speed.
+  # Billed reasoning tokens alone do not establish reasoning. The gateway
+  # checks nonempty reasoning text or summaries and the ciphertext floor.
+  # Evaluate a rapid text burst only at completion, never on the first delta.
   # A completed stream with only billed tokens and no response content is retried
   # when replay is safe and is never used as a fail-open fallback.
   # TUI follow-ups (previous_response_id) and hosted tools
@@ -199,8 +200,10 @@ qualityGuard:
     # client tool call immediately applies accountCooldown before any retry.
     # This includes each failed tool continuation, even on the last attempt.
     # An observation timeout only pauses the current account for 3 minutes.
-    # Missing-thinking accounts require a successful reasoning recovery probe.
-    # Replies with reasoning evidence are exempt from output-speed penalties.
+    # Ambiguous reasoning evidence on Build schedules verification after one
+    # minute, even with autoDisable. Restoration requires a correct arithmetic
+    # answer and one verified tool call on the same account (up to two requests).
+    # No user history is included and no tool is executed.
     # Context compaction and forced egress probes remain exempt.
     autoDisable: false
     # A Grok Build HTTP/2 stream reset with PROTOCOL_ERROR from the peer

@@ -39,8 +39,8 @@ func TestClassifyQualityHold(t *testing.T) {
 		sig  QualityStreamSignals
 		want QualityVerdict
 	}{
-		{name: "thinking delivers", sig: QualityStreamSignals{HasThinking: true, HasReasoningDelta: true, VisibleTokens: 10}, want: QualityDeliver},
-		{name: "reply with reported reasoning delivers", sig: QualityStreamSignals{UsageReported: true, ReasoningTokens: 40, VisibleTokens: 80, Terminal: true}, want: QualityDeliver},
+		{name: "early thinking waits for text timing", sig: QualityStreamSignals{HasThinking: true, HasReasoningDelta: true, VisibleTokens: 10}, want: QualityWait},
+		{name: "reported usage alone cannot establish reasoning", sig: QualityStreamSignals{UsageReported: true, ReasoningTokens: 40, VisibleTokens: 80, Terminal: true}, want: QualityWithhold},
 		{name: "visible 32 no think withhold", sig: QualityStreamSignals{VisibleTokens: 32, Terminal: true}, want: QualityWithhold},
 		{name: "output 40 no think withhold", sig: QualityStreamSignals{OutputTokens: 40, Terminal: true}, want: QualityWithhold},
 		{name: "short visible output ignores inflated total", sig: QualityStreamSignals{VisibleTokens: 1, OutputTokens: 80, Terminal: true}, want: QualityDeliver},
@@ -91,13 +91,13 @@ func TestClassifyQualityHoldReasoning(t *testing.T) {
 		sig  QualityStreamSignals
 		want QualityVerdict
 	}{
-		{"short reply with positive usage", QualityStreamSignals{Terminal: true, VisibleTokens: 1, OutputTokens: 1070, ReasoningTokens: 1069}, QualityDeliver},
-		{"positive usage and long reply in one frame", QualityStreamSignals{Terminal: true, VisibleTokens: 1962, ReasoningTokens: 1813}, QualityDeliver},
-		{"positive usage after hold deadline", QualityStreamSignals{HoldExpired: true, VisibleTokens: 2, ReasoningTokens: 954}, QualityDeliver},
+		{"short reply with positive usage", QualityStreamSignals{Terminal: true, VisibleTokens: 1, OutputTokens: 1070, ReasoningTokens: 1069}, QualityWithhold},
+		{"positive usage and long reply in one frame", QualityStreamSignals{Terminal: true, VisibleTokens: 1962, ReasoningTokens: 1813}, QualityWithhold},
+		{"positive usage after hold deadline", QualityStreamSignals{HoldExpired: true, VisibleTokens: 2, ReasoningTokens: 954}, QualityWithhold},
 		{"usage alone before completion", QualityStreamSignals{HoldExpired: true, OutputTokens: 5}, QualityWait},
 		{"positive reasoning usage alone before completion", QualityStreamSignals{HoldExpired: true, ReasoningTokens: 1069, OutputTokens: 1070}, QualityWait},
 		{"plaintext and final usage in same read", QualityStreamSignals{Terminal: true, HasThinking: true, HasReasoningDelta: true, VisibleTokens: 9, OutputTokens: 1425, ReasoningTokens: 1416}, QualityDeliver},
-		{"cipher evidence and one visible token", QualityStreamSignals{HasThinking: true, VisibleTokens: 1}, QualityDeliver},
+		{"cipher evidence and one visible token", QualityStreamSignals{HasThinking: true, VisibleTokens: 1}, QualityWait},
 		{"cipher alone waits for output or completion", QualityStreamSignals{HasThinking: true, HoldExpired: true}, QualityWait},
 		{"cipher with long text and zero usage", QualityStreamSignals{HasThinking: true, VisibleTokens: 128000, Terminal: true, ExplicitZeroReasoning: true}, QualityDeliver},
 	} {
@@ -119,7 +119,7 @@ func TestClassifyQualityHoldConfiguredCipherFloor(t *testing.T) {
 		ObserveQualityChunk(&state, []byte(sse(
 			`data: {"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"`+strings.Repeat("A", tc.size)+`"}}`,
 			`data: {"type":"response.output_text.delta","delta":"`+strings.Repeat("abcd", 8)+`"}`,
-			`data: {"type":"response.completed","response":{"usage":{"output_tokens":8,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+			`data: {"type":"response.completed","response":{"usage":{"output_tokens":18,"output_tokens_details":{"reasoning_tokens":10}}}}`,
 		)))
 		if got := ClassifyQualityHold(state.signals(), 8); got != tc.want {
 			t.Errorf("%d bytes: verdict = %s, want %s", tc.size, got, tc.want)
@@ -410,7 +410,7 @@ func TestObserveQualityChunkShortChatWithReportedReasoning(t *testing.T) {
 		t.Fatalf("reported reasoning on a short reply = %#v", sig)
 	}
 	if got := ClassifyQualityHold(sig, 32); got != QualityDeliver {
-		t.Fatalf("short visible reply must not be withheld by inflated usage: %s (%#v)", got, sig)
+		t.Fatalf("tiny replies below both thresholds should pass: %s (%#v)", got, sig)
 	}
 }
 
@@ -458,8 +458,8 @@ func TestObserveQualityChunkChatShortReplyWithLargeReasoningUsage(t *testing.T) 
 	if sig.VisibleTokens >= 8 {
 		t.Fatalf("tiny chat dump visible inflated: %#v", sig)
 	}
-	if got := ClassifyQualityHold(sig, 8); got != QualityDeliver {
-		t.Fatalf("expected a reasoned short reply to be delivered: %s (%#v)", got, sig)
+	if got := ClassifyQualityHold(sig, 8); got != QualityWithhold {
+		t.Fatalf("large reasoning usage alone should be withheld: %s (%#v)", got, sig)
 	}
 }
 
@@ -599,8 +599,8 @@ func TestObserveQualityChunkResponsesReasoningItem(t *testing.T) {
 	if !usageSig.ReasoningStarted || usageSig.ReasoningTokens != 60 {
 		t.Fatalf("usage-only signals = %#v", usageSig)
 	}
-	if ClassifyQualityHold(usageSig, 32) != QualityDeliver {
-		t.Fatalf("reported reasoning with actual text should deliver: %#v", usageSig)
+	if ClassifyQualityHold(usageSig, 32) != QualityWithhold {
+		t.Fatalf("usage alone should not release text: %#v", usageSig)
 	}
 
 	real := qualityScanState{protocol: qualityProtocolResponses}
@@ -631,8 +631,8 @@ func TestObserveQualityChunkResponsesReasoningItem(t *testing.T) {
 	if shortSig.EncryptedBytes == 0 || !shortSig.ReasoningStarted || shortSig.ReasoningTokens != 60 {
 		t.Fatalf("short encrypted stub signals = %#v", shortSig)
 	}
-	if ClassifyQualityHold(shortSig, 32) != QualityDeliver {
-		t.Fatalf("reported reasoning should deliver even with a short encrypted stub: %#v", shortSig)
+	if ClassifyQualityHold(shortSig, 32) != QualityWithhold {
+		t.Fatalf("reported reasoning must not override a short encrypted stub: %#v", shortSig)
 	}
 
 	cipher := strings.Repeat("A", defaultMinEncryptedBytes*8)
@@ -662,8 +662,8 @@ func TestObserveQualityChunkResponsesReasoningItem(t *testing.T) {
 	if underSig.HasThinking {
 		t.Fatalf("256B cipher must not satisfy 1000 reasoning tokens: %#v", underSig)
 	}
-	if ClassifyQualityHold(underSig, 32) != QualityDeliver {
-		t.Fatalf("positive usage independently qualifies the reply: %#v", underSig)
+	if ClassifyQualityHold(underSig, 32) != QualityWithhold {
+		t.Fatalf("positive usage did not raise the ciphertext floor: %#v", underSig)
 	}
 }
 
@@ -750,14 +750,14 @@ func TestPeekQualityStreamWaitsAcrossEventSplits(t *testing.T) {
 		{"late reasoning after eight visible tokens", qualityProtocolResponses, text, reasoning + completed, QualityDeliver},
 		{"late plaintext after cipher evidence", qualityProtocolResponses, cipher, firstToken + reasoning + completed, QualityDeliver},
 		{"cipher and first token", qualityProtocolResponses, cipher, firstToken + completed, QualityDeliver},
-		{"reported reasoning in final frame", qualityProtocolResponses, text, sse(`data: {"type":"response.completed","response":{"usage":{"output_tokens":1070,"output_tokens_details":{"reasoning_tokens":1069}}}}`), QualityDeliver},
+		{"reported reasoning in final frame", qualityProtocolResponses, text, sse(`data: {"type":"response.completed","response":{"usage":{"output_tokens":1070,"output_tokens_details":{"reasoning_tokens":1069}}}}`), QualityWithhold},
 		{"confirmed missing reasoning", qualityProtocolResponses, text, completed, QualityWithhold},
 		{"usage arrives before text", qualityProtocolResponses,
 			sse(`data: {"type":"response.in_progress","response":{"usage":{"output_tokens":1070,"output_tokens_details":{"reasoning_tokens":1069}}}}`),
-			text + sse(`data: {"type":"response.completed","response":{"usage":{"output_tokens":1070}}}`), QualityDeliver},
+			text + sse(`data: {"type":"response.completed","response":{"usage":{"output_tokens":1070}}}`), QualityWithhold},
 		{"separate chat finish and usage", qualityProtocolChat,
 			sse(`data: {"choices":[{"delta":{"content":"` + strings.Repeat("abcd", 8) + `"},"finish_reason":"stop"}]}`),
-			sse(`data: {"choices":[],"usage":{"completion_tokens":1070,"completion_tokens_details":{"reasoning_tokens":1069}}}`, "data: [DONE]"), QualityDeliver},
+			sse(`data: {"choices":[],"usage":{"completion_tokens":1070,"completion_tokens_details":{"reasoning_tokens":1069}}}`, "data: [DONE]"), QualityWithhold},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1495,13 +1495,13 @@ func TestQualityHoldReportedShortResponsesText(t *testing.T) {
 		{"seven reported tokens", xhigh, textDelta, completion(`"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}`), 8, QualityWithhold, qualityShortTextRule},
 		{"top-level final usage", "high", textDelta, `data: {"type":"response.completed","response":{"id":"r"},"usage":{"input_tokens":53870,"input_tokens_details":{"cached_tokens":53824},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}`, 8, QualityWithhold, qualityShortTextRule},
 		{"explicit alternate final count", "low", textDelta, completion(`"usage":{"outputTokens":7,"completion_tokens_details":{"reasoning_tokens":0}}`), 8, QualityWithhold, qualityShortTextRule},
-		{"both envelopes preserve positive reasoning", "high", textDelta, `data: {"type":"response.completed","response":{"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":2}}},"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}`, 8, QualityDeliver, "reported_reasoning"},
+		{"both envelopes preserve positive reasoning", "high", textDelta, `data: {"type":"response.completed","response":{"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":2}}},"usage":{"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0}}}`, 8, QualityDeliver, "short_output"},
 		{"top-level missing reasoning", "high", textDelta, `data: {"type":"response.completed","usage":{"output_tokens":7}}`, 8, QualityDeliver, "short_output"},
 		{"high effort", "high", textDelta, completion(usage16), 8, QualityWithhold, "missing_reasoning"},
 		{"effort unspecified", "", textDelta, completion(usage16), 8, QualityDeliver, "short_output"},
 		{"missing details", xhigh, textDelta, completion(`"usage":{"output_tokens":16}`), 8, QualityDeliver, "short_output"},
 		{"unknown reasoning", xhigh, textDelta, completion(`"usage":{"output_tokens":16,"output_tokens_details":{"reasoning_tokens":null}}`), 8, QualityDeliver, "short_output"},
-		{"positive reasoning count", xhigh, textDelta, completion(`"usage":{"output_tokens":16,"output_tokens_details":{"reasoning_tokens":12}}`), 8, QualityDeliver, "reported_reasoning"},
+		{"positive reasoning count", xhigh, textDelta, completion(`"usage":{"output_tokens":16,"output_tokens_details":{"reasoning_tokens":12}}`), 8, QualityDeliver, "short_output"},
 		{"zero only on created", xhigh, sse(`data: {"type":"response.created","response":{`+usage16+`}}`, textDelta), completion(`"usage":{"output_tokens":16}`), 8, QualityDeliver, "short_output"},
 		{"incomplete response", xhigh, textDelta, `data: {"type":"response.incomplete","response":{` + usage16 + `}}`, 8, QualityDeliver, "short_output"},
 		{"real reasoning delta", xhigh, sse(textDelta, `data: {"type":"response.reasoning_text.delta","delta":"observed thinking"}`), completion(usage16), 8, QualityDeliver, "reasoning_delta"},
@@ -1528,13 +1528,13 @@ func TestQualityHoldReportedShortResponsesText(t *testing.T) {
 		{"terminal summary", xhigh, textDelta, completion(usage16 + `,"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"thought"}]}]`), 8, QualityDeliver, "reasoning_text"},
 		{"hosted tool usage", xhigh, textDelta, completion(`"usage":{"output_tokens":16,"num_server_side_tools_used":1,"output_tokens_details":{"reasoning_tokens":0}}`), 8, QualityDeliver, "short_output"},
 		{"reported audio", xhigh, textDelta, completion(`"usage":{"output_tokens":16,"output_tokens_details":{"audio_tokens":12,"reasoning_tokens":0}}`), 8, QualityDeliver, "short_output"},
-		{"alternate thinking count", xhigh, textDelta, completion(`"usage":{"output_tokens":16,"output_tokens_details":{"thinking_tokens":12,"reasoning_tokens":0}}`), 8, QualityDeliver, "reported_reasoning"},
-		{"legacy completion reasoning count", "low", textDelta, completion(`"usage":{"output_tokens":1070,"completion_tokens_details":{"reasoning_tokens":1069}}`), 8, QualityDeliver, "reported_reasoning"},
+		{"alternate thinking count", xhigh, textDelta, completion(`"usage":{"output_tokens":16,"output_tokens_details":{"thinking_tokens":12,"reasoning_tokens":0}}`), 8, QualityDeliver, "short_output"},
+		{"legacy completion reasoning count", "low", textDelta, completion(`"usage":{"output_tokens":1070,"completion_tokens_details":{"reasoning_tokens":1069}}`), 8, QualityWithhold, qualityUsageOnlyRule},
 		{"five-token text", xhigh, `data: {"type":"response.output_text.done","text":"好的"}`, completion(`"usage":{"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0}}`), 8, QualityWithhold, qualityShortTextRule},
 		{"whitespace-only text", xhigh, `data: {"type":"response.output_text.delta","delta":" \t\n"}`, completion(usage16 + `,"output":[{"type":"message","content":[{"type":"output_text","text":"  "}]}]`), 8, QualityWithhold, qualityEmptyOutputRule},
 		{"whitespace-only reasoning summary", xhigh, "", completion(usage16 + `,"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"   "}]}]`), 8, QualityWithhold, qualityEmptyOutputRule},
 		{"snapshot-only refusal", xhigh, `data: {"type":"response.refusal.done","refusal":"No"}`, completion(usage16), 8, QualityDeliver, "short_output"},
-		{"content part with single character", "low", `data: {"type":"response.content_part.done","part":{"type":"output_text","text":"好"}}`, completion(`"usage":{"output_tokens":1070,"output_tokens_details":{"reasoning_tokens":1069}}`), 8, QualityDeliver, "reported_reasoning"},
+		{"content part with single character", "low", `data: {"type":"response.content_part.done","part":{"type":"output_text","text":"好"}}`, completion(`"usage":{"output_tokens":1070,"output_tokens_details":{"reasoning_tokens":1069}}`), 8, QualityWithhold, qualityUsageOnlyRule},
 		{"streamed audio with usage", xhigh, `data: {"type":"response.output_audio.delta","delta":"YQ=="}`, completion(usage16), 8, QualityDeliver, "semantic_output"},
 		{"upstream failure with usage", xhigh, "", `data: {"type":"response.failed","response":{"output":[],"error":{"message":"quota exhausted"},"usage":{"output_tokens":5}}}`, 8, QualityDeliver, "semantic_output"},
 		{"aggregate text only", xhigh, "", completion(usage16 + `,"output":[{"type":"message","content":[{"type":"output_text","text":"好的"}]}]`), 8, QualityWithhold, "missing_reasoning"},
@@ -2923,6 +2923,7 @@ func TestQualityRequestReasoningAndEmptyOutput(t *testing.T) {
 	empty := sse(`data: {"type":"response.completed","response":{"output":[],"usage":{"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0}}}}`)
 	emptyWithUsage := sse(`data: {"type":"response.completed","response":{"output":[],"usage":{"output_tokens":1070,"output_tokens_details":{"reasoning_tokens":1069}}}}`)
 	reasoned := sse(
+		`data: {"type":"response.reasoning_summary_text.delta","delta":"checked"}`,
 		`data: {"type":"response.output_text.delta","delta":"好"}`,
 		`data: {"type":"response.completed","response":{"usage":{"output_tokens":1070,"output_tokens_details":{"reasoning_tokens":1069}}}}`,
 	)

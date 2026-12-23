@@ -389,8 +389,8 @@ identity automatically:
 qualityGuard:
   enabled: true
   model: "grok-4.6"
-  # Accept replies with positive reported reasoning, nonempty reasoning text,
-  # or ciphertext meeting the configured floor, at any answer length or speed.
+  # Check reasoning text, summaries or ciphertext against reported usage.
+  # Positive reasoning usage alone is insufficient.
   # Retry a completed stream that contains only usage and no response content.
   requestRetry:
     enabled: true
@@ -406,6 +406,10 @@ qualityGuard:
 ```
 
 `requestRetry` runs on the gateway request path independently of the sidecar. Either `enabled` or `autoDisable` turns it on. Both default to off. When text reaches `minOutputTokens` without reasoning evidence, the gateway retries on another account if the request can be replayed safely. If all attempts fail, `onExhausted` selects a `503 quality_degraded` error or a held response with content. A completed usage-only response cannot serve as a fallback.
+
+**Reasoning evidence and timing**  For plain text, the default ciphertext floor is `max(256, reasoning_tokens × 4)` bytes. Usage alone triggers verification at `minOutputTokens` of text or 80 reasoning tokens. Undersized ciphertext also triggers verification without a nonempty reasoning summary or text. The burst check requires a completed response, at least 80 reasoning tokens, and at least `minOutputTokens` of estimated text or output excluding reasoning. A first-to-last text span under 2 seconds triggers verification when ciphertext is the only evidence, or when there is visible reasoning and its share of output is at least 80%. Sustained streams with evidence can start delivery after 2 seconds of text. Late usage that raises the ciphertext floor can still trigger verification without changing delivered content.
+
+**Build account verification**  When detected before delivery, these anomalies use the normal safe retry policy. They take the account out of rotation for verification after at least one minute, even with `autoDisable`. The worker selects up to four due accounts each minute. It spends up to two `grok-4.7` requests per account, first checking a randomized arithmetic answer and then checking reasoning evidence, a single `add` call and both arguments. Both requests use the same account, omit user history and execute no tools. Both checks must pass to restore the account. Incorrect answers and failed tool checks use `accountCooldown`. Inconclusive checks normally retry after three minutes, subject to upstream restrictions. See `quality_verification_requested`, `thinking_verification` and `thinking_recovery_restored`. These checks cannot establish model identity or guarantee correctness on other tasks.
 
 With request-path quality checks enabled, short plain-text replies and completed client tool calls on native Responses wait for reasoning evidence or final usage at every active reasoning effort, even when text arrives early. An explicit zero reasoning count and output from `lateTextMinOutputTokens` up to `minOutputTokens` (exclusive, 4–7 tokens by default) trigger at most one safe account retry. The account stays eligible for other requests. If the second reply also qualifies, `fail_closed` returns 503 and `fail_open` permits delivery. Look up the request ID in the `quality_short_response_delivered` application log to see the decision for a delivered short response with a zero reasoning count.
 

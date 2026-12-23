@@ -1292,16 +1292,24 @@ func (s *Selector) markMissingThinking(ctx context.Context, credential account.C
 	return missingThinkingPenaltyCooled, nil
 }
 
-// clearMissingThinking returns an account to user traffic after a reasoning probe.
-func (s *Selector) clearMissingThinking(ctx context.Context, credential account.Credential) error {
-	if err := s.accounts.UpdateHealth(ctx, credential.ID, credential.Provider, 0, nil, "", true); err != nil {
-		return err
+func (s *Selector) updateThinkingVerification(ctx context.Context, credential account.Credential, until *time.Time) (bool, error) {
+	changed, err := s.accounts.UpdateThinkingVerification(ctx, credential, until)
+	if err != nil || !changed {
+		return false, err
 	}
-	s.ApplyInvalidation(repository.InvalidationEvent{
+	event := repository.InvalidationEvent{
 		Kind: repository.InvalidationAccountHealthChanged, Provider: credential.Provider, AccountID: credential.ID,
-		PublishedAt: time.Now().UTC(),
-	})
-	return nil
+		PublishedAt: time.Now().UTC(), CooldownUntil: until,
+	}
+	if until != nil {
+		event.HealthMarker = account.LastErrorMissingThinking
+		event.FailureCount = credential.FailureCount
+	}
+	s.ApplyInvalidation(event)
+	if until != nil {
+		s.evictCandidate(credential.Provider, credential.ID)
+	}
+	return true, nil
 }
 
 func (s *Selector) disableAccount(ctx context.Context, credential account.Credential) error {

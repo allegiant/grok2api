@@ -1833,10 +1833,47 @@ func (r *AccountRepository) ListThinkingRecoveryIDs(ctx context.Context, now tim
 	}
 	var ids []uint64
 	err := r.db.db.WithContext(ctx).Model(&accountModel{}).
-		Where("enabled = ? AND auth_status = ? AND last_error = ?", true, account.AuthStatusActive, account.LastErrorMissingThinking).
+		Where("provider = ? AND enabled = ? AND auth_status = ? AND last_error = ?", account.ProviderBuild, true, account.AuthStatusActive, account.LastErrorMissingThinking).
 		Where("cooldown_until IS NULL OR cooldown_until <= ?", now.UTC()).
 		Order("id ASC").Limit(limit).Pluck("id", &ids).Error
 	return ids, mapError(err)
+}
+
+func (r *AccountRepository) UpdateThinkingVerification(ctx context.Context, expected account.Credential, until *time.Time) (bool, error) {
+	if expected.Provider != account.ProviderBuild || expected.ID == 0 ||
+		(expected.LastError != account.LastErrorMissingThinking && (expected.LastError != "" || until == nil)) {
+		return false, nil
+	}
+	now := time.Now().UTC()
+	if expected.CooldownUntil != nil && now.Before(*expected.CooldownUntil) {
+		return false, nil
+	}
+	marker, failures := account.LastErrorMissingThinking, expected.FailureCount
+	updates := map[string]any{"cooldown_until": until}
+	if until == nil {
+		marker, failures = "", 0
+		updates["last_used_at"], updates["failure_count"] = now, 0
+	}
+	updates["last_error"] = marker
+	// The caller may hold a stale lease or probe result. Never shorten a
+	// newer cooldown, erase a different failure, or restore a disabled account.
+	query := r.db.db.WithContext(ctx).Model(&accountModel{}).
+		Where("id = ? AND provider = ? AND enabled = ? AND auth_status = ?", expected.ID, account.ProviderBuild, true, account.AuthStatusActive).
+		Where("last_error = ? AND failure_count = ?", expected.LastError, expected.FailureCount)
+	if expected.CooldownUntil == nil {
+		query = query.Where("cooldown_until IS NULL")
+	} else {
+		query = query.Where("cooldown_until = ?", *expected.CooldownUntil)
+	}
+	result := query.Updates(updates)
+	if result.Error != nil || result.RowsAffected == 0 {
+		return false, mapError(result.Error)
+	}
+	r.notifyInvalidation(ctx, repository.InvalidationEvent{
+		Kind: repository.InvalidationAccountHealthChanged, Provider: expected.Provider, AccountID: expected.ID,
+		FailureCount: failures, CooldownUntil: until, HealthMarker: account.NormalizeHealthMarker(marker),
+	})
+	return true, nil
 }
 
 func (r *AccountRepository) ListReauthAccountIDsByLastError(ctx context.Context, provider account.Provider, lastError string) ([]uint64, error) {

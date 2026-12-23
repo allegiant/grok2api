@@ -357,7 +357,7 @@ Hysteria 与 TUIC 暂未支持。FlareSolverr 仅接受 HTTP/SOCKS 代理地址�
 qualityGuard:
   enabled: true
   model: "grok-4.6"
-  # 回复有正数推理用量、实际推理文本或达标的加密推理时，任何长度和速度都放行。
+  # 结合非空推理文本、摘要或达标的密文判断，单看正数推理用量不足以放行。
   # 已结束的流如果只有用量、没有可交付内容，会在允许重试时换账号。
   requestRetry:
     enabled: true
@@ -373,6 +373,10 @@ qualityGuard:
 ```
 
 `requestRetry` 在网关处理请求时生效，独立于 sidecar 的探测和隔离。开启 `enabled` 或 `autoDisable` 都会启用请求内质量检测，两项默认关闭。当正文达到 `minOutputTokens` 且缺少推理证据时，网关会在可安全重试的情况下换账号。尝试耗尽时，`onExhausted` 决定返回 `503 quality_degraded` 或交付暂存的有效内容。只有用量的空回复不能作为回退结果。
+
+**推理证据与正文速度**  纯文本流的密文默认至少需要 `max(256, reasoning_tokens × 4)` 字节。只有正数用量时，正文达到 `minOutputTokens` 或推理达到 80 个 token 会触发复核。低于门槛的非空密文也会触发复核。仅在完整结束、推理至少 80 个 token、正文估算或扣除推理后的输出达到 `minOutputTokens` 时才判断异常速度。首段到末段正文不足 2 秒，且只有密文证据，或有可见推理且推理占总输出至少 80%，会触发复核。持续输出满 2 秒且证据充分时可提前交付。后到的用量若使密文低于门槛，会安排复核，已交付的内容保持不变。
+
+**Build 账号复核**  命中上述规则的完整回复在交付前沿用安全重试策略。网关先将账号移出候选池，至少 1 分钟后由后台复核，即使开启 `autoDisable` 也不会仅凭这些信号停用。后台每分钟最多取 4 个到期账号，每个账号最多发两次独立的 `grok-4.7` 请求，消耗该账号额度。先核对随机算术题答案，再核对非空推理证据、唯一的 `add` 调用和两个参数。两次检查固定使用同一账号，不携带用户历史，也不执行工具。两项都通过才恢复。答错或工具校验失败按 `accountCooldown` 冷却，无法判定时通常 3 分钟后再试，已有上游限制优先。可查 `quality_verification_requested`、`thinking_verification` 和 `thinking_recovery_restored`。通过探测不能证明实际模型身份或任意用户任务的正确性。
 
 开启请求内质量检测后，原生 Responses 的各个有效推理档位都检查纯文本短回复和纯客户端工具调用。即使首段正文很早就到达，网关也会等待本次响应的推理证据或最终用量。如果上游明确报告零推理，输出达到 `lateTextMinOutputTokens` 且低于 `minOutputTokens`（默认 4–7 个 token），网关在允许重放时最多换一个账号。这条规则保留账号资格。再次命中时，`fail_closed` 返回 503，`fail_open` 允许交付短回复。用请求 ID 查询应用日志中的 `quality_short_response_delivered`，可以查看这类 200 响应的判定规则。
 

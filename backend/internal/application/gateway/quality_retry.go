@@ -106,6 +106,8 @@ type QualityStreamSignals struct {
 	EncryptedBytes        int
 	EncryptedFloor        int64
 	UsageReported         bool
+	HasTextTiming         bool // The scanner saw actual text, even if the measured span is zero.
+	MixedOutput           bool // Tool arguments, refusals and non-text payloads have different usage semantics.
 	VisibleFlushMS        int64
 	Terminal              bool
 	Completed             bool // Explicit successful protocol completion, unlike a cutoff or bare EOF.
@@ -250,6 +252,9 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 	if sig.Completed && sig.ToolCall && sig.VisibleTokens == 0 {
 		return QualityDeliver, "tool_call"
 	}
+	if verdict, rule := checkTextReasoning(sig, minOutput); rule != "" {
+		return verdict, rule
+	}
 	if sig.HasReasoningDelta {
 		return QualityDeliver, "reasoning_delta"
 	}
@@ -260,8 +265,8 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 	if sig.HasThinking && (hasOutput || sig.Terminal) {
 		return QualityDeliver, "encrypted_reasoning"
 	}
-	if hasOutput && sig.ReasoningTokens > 0 {
-		return QualityDeliver, "reported_reasoning"
+	if (sig.ToolCall || sig.OtherOutput || sig.MixedOutput) && hasOutput && sig.ReasoningTokens > 0 {
+		return QualityDeliver, "non_text_output"
 	}
 	if sig.VisibleTokens == 0 {
 		if sig.Terminal {

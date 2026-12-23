@@ -1153,7 +1153,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		accountID := credential.ID
 		body := &finalizingBody{ReadCloser: response.Body}
 		// A reasoned reply can deliver all visible text in a single chunk.
-		skipSpeedPenalty := input.ForcedEgressNodeID != 0 || observation.signals.HasThinking || observation.signals.ReasoningTokens > 0 ||
+		skipSpeedPenalty := input.ThinkingRecovery || input.ForcedEgressNodeID != 0 || observation.signals.HasThinking || observation.signals.ReasoningTokens > 0 ||
 			(observation.rule == qualityBufferLimitRule || observation.signals.Terminal || observation.signals.HoldExpired) && !observation.hasTextForPenalty()
 		var once sync.Once
 		finalize := func(usage Usage, responseID, errorCode string) {
@@ -1184,6 +1184,17 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					}); err != nil {
 						s.logger.Warn("stream_failure_health_write_failed", "account_id", credential.ID, "provider", credential.Provider, "error", err)
 					}
+				}
+				var initialQuality, finalQuality slog.Attr
+				if observation.rule != "" {
+					initialQuality = slog.Any("quality", observation)
+				}
+				if successful && observation.tail != nil {
+					final := observation.tail.finalObservation(holdCfg)
+					if final.rule != "" {
+						finalQuality = slog.Any("quality_final", final)
+					}
+					s.scheduleQualityVerification(ctx, input.RequestID, credential, final)
 				}
 				lease.Release()
 				now := time.Now().UTC()
@@ -1242,6 +1253,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					"output_tokens", usage.OutputTokens,
 					"usage_reported", usage.Reported,
 					"quality_hold_enabled", qualityHoldEnabled,
+					initialQuality, finalQuality,
 					"quality_attempts", qualityAccountAttempts,
 					"attempt_count", len(attempts),
 					"error_code", errorCode,
@@ -1738,7 +1750,10 @@ attemptLoop:
 		}
 		var heldObservation qualityObservation
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
-			s.selector.markSuccess(ctx, credential, lease.QuotaProbe)
+			// A 2xx probe header cannot establish that the account has recovered.
+			if !input.ThinkingRecovery {
+				s.selector.markSuccess(ctx, credential, lease.QuotaProbe)
+			}
 			if qualityHoldEnabled {
 				scan := qualityScanState{
 					protocol:               qualityProtocolForOperation(operation),
@@ -1849,7 +1864,9 @@ attemptLoop:
 				}
 				// Persist each penalty while the account is still leased, even on
 				// the last attempt or when a replacement never finishes.
-				if verdict == QualityWithhold && observation.penalizesAccount() {
+				if verdict == QualityWithhold && observation.needsVerification() {
+					s.scheduleQualityVerification(ctx, input.RequestID, credential, observation)
+				} else if verdict == QualityWithhold && observation.penalizesAccount() {
 					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
 				} else if verdict == QualityWithhold && observation.rule == "observation_timeout" {
 					s.pauseAfterObservationTimeout(ctx, input.RequestID, credential)

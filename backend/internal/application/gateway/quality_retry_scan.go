@@ -60,6 +60,7 @@ type qualityScanState struct {
 	otherOutput                     bool
 	toolCall                        bool
 	reasoningTokens                 int64
+	reportedZeroReasoning           bool
 	outputTokens                    int64
 	encryptedBytes                  int
 	minEncryptedBytes               int
@@ -76,6 +77,7 @@ type qualityScanState struct {
 
 type qualityObservation struct {
 	Usage
+	tail            *qualityTail
 	retryToolChoice bool
 	rule            string
 	minOutputTokens int64
@@ -93,7 +95,7 @@ func (o qualityObservation) hasTextForPenalty() bool {
 // penalizesAccount reports a finished reply that explicitly lacked reasoning.
 // An observation timeout has no usage report, so it rotates without a cooldown.
 func (o qualityObservation) penalizesAccount() bool {
-	return o.rule == qualityZeroReasoningToolRule || o.hasTextForPenalty()
+	return !o.needsVerification() && (o.rule == qualityZeroReasoningToolRule || o.hasTextForPenalty())
 }
 
 // isConfirmedContinuationFailure requires a completed protocol response with
@@ -121,6 +123,8 @@ func (o qualityObservation) LogValue() slog.Value {
 		slog.Bool("reasoning_started", o.signals.ReasoningStarted),
 		slog.Bool("reasoning_delta", o.signals.HasReasoningDelta),
 		slog.Bool("reasoning_snapshot", o.signals.HasReasoningSnapshot),
+		slog.Bool("text_timed", o.signals.HasTextTiming),
+		slog.Bool("mixed_output", o.signals.MixedOutput),
 		slog.Bool("usage_reported", o.signals.UsageReported),
 		slog.Int64("min_output_tokens", o.minOutputTokens),
 		slog.Int64("output_tokens", o.signals.OutputTokens),
@@ -143,6 +147,11 @@ func (o qualityObservation) LogValue() slog.Value {
 
 func (s *qualityScanState) classify(sig QualityStreamSignals, cfg QualityRetryRuntime) (QualityVerdict, qualityObservation) {
 	verdict, rule := classifyQualityHold(sig, cfg.MinOutputTokens, cfg.LateTextMinOutputTokens)
+	// An opt-in tool turn may be waiting on an actual invocation. Preserve
+	// the original handoff deadline once a real summary has already started.
+	if s.awaitToolChoice && sig.HoldExpired && !sig.Terminal && sig.HasReasoningDelta {
+		verdict, rule = QualityDeliver, "reasoning_delta"
+	}
 	// A completed response can spend every output token on private reasoning.
 	// Keep the normal empty-output retry and never penalize the account for it.
 	if rule == "encrypted_reasoning" && s.onlyEncryptedReasoning && sig.Completed &&
@@ -151,9 +160,8 @@ func (s *qualityScanState) classify(sig QualityStreamSignals, cfg QualityRetryRu
 		verdict, rule = QualityWithhold, qualityEmptyOutputRule
 	}
 	observation := qualityObservation{Usage: s.usage, rule: rule, minOutputTokens: cfg.MinOutputTokens, signals: sig}
-	// A reasoning delta is normally enough to start delivery. Only a client
-	// explicitly waiting for a function may delay that handoff until completion.
-	if s.awaitToolChoice && verdict == QualityDeliver && !sig.HoldExpired && !s.clientToolOutput &&
+	// Give an opted-in same-account tool retry priority over a text anomaly.
+	if s.awaitToolChoice && (verdict == QualityDeliver || observation.needsVerification()) && !sig.HoldExpired && !s.clientToolOutput &&
 		!s.nonTextOutput && !sig.OtherOutput && !sig.ToolCall {
 		if !sig.Terminal {
 			return QualityWait, observation
@@ -297,7 +305,7 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		BareToolFence:         s.fence.bare(),
 		LatePlainText:         checkPlainText && s.hasVisibleText && !s.firstVisibleAt.Before(s.textDeadline),
 		MatchesPreviousReply:  checkPlainText && s.replyMatch.matches(s.terminal),
-		ExplicitZeroReasoning: s.finalZeroReasoningOutput != nil,
+		ExplicitZeroReasoning: s.finalZeroReasoningOutput != nil || s.completed && s.reportedZeroReasoning && reasoningTokens == 0,
 		ReasoningExpected:     s.reasoningExpected && s.clientToolOutput && !s.nonTextOutput && (!s.completed || s.completedClientTool),
 		ReasoningEffort:       s.reasoningEffort,
 		ReasoningTokens:       reasoningTokens,
@@ -305,6 +313,8 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		EncryptedBytes:        s.encryptedBytes,
 		EncryptedFloor:        floor,
 		UsageReported:         s.usage.Reported,
+		HasTextTiming:         !s.firstVisibleAt.IsZero(),
+		MixedOutput:           s.nonTextOutput || s.clientToolOutput,
 		VisibleFlushMS:        flushMS,
 		Terminal:              s.terminal,
 		Completed:             s.completed,
@@ -403,7 +413,7 @@ func observeQualityChat(state *qualityScanState, payload []byte) {
 			CompletionTokens        int64 `json:"completion_tokens"`
 			TotalTokens             int64 `json:"total_tokens"`
 			CompletionTokensDetails struct {
-				ReasoningTokens int64 `json:"reasoning_tokens"`
+				ReasoningTokens *int64 `json:"reasoning_tokens"`
 			} `json:"completion_tokens_details"`
 		} `json:"usage"`
 	}
@@ -421,7 +431,10 @@ func observeQualityChat(state *qualityScanState, payload []byte) {
 		state.usage.Reported = true
 		state.usage.InputTokens = event.Usage.PromptTokens
 		state.usage.OutputTokens = event.Usage.CompletionTokens
-		state.usage.ReasoningTokens = event.Usage.CompletionTokensDetails.ReasoningTokens
+		if count := event.Usage.CompletionTokensDetails.ReasoningTokens; count != nil {
+			state.usage.ReasoningTokens = *count
+			state.reportedZeroReasoning = *count == 0
+		}
 		state.usage.TotalTokens = event.Usage.TotalTokens
 		state.usage.ResponseModel = event.Model
 		state.outputTokens = event.Usage.CompletionTokens
@@ -436,6 +449,7 @@ func observeQualityChat(state *qualityScanState, payload []byte) {
 			noteVisibleContent(state, delta.Content)
 		}
 		if delta.Refusal != "" {
+			state.nonTextOutput = true
 			noteVisibleContent(state, delta.Refusal)
 		}
 		if strings.TrimSpace(delta.Audio.Data) != "" || strings.TrimSpace(delta.Audio.Transcript) != "" {
@@ -620,8 +634,7 @@ func (state *qualityScanState) observeResponsesUsage(u *qualityResponsesUsage, c
 		}
 	}
 	state.usage.ReasoningTokens = state.reasoningTokens
-	if u.NumServerSideToolsUsed > 0 || u.NumSourcesUsed > 0 || u.OutputTokensDetails.AudioTokens > 0 ||
-		(state.reasoningTokens > 0 && !state.awaitToolChoice) {
+	if u.NumServerSideToolsUsed > 0 || u.NumSourcesUsed > 0 || u.OutputTokensDetails.AudioTokens > 0 {
 		state.nonTextOutput = true
 	}
 	if completed && hasZero && state.reasoningTokens == 0 {
@@ -860,7 +873,7 @@ func observeQualityAnthropic(state *qualityScanState, payload []byte) {
 		Usage *struct {
 			OutputTokens        int64 `json:"output_tokens"`
 			OutputTokensDetails struct {
-				ThinkingTokens int64 `json:"thinking_tokens"`
+				ThinkingTokens *int64 `json:"thinking_tokens"`
 			} `json:"output_tokens_details"`
 		} `json:"usage"`
 	}
@@ -920,7 +933,10 @@ func observeQualityAnthropic(state *qualityScanState, payload []byte) {
 	if event.Usage != nil {
 		state.usage.Reported = true
 		state.usage.OutputTokens = event.Usage.OutputTokens
-		state.usage.ReasoningTokens = event.Usage.OutputTokensDetails.ThinkingTokens
+		if count := event.Usage.OutputTokensDetails.ThinkingTokens; count != nil {
+			state.usage.ReasoningTokens = *count
+			state.reportedZeroReasoning = *count == 0
+		}
 		state.outputTokens = event.Usage.OutputTokens
 		state.reasoningTokens = max(state.reasoningTokens, state.usage.ReasoningTokens)
 	}
@@ -1041,6 +1057,13 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 		sig := state.signals()
 		verdict, observation := state.classify(sig, cfg)
 		if verdict != QualityWait {
+			// Reuse the scanner after handoff. In particular, an early 256-byte
+			// ciphertext may fall below the floor when final usage arrives.
+			if verdict == QualityDeliver && !sig.Terminal && observation.rule == "encrypted_reasoning" &&
+				!sig.ToolCall && !sig.MixedOutput && !sig.OtherOutput {
+				observation.tail = &qualityTail{ReadCloser: pump, state: &state}
+				return newPrefixReplay(&held, observation.tail), verdict, observation, state.responseID, nil
+			}
 			return newPrefixReplay(&held, pump), verdict, observation, state.responseID, nil
 		}
 		if !shouldSwitchText(sig) {
