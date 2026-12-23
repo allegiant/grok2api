@@ -13,6 +13,11 @@ import (
 )
 
 const revisionReceipt = "第一版已接收。收到修订，请基于原计划将 D 的耗时从 11 改为 5，其余任务耗时和全部依赖关系保持不变。按修订后的计划重新计算，调用 record_finish 提交第二版五个整数。"
+
+func rejectedSubmissionHistory() string {
+	return strings.Replace(revisionHistory, revisionReceipt, "上一版结果错误。请重新计算，调用 record_finish 重新提交。", 1)
+}
+
 const revisionHistory = `{"model":"grok-4.7","stream":true,"store":false,"reasoning":{"effort":"xhigh","summary":"detailed"},"tool_choice":"auto",
 "tools":[{"type":"function","name":"read_plan"},{"type":"function","name":"record_finish"}],
 "input":[{"role":"user","content":"calculate the schedule"},
@@ -49,7 +54,11 @@ func TestToolRevisionRetry(t *testing.T) {
 			f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, MaxAttempts: 3, AutoDisable: true, RetryBudget: 45 * time.Second})
 			var logs strings.Builder
 			f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
-			r, err := f.service.CreateResponse(t.Context(), Input{RequestID: "revision", PublicModel: "grok-4.7", ClientKey: f.key, Streaming: true, PromptCacheKey: "session", Body: []byte(revisionHistory)})
+			history := revisionHistory
+			if tc.rule == qualityRepeatedSubmissionRule {
+				history = rejectedSubmissionHistory()
+			}
+			r, err := f.service.CreateResponse(t.Context(), Input{RequestID: "revision", PublicModel: "grok-4.7", ClientKey: f.key, Streaming: true, PromptCacheKey: "session", Body: []byte(history)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,7 +109,7 @@ func TestToolRevisionExhaustion(t *testing.T) {
 			bad := revisionResponse(repeatedSubmission, 2339, 2367)
 			f := newQualityAttemptFixture(t, []scriptedBuildResponse{bad, bad, bad}[:tc.accounts]...)
 			f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, MaxAttempts: 5, OnExhausted: qualityRetryFailOpen, RetryBudget: tc.budget})
-			r, err := f.service.CreateResponse(t.Context(), Input{RequestID: "exhaust", PublicModel: "grok-4.7", ClientKey: f.key, Streaming: true, Body: []byte(revisionHistory)})
+			r, err := f.service.CreateResponse(t.Context(), Input{RequestID: "exhaust", PublicModel: "grok-4.7", ClientKey: f.key, Streaming: true, Body: []byte(rejectedSubmissionHistory())})
 			if r != nil {
 				defer r.Body.Close()
 			}
@@ -126,6 +135,7 @@ func TestToolRevisionScope(t *testing.T) {
 		{"ordinary read", receipt("The file changed. Recalculate and call record_finish to read its current state."), false},
 		{"poll", receipt("Updated. Recalculate and resubmit later. Poll using call record_finish."), false},
 		{"retry", receipt(revisionReceipt + "请原样重试。"), false},
+		{"conditional rejection", receipt("If the previous answer was wrong, recalculate and call record_finish to submit."), false},
 		{"new user", replace(`}]}`, `},{"role":"user","content":"retry"}]}`), false},
 		{"hosted", replace(`"tools":[`, `"tools":[{"type":"web_search"},`), false},
 		{"stored", replace(`"store":false`, `"store":true`), false},
@@ -156,7 +166,7 @@ func TestToolRevisionStream(t *testing.T) {
 	const args = `data: {"type":"response.function_call_arguments.done","item_id":"i","arguments":"{}"}`
 	const delta = `data: {"type":"response.function_call_arguments.delta","item_id":"i","delta":"{"}`
 	cfg := normalizeQualityRetry(QualityRetryRuntime{})
-	rev := inspectQualityRequest([]byte(revisionHistory), 8).revision
+	rev := inspectQualityRequest([]byte(rejectedSubmissionHistory()), 8).revision
 	if rev == nil {
 		t.Fatal("missing revision")
 	}
@@ -236,5 +246,120 @@ func TestToolRevisionPreciseArguments(t *testing.T) {
 		if matched := rev.match([]qualityResponsesOutputItem{item}) != ""; matched != (n == "9007199254740993") {
 			t.Fatalf("incorrect match for %s", n)
 		}
+	}
+}
+
+func TestExplicitToolRetryDelivery(t *testing.T) {
+	for _, receipt := range []string{
+		"工具传输失败，计划内容没有变化。请原样重试，调用 record_finish，和上次提交相同的五个参数。",
+		"此前提交未送达。请原样重试，调用 record_finish 重新提交结果。",
+		"Delivery failed. Call record_finish again with exactly the same arguments.",
+	} {
+		f := newQualityAttemptFixture(t, revisionResponse(repeatedSubmission, 0, 28), revisionResponse(correctedSubmission, 20, 48))
+		f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, MaxAttempts: 2, AutoDisable: true})
+		var logs strings.Builder
+		f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
+		body := strings.Replace(revisionHistory, revisionReceipt, receipt, 1)
+		r, err := f.service.CreateResponse(t.Context(), Input{RequestID: "exact-retry", PublicModel: "grok-4.7", ClientKey: f.key, Streaming: true, Body: []byte(body)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(r.Body)
+		r.Finalize(Usage{Reported: true, OutputTokens: 28}, "", "")
+		r.Body.Close()
+		ids := f.adapter.Attempts()
+		if err != nil || len(ids) != 1 || string(data) != revisionResponse(repeatedSubmission, 0, 28).body {
+			t.Fatalf("expected unmodified resubmission with one model attempt, got %v, err %v", ids, err)
+		}
+		a, err := f.accounts.Get(t.Context(), ids[0])
+		if err != nil || !a.Enabled || a.LastError != "" || a.CooldownUntil != nil || !strings.Contains(logs.String(), "requested_tool_resubmission") {
+			t.Fatalf("unexpected health change or missing retry diagnosis, err=%v", err)
+		}
+	}
+}
+
+func TestRevisionDoesNotImplyChangedAnswer(t *testing.T) {
+	// C ends sooner, but D still determines F's start. All five answers remain correct.
+	receipt := strings.Replace(revisionReceipt, "D 的耗时从 11", "C 的耗时从 6", 1)
+	f := newQualityAttemptFixture(t, revisionResponse(repeatedSubmission, 2339, 2367))
+	f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, MaxAttempts: 1})
+	var logs strings.Builder
+	f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
+	r, err := f.service.CreateResponse(t.Context(), Input{RequestID: "unchanged", PublicModel: "grok-4.7", ClientKey: f.key, Streaming: true, Body: []byte(strings.Replace(revisionHistory, revisionReceipt, receipt, 1))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(r.Body)
+	r.Finalize(Usage{Reported: true, ReasoningTokens: 2339, OutputTokens: 2367}, "", "")
+	r.Body.Close()
+	if err != nil || string(data) != revisionResponse(repeatedSubmission, 2339, 2367).body || !strings.Contains(logs.String(), "unchanged_tool_submission") {
+		t.Fatalf("expected unchanged submission without retry, err %v", err)
+	}
+}
+
+func TestExplicitToolRetryBoundaries(t *testing.T) {
+	const retry = "传输失败。请原样重试，调用 record_finish。"
+	const item = `data: {"type":"response.output_item.done","item":` + repeatedSubmission + `}`
+	const usageOnly = `data: {"type":"response.completed","response":{"usage":{"output_tokens":28,"output_tokens_details":{"reasoning_tokens":0}}}}`
+	zero := func(call string) string { return revisionResponse(call, 0, 28).body }
+	same := zero(repeatedSubmission)
+	for _, tc := range []struct {
+		name, receipt, wire string
+	}{
+		{"unrequested duplicate", "保存成功", same},
+		{"failure only", "传输失败。调用 record_finish。", same},
+		{"no failure", "请原样重试，调用 record_finish。", same},
+		{"negative", "传输失败。不要原样重试，调用 record_finish。", same},
+		{"conditional", "如果传输失败，请原样重试，调用 record_finish。", same},
+		{"conflicting revision", retry + "收到修订，改为新版。", same},
+		{"other tool", strings.Replace(retry, "record_finish", "save", 1), same},
+		{"two targets", retry + "调用 read_plan。", same},
+		{"malformed arguments", retry, zero(`{"type":"function_call","name":"record_finish","call_id":"c","arguments":"{"}`)},
+		{"changed parameter", retry, zero(strings.Replace(repeatedSubmission, ":29", ":30", 1))},
+		{"same call ID", retry, zero(strings.Replace(repeatedSubmission, `"copy"`, `"b"`, 1))},
+		{"other function", retry, zero(strings.Replace(repeatedSubmission, "record_finish", "other", 1))},
+		{"parallel reply", retry, zero(repeatedSubmission + "," + correctedSubmission)},
+		{"inconsistent item", retry, sse(strings.Replace(item, ":29", ":30", 1)) + same},
+		{"usage only", retry, sse(item, usageOnly)},
+		{"mixed reply", retry, sse(`data: {"type":"response.output_text.delta","delta":"ok"}`) + same},
+		{"previous answer not rejected", revisionReceipt, same},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := inspectQualityRequest([]byte(strings.Replace(revisionHistory, revisionReceipt, tc.receipt, 1)), 8)
+			state := qualityScanState{protocol: qualityProtocolResponses, reasoningExpected: true, revision: toolRevisionScan{request: req.revision}}
+			ObserveQualityChunk(&state, []byte(tc.wire))
+			verdict, o := state.classify(state.signals(), normalizeQualityRetry(QualityRetryRuntime{}))
+			if verdict != QualityWithhold || o.rule != qualityZeroReasoningToolRule || !o.penalizesAccount() {
+				t.Fatalf("lost ordinary zero reasoning check: %s %s", verdict, o.rule)
+			}
+		})
+	}
+}
+
+func TestToolRevisionPriorOutputEvidence(t *testing.T) {
+	for _, tc := range []struct{ name, receipt, rule string }{
+		{"inputs changed", revisionReceipt, qualityUnchangedSubmissionRule},
+		{"English revision", "The input changed. Recalculate and resubmit. Call record_finish.", qualityUnchangedSubmissionRule},
+		{"old values rejected", "The previous answer was wrong. Recompute and call record_finish to submit.", qualityRepeatedSubmissionRule},
+		{"new values required", "参数必须不同，请重新提交，调用 record_finish。", qualityRepeatedSubmissionRule},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := inspectQualityRequest([]byte(strings.Replace(revisionHistory, revisionReceipt, tc.receipt, 1)), 8)
+			state := qualityScanState{protocol: qualityProtocolResponses, reasoningExpected: true, revision: toolRevisionScan{request: req.revision}}
+			cfg := normalizeQualityRetry(QualityRetryRuntime{})
+			ObserveQualityChunk(&state, []byte(sse(
+				`data: {"type":"response.reasoning_summary_text.delta","delta":"Checking"}`,
+				`data: {"type":"response.function_call_arguments.delta","item_id":"i","delta":"{"}`,
+			)))
+			mustBlock := tc.rule == qualityRepeatedSubmissionRule
+			if v, _ := state.classify(state.signals(), cfg); (v == QualityWait) != mustBlock {
+				t.Fatalf("unexpected hold %v", v)
+			}
+			ObserveQualityChunk(&state, []byte(revisionResponse(repeatedSubmission, 2339, 2367).body))
+			v, o := state.classify(state.signals(), cfg)
+			if (v == QualityWithhold) != mustBlock || o.rule != tc.rule || o.needsVerification() || o.penalizesAccount() {
+				t.Fatalf("unexpected decision %v %s", v, o.rule)
+			}
+		})
 	}
 }

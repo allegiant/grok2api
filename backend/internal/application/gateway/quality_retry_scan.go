@@ -148,21 +148,16 @@ func (o qualityObservation) LogValue() slog.Value {
 
 func (s *qualityScanState) classify(sig QualityStreamSignals, cfg QualityRetryRuntime) (QualityVerdict, qualityObservation) {
 	verdict, rule := classifyQualityHold(sig, cfg.MinOutputTokens, cfg.LateTextMinOutputTokens)
-	// A reasoning item can arrive before the arguments, even after the hold
-	// timer. Keep this one kind of pending turn private until we can compare
-	// the complete call. Preserve stronger zero-reasoning and timeout rules.
-	if s.revision.request != nil && s.reasoningExpected && !s.nonTextOutput && !sig.OtherOutput && sig.VisibleTokens == 0 {
-		if !sig.Terminal && verdict == QualityDeliver {
+	// Only an explicitly rejected answer warrants delaying genuine reasoning
+	// to check the final call. Diagnostic matches must not delay handoff.
+	checkTool := s.revision.request != nil && s.reasoningExpected && !s.nonTextOutput && !sig.OtherOutput && sig.VisibleTokens == 0
+	if checkTool && !sig.Terminal && s.revision.request.onRepeat == qualityRepeatedSubmissionRule {
+		if verdict == QualityDeliver {
 			verdict, rule = QualityWait, ""
 		}
-		if rule == "tool_call" && sig.ReasoningExpected && (s.revision.rule == qualityRepeatedSubmissionRule ||
-			s.revision.rule == qualityRepeatedLookupRule && sig.ExplicitZeroReasoning && !sig.HasThinking && sig.ReasoningTokens == 0) {
-			verdict, rule = QualityWithhold, s.revision.rule
-		}
-	}
-	// An opt-in tool turn may be waiting on an actual invocation. Preserve
-	// the original handoff deadline once a real summary has already started.
-	if s.awaitToolChoice && s.revision.request == nil && sig.HoldExpired && !sig.Terminal && sig.HasReasoningDelta {
+	} else if checkTool && sig.Completed && sig.ReasoningExpected && sig.ToolCall {
+		verdict, rule = s.revision.classify(sig, verdict, rule)
+	} else if s.awaitToolChoice && sig.HoldExpired && !sig.Terminal && sig.HasReasoningDelta {
 		verdict, rule = QualityDeliver, "reasoning_delta"
 	}
 	// A completed response can spend every output token on private reasoning.
