@@ -204,6 +204,8 @@ qualityGuard:
     # minute, even with autoDisable. Restoration requires a correct arithmetic
     # answer and one verified tool call on the same account (up to two requests).
     # No user history is included and no tool is executed.
+    # Console accounts become eligible again when their cooldown expires.
+    # Disabled accounts stay disabled and other limits still apply.
     # Context compaction and forced egress probes remain exempt.
     autoDisable: false
     # A Grok Build HTTP/2 stream reset with PROTOCOL_ERROR from the peer

@@ -179,11 +179,58 @@ func TestThinkingRecoveryKeepsExpiredStrikeOutOfUserTraffic(t *testing.T) {
 	if _, err := selector.Acquire(context.Background(), account.ProviderBuild, 0, "model-a", "", "", nil, false); err == nil {
 		t.Fatal("expired missing-thinking account returned to user traffic")
 	}
+	if _, err := selector.AcquirePinned(t.Context(), account.ProviderBuild, 1, 0, "model-a", "", true); !isSelectionUnavailable(err, SelectionCooling) {
+		t.Fatalf("pinned Build account bypassed recovery: %v", err)
+	}
 	recovered, err := selector.AcquirePinnedForThinkingRecovery(context.Background(), account.ProviderBuild, 1, 0, "model-a", "", clientkeydomain.AccountScope{})
 	if err != nil {
 		t.Fatalf("reasoning probe could not acquire the cooled account: %v", err)
 	}
 	recovered.Release()
+}
+
+func TestConsoleThinkingCooldownExpiresWithoutBuildProbe(t *testing.T) {
+	for _, pinned := range []bool{false, true} {
+		name := "normal"
+		if pinned {
+			name = "pinned"
+		}
+		t.Run(name, func(t *testing.T) {
+			repo := newLayeredRepositoryFixture()
+			repo.bases[0].Credential.Provider = account.ProviderConsole
+			s := NewSelector(repo, memory.NewConcurrencyLimiter(), memory.NewStickyStore(), nil, time.Hour, time.Second, time.Minute)
+			s.SetThinkingRecovery(true)
+			acquire := func() (*accountLease, error) {
+				if pinned {
+					return s.AcquirePinnedForKey(t.Context(), account.ProviderConsole, 1, 0, "model-a", "", true, clientkeydomain.AccountScope{})
+				}
+				return s.Acquire(t.Context(), account.ProviderConsole, 0, "model-a", "", "", nil, false)
+			}
+			setCooldown := func(until time.Time) {
+				s.ApplyInvalidation(repository.InvalidationEvent{
+					Kind: repository.InvalidationAccountHealthChanged, Provider: account.ProviderConsole, AccountID: 1,
+					CooldownUntil: &until, HealthMarker: account.LastErrorMissingThinking, PublishedAt: time.Now().UTC(),
+				})
+			}
+			setCooldown(time.Now().UTC().Add(time.Hour))
+			if lease, err := acquire(); lease != nil || !isSelectionUnavailable(err, SelectionCooling) {
+				t.Fatalf("active Console cooldown was bypassed: %v", err)
+			}
+			if _, err := s.AcquirePinnedForThinkingRecovery(t.Context(), account.ProviderConsole, 1, 0, "model-a", "", clientkeydomain.AccountScope{}); !isSelectionUnavailable(err, SelectionPinnedUnavailable) {
+				t.Fatalf("Build recovery selected a Console account: %v", err)
+			}
+			setCooldown(time.Now().UTC().Add(-time.Second))
+			lease, err := acquire()
+			if err != nil {
+				t.Fatalf("expired Console cooldown still blocked: %v", err)
+			}
+			defer lease.Release()
+			s.markSuccess(t.Context(), lease.Credential, lease.QuotaProbe)
+			if len(repo.healthUpdates) != 1 || repo.healthUpdates[0].HealthMarker != "" || repo.healthUpdates[0].CooldownUntil != nil {
+				t.Fatalf("successful Console request retained the expired strike: %+v", repo.healthUpdates)
+			}
+		})
+	}
 }
 
 func TestSelectorLayeredCacheReusesBaseAcrossModels(t *testing.T) {

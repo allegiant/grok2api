@@ -583,9 +583,7 @@ func (s *Selector) acquire(ctx context.Context, provider account.Provider, model
 			earliestRetry = earlierFuture(earliestRetry, *value.CooldownUntil, now)
 			continue
 		}
-		// A missing-thinking strike stays out of user traffic after its cooldown.
-		// Only the reasoning probe may acquire it, and only after that cooldown.
-		if s.thinkingRecoveryEnabled() && isMissingThinkingStrike(value.LastError) {
+		if s.thinkingRecoveryEnabled() && hasActiveThinkingStrike(&value, now) {
 			coolingCandidates++
 			continue
 		}
@@ -859,9 +857,12 @@ func (s *Selector) AcquirePinnedForQualityProbe(ctx context.Context, provider ac
 	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, true, true, false, scope)
 }
 
-// AcquirePinnedForThinkingRecovery checks one cooled missing-thinking account.
+// AcquirePinnedForThinkingRecovery checks one cooled Build account.
 // It bypasses that strike and its cooldown. User traffic uses the normal path.
 func (s *Selector) AcquirePinnedForThinkingRecovery(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, scope clientkeydomain.AccountScope) (*accountLease, error) {
+	if provider != account.ProviderBuild {
+		return nil, pinnedUnavailableError(accountID, "")
+	}
 	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, true, false, true, scope)
 }
 
@@ -892,7 +893,7 @@ func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider,
 		if !value.Enabled || value.AuthStatus != account.AuthStatusActive {
 			return nil, pinnedUnavailableError(accountID, value.Name)
 		}
-		if s.thinkingRecoveryEnabled() && isMissingThinkingStrike(value.LastError) && !allowThinkingRecovery {
+		if s.thinkingRecoveryEnabled() && !allowThinkingRecovery && hasActiveThinkingStrike(&value, now) {
 			return nil, &SelectionUnavailableError{Reason: SelectionCooling, AccountID: accountID, AccountName: value.Name}
 		}
 		if inference {
@@ -1049,8 +1050,15 @@ func isMissingThinkingStrike(lastError string) bool {
 	return lastError == lastErrorMissingThinking || lastError == lastErrorMissingThinkingDisabled
 }
 
-// SetThinkingRecovery keeps cooled missing-thinking accounts out of user traffic
-// until a reasoning probe clears them. Disabled leaves cooldown expiry unchanged.
+// Console does not participate in Build recovery. Its marker expires with the
+// original cooldown, including when the timer was cleared by an administrator.
+func hasActiveThinkingStrike(c *account.Credential, now time.Time) bool {
+	return isMissingThinkingStrike(c.LastError) &&
+		(c.Provider != account.ProviderConsole || c.CooldownUntil != nil && now.Before(*c.CooldownUntil))
+}
+
+// SetThinkingRecovery keeps Build accounts out of user traffic until a probe
+// clears their strike. Console follows the ordinary cooldown deadline.
 func (s *Selector) SetThinkingRecovery(enabled bool) {
 	if s == nil {
 		return
@@ -1072,7 +1080,7 @@ const (
 
 func (s *Selector) markSuccess(ctx context.Context, credential account.Credential, quotaProbe bool) {
 	now := time.Now().UTC()
-	keepThinkingStrike := isMissingThinkingStrike(credential.LastError)
+	keepThinkingStrike := hasActiveThinkingStrike(&credential, now)
 	healthChanged := credential.FailureCount > 0 || credential.CooldownUntil != nil || credential.LastError != ""
 	touchLastUsed := healthChanged
 	s.selectionMu.Lock()
@@ -1335,7 +1343,7 @@ func (s *Selector) MarkFailure(ctx context.Context, credential account.Credentia
 // pauseAfterObservationTimeout keeps an unfinished reply out of the next draw.
 // It does not record a missing-thinking strike or change the failure count.
 func (s *Selector) pauseAfterObservationTimeout(ctx context.Context, credential account.Credential, pause time.Duration) error {
-	if isMissingThinkingStrike(credential.LastError) || pause <= 0 {
+	if hasActiveThinkingStrike(&credential, time.Now()) || pause <= 0 {
 		return nil
 	}
 	return s.pauseAccount(ctx, credential, pause, "observation_timeout")
@@ -1404,10 +1412,11 @@ func (s *Selector) markFailure(ctx context.Context, credential account.Credentia
 			cooldown = retryAfter
 		}
 	}
-	until := time.Now().UTC().Add(cooldown)
+	now := time.Now().UTC()
+	until := now.Add(cooldown)
 	lastError := fmt.Sprintf("upstream status %d", status)
 	healthMarker := ""
-	if isMissingThinkingStrike(credential.LastError) {
+	if hasActiveThinkingStrike(&credential, now) {
 		lastError = lastErrorMissingThinking
 		healthMarker = lastErrorMissingThinking
 	}

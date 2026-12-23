@@ -378,6 +378,8 @@ qualityGuard:
 
 **Build 账号复核**  命中上述规则的完整回复在交付前沿用安全重试策略。网关先将账号移出候选池，至少 1 分钟后由后台复核，即使开启 `autoDisable` 也不会仅凭这些信号停用。后台每分钟最多取 4 个到期账号，每个账号最多发两次独立的 `grok-4.7` 请求，消耗该账号额度。先核对随机算术题答案，再核对非空推理证据、唯一的 `add` 调用和两个参数。两次检查固定使用同一账号，不携带用户历史，也不执行工具。两项都通过才恢复。答错或工具校验失败按 `accountCooldown` 冷却，无法判定时通常 3 分钟后再试，已有上游限制优先。可查 `quality_verification_requested`、`thinking_verification` 和 `thinking_recovery_restored`。通过探测不能证明实际模型身份或任意用户任务的正确性。
 
+**Console 账号冷却**  标记为缺少推理的 Console 账号按原冷却时间到期，届时可重新参与普通选号和绑定原账号的续接，不进入 Build 复核队列。下一次请求成功后清除过期标记。已停用的账号仍保持停用，认证、额度和模型限制继续生效。
+
 开启请求内质量检测后，原生 Responses 的各个有效推理档位都检查纯文本短回复和纯客户端工具调用。即使首段正文很早就到达，网关也会等待本次响应的推理证据或最终用量。如果上游明确报告零推理，输出达到 `lateTextMinOutputTokens` 且低于 `minOutputTokens`（默认 4–7 个 token），网关在允许重放时最多换一个账号。这条规则保留账号资格。再次命中时，`fail_closed` 返回 503，`fail_open` 允许交付短回复。用请求 ID 查询应用日志中的 `quality_short_response_delivered`，可以查看这类 200 响应的判定规则。
 
 Build 工具续接中，每个因明确零推理而被拦截的账号都会在下一次转发前立即按 `accountCooldown` 冷却，包括最后一次失败的账号。开启 `autoDisable` 时会直接停用。后续账号成功或请求中断都不会撤销已生效的处理。默认情况下，三个不同账号确认失败后停止本次续接，尝试预算更小时提前停止。可用 `quality_continuation_failure` 查看累计失败账号数，用 `quality_degraded_cooldown` 核对冷却时长。
