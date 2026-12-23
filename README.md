@@ -413,6 +413,10 @@ For native Build Responses streams, correlate `responses_output_shape` with `qua
 
 For Build tool continuations, each account whose reply is withheld for confirmed zero reasoning enters `accountCooldown` immediately, before any retry. This also applies to the last failed attempt. With `autoDisable` enabled, the gateway disables the account instead. A later success or cancellation leaves the penalty in place. By default the gateway stops after three distinct accounts fail or the attempt budget runs out, whichever comes first. Check `quality_continuation_failure` for the count and `quality_degraded_cooldown` for the duration.
 
+**Repeated tool results**  With request quality checks enabled, a replayable streaming Build Responses turn ending in a tool result can be paused for three minutes. This requires an explicit session, zero reasoning or an observation timeout on at least two distinct accounts in one request, and a final rejection for either reason. The client receives `503 quality_degraded` and `Retry-After`. Repeated submissions during the pause consume no accounts and leave the original deadline unchanged. Account penalties remain independent.
+
+The gateway keeps up to 2,048 entries per process, scoped to the client key, upstream model, session and full JSON body. Changing request IDs has no effect. Updated tool results, new input and new sessions can proceed immediately. Look for `quality_continuation_pause_started` on rejection and `quality_continuation_paused` on local refusal. Entries expire on restart and are local to each replica.
+
 `tool_checks` compares upstream function calls with the declarations sent to Build before compatibility conversion. The new fields omit tool names, arguments, call IDs, and results.
 
 - Within a request, matching nonzero `batch_group` values identify equal ordered batches of function names and JSON arguments. Comparison ignores call IDs, formatting, and object key order but preserves number spelling. A zero or missing group means no comparison. `repeated_history_calls` counts calls that already have a result in the request history.

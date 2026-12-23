@@ -205,6 +205,7 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(profile_id, quality_guard.QUALITY_MARKER_PROFILE_ID)
             self.assertEqual(profile.get("expected_text"), "QUALITY_OK")
             self.assertIn("16 numbered", profile.get("prompt", ""))
+            self.assertEqual(profile["prompt"].splitlines()[-1], profile["expected_text"])
             self.assertEqual(profile.get("max_output_tokens"), 768)
             self.assertEqual(profile.get("min_output_tokens"), 64)
             self.assertEqual(profile.get("min_reasoning_tokens"), 8)

@@ -51,8 +51,9 @@ THINKING_GUARD_MIN_OUTPUT_TOKENS = 64
 DEFAULT_PROBE_MIN_OUTPUT_TOKENS = 32
 QUALITY_MARKER_PROMPT = (
     "Write exactly 16 numbered lines about reliable distributed systems. "
-    "Each line must be one complete English sentence, with no markdown heading. "
-    "The final line must end with the exact marker QUALITY_OK."
+    "Each numbered line must be one complete English sentence, with no markdown heading. "
+    "After line 16, put the following marker alone on a separate, unnumbered final line.\n"
+    "QUALITY_OK"
 )
 LEASE_PAGE_SIZE = 1000
 LEASE_SCAN_MAX_PAGES = 1000

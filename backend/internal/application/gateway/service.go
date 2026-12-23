@@ -34,6 +34,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
 	neterrorpkg "github.com/chenyme/grok2api/backend/internal/pkg/neterror"
 	"github.com/chenyme/grok2api/backend/internal/pkg/requestmeta"
+	"github.com/chenyme/grok2api/backend/internal/pkg/resultcache"
 	"github.com/chenyme/grok2api/backend/internal/repository"
 )
 
@@ -241,6 +242,7 @@ type Service struct {
 	modelSyncing                map[uint64]struct{}
 	markBuildChatDeniedAsReauth atomic.Bool
 	qualityRetry                atomic.Pointer[QualityRetryRuntime]
+	continuationPauses          *resultcache.Cache[continuationKey, time.Time]
 	thinkingRecoveryKey         atomic.Uint64
 }
 
@@ -280,7 +282,8 @@ func NewService(models routeResolver, audits auditRecorder, accounts *accountapp
 		models: models, audits: audits, accounts: accounts, clientKeys: clientKeys, providers: providers,
 		selector: selector, responses: responses, logger: slog.Default(),
 		rateLimits: make(map[string]teamModelRateLimit), rateLimitTeams: make(map[uint64]teamRateLimitObservation),
-		modelSyncing: make(map[uint64]struct{}),
+		modelSyncing:       make(map[uint64]struct{}),
+		continuationPauses: resultcache.New[continuationKey, time.Time](2048, continuationPauseTTL),
 	}
 	service.UpdateMaxAttempts(maxAttempts)
 	return service
@@ -1042,6 +1045,15 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	pricingModel := s.providers.PricingModel(route.Provider, route.UpstreamModel)
 	if err := s.checkLedgerReady(); err != nil {
 		return nil, err
+	}
+	var turn *continuationAttempt
+	if qualityHoldEnabled && qualityCrossAccountReplay && qualityInput.afterToolResult &&
+		operation == audit.OperationResponses && route.Provider == accountdomain.ProviderBuild &&
+		input.ForcedAccountID == 0 && !input.ThinkingRecovery {
+		turn, err = s.beginContinuation(ctx, auditBase, startedAt, reasoningReplayKey, input.Body)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if reservation, priced := audit.EstimateOfficialTextReservation(pricingModel, input.Body); priced {
 		if _, err := s.clientKeys.ReserveBilling(ctx, input.ClientKey, eventID, reservation.CostInUSDTicks, s.textBillingReservationTTL()); err != nil {
@@ -1862,6 +1874,9 @@ attemptLoop:
 					lastFailure = &UpstreamFailure{
 						HTTPStatus: http.StatusServiceUnavailable, Code: ErrorQualityDegraded,
 						PublicMessage: message, AccountID: credential.ID, AccountName: credential.Name, Cause: errQualityDegraded,
+					}
+					if ctx.Err() == nil {
+						s.noteContinuationFailure(turn, credential.ID, observation, commit.Action, lastFailure, input.RequestID)
 					}
 					if !deferFailOpenAudit {
 						s.recordQualityDegraded(ctx, auditBase, credential, observation.Usage, startedAt, egressTrace, route.Provider)

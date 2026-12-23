@@ -378,6 +378,10 @@ qualityGuard:
 
 Build 工具续接中，每个因明确零推理而被拦截的账号都会在下一次转发前立即按 `accountCooldown` 冷却，包括最后一次失败的账号。开启 `autoDisable` 时会直接停用。后续账号成功或请求中断都不会撤销已生效的处理。默认情况下，三个不同账号确认失败后停止本次续接，尝试预算更小时提前停止。可用 `quality_continuation_failure` 查看累计失败账号数，用 `quality_degraded_cooldown` 核对冷却时长。
 
+**限制相同工具结果的重复提交**  启用请求内质量检测时，若同一次 Build 流式 Responses 工具续接中至少两个不同账号被判定为零推理或观察超时，且最终因此拒绝交付，网关会暂停相同请求 3 分钟。仅适用于有明确会话、允许跨账号重试且末尾为工具结果的请求。客户端收到 `503 quality_degraded` 和 `Retry-After`。重复提交不会延长暂停，也不会使用其他账号。观察超时仍沿用原有账号短暂暂停规则。
+
+每个进程最多保存 2,048 条记录，按客户端密钥、上游模型、会话和完整 JSON 正文区分。更换请求 ID 不影响判定。提交新工具结果、修改输入或开启新会话即可继续。日志 `quality_continuation_pause_started` 对应首次暂停，`quality_continuation_paused` 对应本地拦截。多实例之间不共享记录，重启后清空。
+
 排查 Build 原生 Responses 流式工具调用时，按 `request_id`、`account_id` 和 `quality_attempt` 对照 `responses_output_shape` 与 `quality_degraded_retry`、`quality_degraded_rejected` 或 `quality_retry_delivered`。首次成功也会记录输出。上游返回结束事件时 `output_terminal=true`，即使网关在读到 EOF 前关闭了流。推理用量 `output_reasoning_tokens` 为 `null` 表示没有可用计数，只有数值 `0` 表示明确零推理。
 
 `tool_checks` 检查兼容转换前的函数调用，使用实际发给上游的工具声明。新增字段不记录工具名、参数值、调用 ID 或工具结果。

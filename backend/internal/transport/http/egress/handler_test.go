@@ -445,6 +445,27 @@ func TestQualityGuardProfileWritesAreSerialized(t *testing.T) {
 	}
 }
 
+func TestQualityMarkerPromptMatchesLastLine(t *testing.T) {
+	var data probeProfileFile
+	seedProbeProfileFile(&data)
+	probe := applyProfile(egressapp.QualityProbeInput{}, data.Profiles[profileQualityMarker])
+	_, marker, hasLine := strings.Cut(probe.Prompt, "\n")
+	if !hasLine || marker != probe.Expected {
+		t.Fatal("the built-in probe must demonstrate the expected marker on its own final line")
+	}
+	var lines []string
+	for i := 1; i <= 16; i++ {
+		lines = append(lines, fmt.Sprintf("%d. Retries must be bounded.", i))
+	}
+	answer := strings.Join(lines, "\n")
+	if !egressapp.MatchExpected(answer+"\n"+marker+"\n", probe.Expected, probe.MatchMode) {
+		t.Fatal("standalone marker rejected")
+	}
+	if egressapp.MatchExpected(answer+" "+marker, probe.Expected, probe.MatchMode) {
+		t.Fatal("a suffix on the last numbered sentence must not satisfy last_line")
+	}
+}
+
 func TestQualityGuardReservedProfilesAreCanonicalized(t *testing.T) {
 	directory := t.TempDir()
 	path := directory + "/profiles.json"

@@ -17,7 +17,9 @@ import (
 const bootstrapVersion = 1
 
 const (
-	ProbePrompt   = "Write exactly 16 numbered lines about reliable distributed systems. Each line must be one complete English sentence, with no markdown heading. The final line must end with the exact marker QUALITY_OK."
+	ProbePrompt = "Write exactly 16 numbered lines about reliable distributed systems. " +
+		"Each numbered line must be one complete English sentence, with no markdown heading. " +
+		"After line 16, put the following marker alone on a separate, unnumbered final line.\n" + ProbeExpected
 	ProbeExpected = "QUALITY_OK"
 )
 
