@@ -61,10 +61,25 @@ func (t *qualityTail) finalObservation(cfg QualityRetryRuntime) qualityObservati
 	return obs
 }
 
+// A confirmed resubmission is safe to deliver. A short upstream window with
+// explicit zero reasoning warrants a separate check only after delivery.
+func (o qualityObservation) quickResubmission(minGenerationMS int64) bool {
+	sig := o.signals
+	return o.rule == qualityRequestedRetryRule && sig.Completed && sig.ToolCall &&
+		sig.UsageReported && sig.OutputTokens > 0 && sig.ExplicitZeroReasoning &&
+		sig.ReasoningTokens == 0 && !sig.HasThinking &&
+		o.resubmissionWindowMS != nil && *o.resubmissionWindowMS < minGenerationMS
+}
+
 // A timing or billing discrepancy is weaker than a confirmed missing-thinking
 // strike. Isolate briefly for an independent check, even with autoDisable on.
 func (s *Service) scheduleQualityVerification(ctx context.Context, requestID string, c accountdomain.Credential, obs qualityObservation) {
-	if !obs.needsVerification() || !obs.hasCompletedText() || c.Provider != accountdomain.ProviderBuild {
+	if c.Provider != accountdomain.ProviderBuild {
+		return
+	}
+	cfg := s.qualityRetryConfig()
+	verifyText := obs.needsVerification() && obs.hasCompletedText()
+	if !cfg.Enabled || (!verifyText && !obs.quickResubmission(cfg.MinGenerationMS)) {
 		return
 	}
 	if s.thinkingRecoveryKey.Load() == 0 {

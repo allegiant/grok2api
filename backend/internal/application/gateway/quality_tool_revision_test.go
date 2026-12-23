@@ -281,6 +281,140 @@ func TestExplicitToolRetryDelivery(t *testing.T) {
 	}
 }
 
+func TestQuickResubmissionVerification(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer string
+		pass         bool
+	}{
+		{"both probes pass", verificationCall, true},
+		{"wrong tool", strings.Replace(verificationCall, "add", "edit", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			submission := revisionResponse(repeatedSubmission, 0, 28)
+			f := newQualityAttemptFixture(t, submission)
+			id := f.credentials[0].ID
+			f.service.SetThinkingRecoveryKey(f.key.ID)
+			f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, MaxAttempts: 3, AutoDisable: true, AccountCooldown: 24 * time.Hour})
+			var logs strings.Builder
+			f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
+			body := strings.Replace(revisionHistory, revisionReceipt, exactRetryReceipt, 1)
+			r, err := f.service.CreateResponse(t.Context(), Input{RequestID: "quick-retry", PublicModel: "grok-4.7", ClientKey: f.key, Streaming: true, Body: []byte(body)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Body.Close()
+			r.MarkFirstToken()
+			data, err := io.ReadAll(r.Body)
+			if err != nil || string(data) != submission.body || len(f.adapter.Attempts()) != 1 {
+				t.Fatalf("altered delivery or extra request: %v", err)
+			}
+			if strings.Contains(logs.String(), "quality_verification_requested") {
+				t.Fatal("probe scheduled before successful delivery")
+			}
+			usage := Usage{Reported: true, OutputTokens: 28, TotalTokens: 28}
+			r.Finalize(usage, "", "")
+			r.Finalize(usage, "", "")
+			if strings.Count(logs.String(), "quality_verification_requested") != 1 || !strings.Contains(logs.String(), "resubmission_window_ms") {
+				t.Fatal("missing verification timing or duplicate scheduling")
+			}
+			rows, _, err := f.audits.List(t.Context(), 0, 10)
+			if err != nil || len(rows) != 1 || rows[0].FirstTokenMS == nil || rows[0].OutputTokens != 28 || rows[0].ErrorCode != "" ||
+				rows[0].BufferedToolCall == nil || !*rows[0].BufferedToolCall || rows[0].HasOutputSpeedSample() {
+				t.Fatalf("buffered delivery lost audit data or exposed replay speed: %v", err)
+			}
+			c, err := f.accounts.Get(t.Context(), id)
+			if err != nil || !c.Enabled || c.LastError != lastErrorMissingThinking || c.CooldownUntil == nil || time.Until(*c.CooldownUntil) <= 0 || time.Until(*c.CooldownUntil) > time.Minute+time.Second {
+				t.Fatalf("expected short verification hold, got %v, err=%v", c.CooldownUntil, err)
+			}
+			// Advance the pending check without sleeping or replaying client data.
+			past := time.Now().Add(-time.Second)
+			if err := f.accounts.UpdateHealth(t.Context(), id, c.Provider, 0, &past, lastErrorMissingThinking, false); err != nil {
+				t.Fatal(err)
+			}
+			// The isolated repository has no invalidation bus to publish the
+			// simulated expiry. Reload the deadline from the same test database.
+			f.service.selector.clearHealthOverrides(c.Provider, id)
+			f.adapter.responses[id] = []scriptedBuildResponse{
+				{status: 200, body: verificationCompleted(verificationNumber)},
+				{status: 200, body: sse(verificationSummary) + verificationCompleted(tc.answer)},
+			}
+			f.service.verifyThinkingAccount(t.Context(), f.key, id, 37, 12)
+			c, err = f.accounts.Get(t.Context(), id)
+			if err != nil || !c.Enabled || len(f.adapter.Attempts()) != 3 {
+				t.Fatalf("unexpected checks %v enabled=%v err=%v", f.adapter.Attempts(), c.Enabled, err)
+			}
+			if tc.pass {
+				if c.LastError != "" || c.CooldownUntil != nil {
+					t.Fatal("passing account was not restored")
+				}
+			} else if c.LastError != lastErrorMissingThinking || c.CooldownUntil == nil || time.Until(*c.CooldownUntil) < 24*time.Hour-5*time.Second || time.Until(*c.CooldownUntil) > 24*time.Hour+time.Second {
+				t.Fatalf("wrong verification cooldown: %v", c.CooldownUntil)
+			}
+		})
+	}
+}
+
+func TestQuickResubmissionRequiresSuccessfulDelivery(t *testing.T) {
+	submit := revisionResponse(repeatedSubmission, 0, 28)
+	f := newQualityAttemptFixture(t, submit)
+	f.service.SetThinkingRecoveryKey(f.key.ID)
+	f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true})
+	body := strings.Replace(revisionHistory, revisionReceipt, exactRetryReceipt, 1)
+	r, err := f.service.CreateResponse(t.Context(), Input{RequestID: "canceled-retry", PublicModel: "grok-4.7", ClientKey: f.key, Streaming: true, Body: []byte(body)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	r.Finalize(Usage{Reported: true, OutputTokens: 28}, "", "request_canceled")
+	c, err := f.accounts.Get(t.Context(), f.credentials[0].ID)
+	if err != nil || !c.Enabled || c.LastError != "" || c.CooldownUntil != nil {
+		t.Fatalf("canceled retry triggered verification: %v %v", c.LastError, err)
+	}
+}
+
+func TestQuickResubmissionScope(t *testing.T) {
+	cfg := normalizeQualityRetry(QualityRetryRuntime{Enabled: true, MinGenerationMS: 1000})
+	for _, tc := range []struct {
+		name, receipt, call string
+		reasoning, output   int
+		elapsed             time.Duration
+		verify              bool
+	}{
+		{"quick", exactRetryReceipt, repeatedSubmission, 0, 28, 3 * time.Millisecond, true},
+		{"slow", exactRetryReceipt, repeatedSubmission, 0, 28, 2 * time.Second, false},
+		{"reasoned", exactRetryReceipt, repeatedSubmission, 12, 40, 0, false},
+		{"requested refresh", "请先刷新计划。" + exactRetryReceipt, repeatedLookup, 0, 6, 0, false},
+		{"normal revision", revisionReceipt, correctedSubmission, 233, 261, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := strings.Replace(revisionHistory, revisionReceipt, tc.receipt, 1)
+			rev := inspectQualityRequest([]byte(request), 8).revision
+			s := qualityScanState{protocol: qualityProtocolResponses, reasoningExpected: true, revision: toolRevisionScan{request: rev}}
+			ObserveQualityChunk(&s, []byte(sse(`data: {"type":"response.function_call_arguments.delta","delta":"{"}`)))
+			if s.firstToolAt.IsZero() {
+				t.Fatal("missing tool start time")
+			}
+			s.firstToolAt = s.firstToolAt.Add(-tc.elapsed)
+			ObserveQualityChunk(&s, []byte(revisionResponse(tc.call, tc.reasoning, tc.output).body))
+			v, o := s.classify(s.signals(), cfg)
+			if v != QualityDeliver || o.quickResubmission(cfg.MinGenerationMS) != tc.verify || o.penalizesAccount() {
+				t.Fatalf("unexpected decision %v %s", v, o.rule)
+			}
+			if tc.verify {
+				limit := cfg.MinGenerationMS
+				o.resubmissionWindowMS = &limit
+				if o.quickResubmission(limit) || !o.quickResubmission(limit+1) {
+					t.Fatal("minimum generation window boundary ignored")
+				}
+				o.signals.ExplicitZeroReasoning = false
+				if o.quickResubmission(limit + 1) {
+					t.Fatal("missing reasoning usage treated as explicit zero")
+				}
+			}
+		})
+	}
+}
+
 func TestExplicitToolRetryLookup(t *testing.T) {
 	body := []byte(strings.Replace(revisionHistory, revisionReceipt, exactRetryReceipt, 1))
 	stale := revisionResponse(repeatedLookup, 0, 6)

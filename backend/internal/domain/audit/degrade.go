@@ -85,6 +85,20 @@ func MeasureOutputSpeed(outputTokens, reasoningTokens, firstTokenMS, durationMS 
 	return float64(outputTokens) * 1000 / float64(generationMS), generationMS
 }
 
+// HasOutputSpeedSample excludes the time spent replaying a completed tool call.
+// For older short Build responses, a single millisecond without reasoning
+// cannot distinguish a buffered flush from clock rounding.
+func (r Record) HasOutputSpeedSample() bool {
+	if r.FirstTokenMS == nil || r.OutputTokens <= 0 || r.DurationMS <= *r.FirstTokenMS {
+		return false
+	}
+	if r.BufferedToolCall != nil {
+		return !*r.BufferedToolCall
+	}
+	return !(r.Provider == "grok_build" && r.Operation == OperationResponses && r.ReasoningTokens == 0 &&
+		r.OutputTokens < DefaultDegradeMinOutput && r.DurationMS-*r.FirstTokenMS == 1)
+}
+
 func OutputTokensPerSecond(outputTokens, reasoningTokens, firstTokenMS, durationMS int64) float64 {
 	tps, _ := MeasureOutputSpeed(outputTokens, reasoningTokens, firstTokenMS, durationMS)
 	return tps

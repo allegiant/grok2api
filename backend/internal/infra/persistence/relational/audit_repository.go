@@ -394,7 +394,7 @@ func toAuditModels(value audit.Record) (requestAuditModel, []requestAuditAttempt
 		ReasoningTokens: nonNegative(value.ReasoningTokens), TotalTokens: nonNegative(value.TotalTokens), CostInUSDTicks: nonNegative(value.CostInUSDTicks),
 		EstimatedCostInUSDTicks: nonNegative(value.EstimatedCostInUSDTicks), PricingModel: truncate(value.PricingModel, 100), PricingVersion: truncate(value.PricingVersion, 20),
 		NumSourcesUsed: nonNegative(value.NumSourcesUsed), NumServerSideToolsUsed: nonNegative(value.NumServerSideToolsUsed),
-		ContextInputTokens: nonNegative(value.ContextInputTokens), ContextOutputTokens: nonNegative(value.ContextOutputTokens), FirstTokenMS: normalizedFirstToken(value), DurationMS: nonNegative(value.DurationMS),
+		ContextInputTokens: nonNegative(value.ContextInputTokens), ContextOutputTokens: nonNegative(value.ContextOutputTokens), FirstTokenMS: normalizedFirstToken(value), BufferedToolCall: value.BufferedToolCall, DurationMS: nonNegative(value.DurationMS),
 		ErrorCode:          truncate(value.ErrorCode, 100),
 		RequestMethod:      truncate(value.RequestMethod, 16),
 		RequestPath:        truncate(value.RequestPath, 2048),
@@ -970,6 +970,14 @@ func (r *AuditRepository) SummarizeDegrade(ctx context.Context, input repository
 	return result, err
 }
 
+// Mirrors audit.Record.HasOutputSpeedSample. Only legacy rows need the
+// one-millisecond fallback. Keep independent upstream probes unchanged.
+func auditSpeedSampleSQL(prefix string) string {
+	return fmt.Sprintf(`%[1]sfirst_token_ms IS NOT NULL AND %[1]soutput_tokens > 0 AND %[1]sduration_ms > %[1]sfirst_token_ms
+		AND NOT COALESCE(%[1]sbuffered_tool_call, (%[1]sprovider = 'grok_build' AND %[1]soperation = 'responses'
+		AND %[1]sreasoning_tokens = 0 AND %[1]soutput_tokens < %[2]d AND %[1]sduration_ms - %[1]sfirst_token_ms = 1))`, prefix, audit.DefaultDegradeMinOutput)
+}
+
 // auditThroughputSQL mirrors audit.MeasureOutputSpeed. Both dashboard sums and
 // degradation reports must use the token count belonging to the chosen window.
 func auditThroughputSQL(prefix string) (tokens, window string) {
@@ -1001,8 +1009,8 @@ func (r *AuditRepository) degradeClassifiedQuery(tx *gorm.DB, input repository.D
 	selectTPS := fmt.Sprintf("CASE WHEN a.error_code = ? THEN 0 ELSE %s END", tpsExpression)
 	classExpression := fmt.Sprintf("CASE WHEN a.error_code = ? THEN ? WHEN ? AND %s < ? THEN ? WHEN %s >= ? THEN ? ELSE ? END", generationExpression, tpsExpression)
 	speedPredicate := fmt.Sprintf(
-		"a.streaming = ? AND %s AND a.output_tokens >= ? AND a.first_token_ms IS NOT NULL AND a.duration_ms > a.first_token_ms AND %s >= ?",
-		auditSuccessPredicate, tpsExpression,
+		"a.streaming = ? AND %s AND a.output_tokens >= ? AND %s AND %s >= ?",
+		auditSuccessPredicate, auditSpeedSampleSQL("a."), tpsExpression,
 	)
 	thinkingPredicate := "a.streaming = ? AND a.error_code = ? AND a.status_code >= 200 AND a.status_code < 300"
 	query := tx.Table("request_audits AS a").

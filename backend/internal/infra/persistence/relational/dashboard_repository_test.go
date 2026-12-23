@@ -237,6 +237,47 @@ func TestDashboardRepositoryUsesFullDurationOnlyWithReasoningEvidence(t *testing
 	}
 }
 
+func TestBufferedToolSpeedAggregates(t *testing.T) {
+	ctx := t.Context()
+	database, err := OpenSQLite(ctx, filepath.Join(t.TempDir(), "buffered-tools.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	buffered, live := true, false
+	first := int64(1324)
+	for _, tc := range []struct {
+		id       string
+		buffered *bool
+		tail     int64
+	}{
+		{"legacy", nil, 1}, {"replay", &buffered, 35}, {"unbuffered", &live, 1}, {"normal", nil, 1000},
+	} {
+		row := audit.Record{RequestID: tc.id, ClientKeyID: 1, ModelRouteID: 1, ModelPublicID: "grok-4.7", Provider: "grok_build", Operation: audit.OperationResponses,
+			UsageSource: audit.UsageSourceUpstream, StatusCode: 200, Streaming: true, OutputTokens: 28, FirstTokenMS: &first, DurationMS: first + tc.tail, BufferedToolCall: tc.buffered, CreatedAt: now.Add(-time.Minute)}
+		if err := NewAuditRepository(database).Create(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	window := testDashboardWindow(testDashboardBoundaries(now.Add(-time.Hour), time.Hour, 1))
+	result, err := NewDashboardRepository(database).Snapshot(ctx, window, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := result.Usage
+	if u.FirstTokenSamples != 4 || u.OutputTokens != 112 || u.ThroughputSamples != 2 || u.ThroughputTokens != 56 || u.GenerationTotalMS != 1001 {
+		t.Fatalf("unexpected buffered tool aggregation: %+v", u)
+	}
+	degraded, err := NewAuditRepository(database).SummarizeDegrade(ctx, repository.DegradeSummaryQuery{MinOutputTokens: 8, SoftTPS: 500, HardTPS: 1000})
+	if err != nil || len(degraded.Events) != 1 || degraded.Events[0].RequestID != "unbuffered" {
+		t.Fatalf("expected only the measured burst: %+v, err=%v", degraded.Events, err)
+	}
+}
+
 func TestDashboardRepositoryOmitsQualityDegradedUsage(t *testing.T) {
 	ctx := context.Background()
 	database, err := OpenSQLite(ctx, filepath.Join(t.TempDir(), "dashboard-quality.db"))

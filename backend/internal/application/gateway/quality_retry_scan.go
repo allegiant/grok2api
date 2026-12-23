@@ -74,15 +74,17 @@ type qualityScanState struct {
 	holdExpired                     bool
 	firstVisibleAt                  time.Time
 	lastVisibleAt                   time.Time
+	firstToolAt                     time.Time
 }
 
 type qualityObservation struct {
 	Usage
-	tail            *qualityTail
-	retryToolChoice bool
-	rule            string
-	minOutputTokens int64
-	signals         QualityStreamSignals
+	tail                 *qualityTail
+	retryToolChoice      bool
+	resubmissionWindowMS *int64
+	rule                 string
+	minOutputTokens      int64
+	signals              QualityStreamSignals
 }
 
 func (o qualityObservation) hasCompletedText() bool {
@@ -119,8 +121,13 @@ func (o qualityObservation) isShortTextRetry() bool {
 }
 
 func (o qualityObservation) LogValue() slog.Value {
+	var toolWindow slog.Attr
+	if o.resubmissionWindowMS != nil {
+		toolWindow = slog.Int64("resubmission_window_ms", *o.resubmissionWindowMS)
+	}
 	return slog.GroupValue(
 		slog.String("rule", o.rule),
+		toolWindow,
 		slog.Bool("reasoning_started", o.signals.ReasoningStarted),
 		slog.Bool("reasoning_delta", o.signals.HasReasoningDelta),
 		slog.Bool("reasoning_snapshot", o.signals.HasReasoningSnapshot),
@@ -168,6 +175,12 @@ func (s *qualityScanState) classify(sig QualityStreamSignals, cfg QualityRetryRu
 		verdict, rule = QualityWithhold, qualityEmptyOutputRule
 	}
 	observation := qualityObservation{Usage: s.usage, rule: rule, minOutputTokens: cfg.MinOutputTokens, signals: sig}
+	if rule == qualityRequestedRetryRule && !s.firstToolAt.IsZero() {
+		// Measure the upstream tool events before replay. The client-facing
+		// first token can be only a millisecond away from finalization.
+		ms := time.Since(s.firstToolAt).Milliseconds()
+		observation.resubmissionWindowMS = &ms
+	}
 	// Give an opted-in same-account tool retry priority over a text anomaly.
 	if s.awaitToolChoice && (verdict == QualityDeliver || observation.needsVerification()) && !sig.HoldExpired && !s.clientToolOutput &&
 		!s.nonTextOutput && !sig.OtherOutput && !sig.ToolCall {
@@ -794,6 +807,9 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 	}
 	// The audit reader prefers usage on the event when both envelopes are present.
 	state.observeResponsesUsage(event.Usage, event.Type == "response.completed")
+	if state.clientToolOutput && state.firstToolAt.IsZero() {
+		state.firstToolAt = time.Now()
+	}
 }
 
 func observeQualityResponsesOutputItem(state *qualityScanState, item qualityResponsesOutputItem, eventType string) int {

@@ -1207,6 +1207,8 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 						finalQuality = slog.Any("quality_final", final)
 					}
 					s.scheduleQualityVerification(ctx, input.RequestID, credential, final)
+				} else if successful && observation.rule == qualityRequestedRetryRule && usage.ReasoningTokens == 0 {
+					s.scheduleQualityVerification(ctx, input.RequestID, credential, observation)
 				}
 				lease.Release()
 				now := time.Now().UTC()
@@ -1243,6 +1245,8 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				record.ContextOutputTokens = usage.ContextOutputTokens
 				if successful && input.Streaming {
 					record.FirstTokenMS = firstToken.milliseconds()
+					buffered := observation.signals.Terminal && observation.signals.ToolCall && observation.signals.VisibleTokens == 0
+					record.BufferedToolCall = &buffered
 				}
 				record.DurationMS = time.Since(startedAt).Milliseconds()
 				record.ErrorCode = errorCode

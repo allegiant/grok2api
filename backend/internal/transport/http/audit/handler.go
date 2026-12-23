@@ -549,7 +549,7 @@ func newBillingBreakdown(value auditdomain.Record) *billingBreakdownResponse {
 }
 
 func auditOutputTokensPerSecond(value auditdomain.Record) *float64 {
-	if !value.Streaming || value.StatusCode < 200 || value.StatusCode >= 300 || value.ErrorCode != "" || value.FirstTokenMS == nil || value.OutputTokens <= 0 || value.DurationMS <= *value.FirstTokenMS {
+	if !value.Streaming || value.StatusCode < 200 || value.StatusCode >= 300 || value.ErrorCode != "" || !value.HasOutputSpeedSample() {
 		return nil
 	}
 	throughput := auditdomain.OutputTokensPerSecond(value.OutputTokens, value.ReasoningTokens, *value.FirstTokenMS, value.DurationMS)

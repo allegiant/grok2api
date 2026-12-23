@@ -115,6 +115,7 @@ type Record struct {
 	ContextInputTokens      int64
 	ContextOutputTokens     int64
 	FirstTokenMS            *int64
+	BufferedToolCall        *bool // nil for older records without the gateway's handoff decision.
 	DurationMS              int64
 	ErrorCode               string
 	RequestMethod           string

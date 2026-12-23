@@ -244,6 +244,32 @@ func TestAuditResponseDerivesOutputThroughput(t *testing.T) {
 	}
 }
 
+func TestBufferedToolThroughput(t *testing.T) {
+	buffered, live := true, false
+	for _, tc := range []struct {
+		name            string
+		first, duration int64
+		buffered        *bool
+		show            bool
+	}{
+		{"legacy first example", 1324, 1325, nil, false},
+		{"legacy second example", 1536, 1537, nil, false},
+		{"same millisecond", 886, 886, &buffered, false},
+		{"delayed replay", 3775, 3810, &buffered, false},
+		{"measured live burst", 1324, 1325, &live, true},
+		{"normal stream", 500, 1500, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := auditdomain.Record{Provider: "grok_build", Operation: auditdomain.OperationResponses, StatusCode: 200, Streaming: true,
+				FirstTokenMS: &tc.first, DurationMS: tc.duration, OutputTokens: 28, BufferedToolCall: tc.buffered}
+			got := newAuditResponse(row)
+			if (got.OutputTokensPerSecond != nil) != tc.show || got.FirstTokenMS == nil || *got.FirstTokenMS != tc.first || got.DurationMS != tc.duration || got.OutputTokens != 28 {
+				t.Fatalf("unexpected speed or usage: %+v", got)
+			}
+		})
+	}
+}
+
 func TestQualityGuardAuditListMarksOwnProbeWithoutExposingKeyIdentity(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx := context.Background()
