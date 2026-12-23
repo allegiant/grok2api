@@ -583,7 +583,7 @@ func (s *Selector) acquire(ctx context.Context, provider account.Provider, model
 			earliestRetry = earlierFuture(earliestRetry, *value.CooldownUntil, now)
 			continue
 		}
-		if s.thinkingRecoveryEnabled() && hasActiveThinkingStrike(&value, now) {
+		if s.awaitingThinkingRecovery(&value, now) {
 			coolingCandidates++
 			continue
 		}
@@ -683,7 +683,7 @@ func (s *Selector) acquire(ctx context.Context, provider account.Provider, model
 					stickyID = boundID
 				}
 				if eligible {
-					lease, acquireErr := s.acquirePinnedCapacity(ctx, candidate.Credential, &materialFailures)
+					lease, acquireErr := s.acquirePinnedCapacity(ctx, candidate.Credential, &materialFailures, false)
 					if acquireErr == nil {
 						lease.Billing = candidate.Billing
 						lease.QuotaMode = effectiveQuotaMode(candidate, quotaMode)
@@ -791,7 +791,7 @@ func (s *Selector) completeStickyLease(ctx context.Context, stickyKey string, va
 		}
 		if boundID != candidate.Credential.ID {
 			if boundCandidate, eligible := routingCandidateByID(values, normalCandidates, boundID); eligible {
-				boundLease, acquireErr := s.acquirePinnedCapacity(ctx, boundCandidate.Credential, materialFailures)
+				boundLease, acquireErr := s.acquirePinnedCapacity(ctx, boundCandidate.Credential, materialFailures, false)
 				if acquireErr == nil {
 					lease.Release()
 					lease = boundLease
@@ -893,7 +893,7 @@ func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider,
 		if !value.Enabled || value.AuthStatus != account.AuthStatusActive {
 			return nil, pinnedUnavailableError(accountID, value.Name)
 		}
-		if s.thinkingRecoveryEnabled() && !allowThinkingRecovery && hasActiveThinkingStrike(&value, now) {
+		if !allowThinkingRecovery && s.awaitingThinkingRecovery(&value, now) {
 			return nil, &SelectionUnavailableError{Reason: SelectionCooling, AccountID: accountID, AccountName: value.Name}
 		}
 		if inference {
@@ -917,7 +917,7 @@ func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider,
 					}
 					return nil, &SelectionUnavailableError{Reason: SelectionQuotaExhausted, RetryAfter: retryAfter}
 				}
-				lease, err := s.acquirePinnedCapacity(ctx, value, nil)
+				lease, err := s.acquirePinnedCapacity(ctx, value, nil, allowThinkingRecovery)
 				if err != nil {
 					if errors.Is(err, errRoutingCredentialStale) {
 						return nil, pinnedUnavailableError(accountID, value.Name)
@@ -948,7 +948,7 @@ func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider,
 				return nil, &SelectionUnavailableError{Reason: SelectionQuotaExhausted, RetryAfter: retryAfter}
 			}
 		}
-		lease, err := s.acquirePinnedCapacity(ctx, value, nil)
+		lease, err := s.acquirePinnedCapacity(ctx, value, nil, allowThinkingRecovery)
 		if err != nil {
 			if errors.Is(err, errRoutingCredentialStale) {
 				return nil, pinnedUnavailableError(accountID, value.Name)
@@ -1068,6 +1068,10 @@ func (s *Selector) SetThinkingRecovery(enabled bool) {
 
 func (s *Selector) thinkingRecoveryEnabled() bool {
 	return s != nil && s.thinkingRecovery.Load()
+}
+
+func (s *Selector) awaitingThinkingRecovery(c *account.Credential, now time.Time) bool {
+	return s.thinkingRecoveryEnabled() && hasActiveThinkingStrike(c, now)
 }
 
 type missingThinkingPenaltyResult string
@@ -2182,10 +2186,19 @@ func (s *Selector) claimAccountSlot(ctx context.Context, value account.Credentia
 }
 
 func (s *Selector) claimAccountSlotTracked(ctx context.Context, value account.Credential, materialFailures *credentialMaterialFailureTracker) (*accountLease, error) {
+	return s.claimSlot(ctx, value, materialFailures, false)
+}
+
+func (s *Selector) claimSlot(ctx context.Context, value account.Credential, materialFailures *credentialMaterialFailureTracker, allowThinkingRecovery bool) (*accountLease, error) {
 	now := time.Now().UTC()
 	value = s.applyRoutingHealth(value, now)
 	if value.CooldownUntil != nil && now.Before(*value.CooldownUntil) {
 		return nil, nil
+	}
+	// A cached plan may predate a strike. Only the dedicated Build probe
+	// can claim a pending account after its cooldown has elapsed.
+	if !allowThinkingRecovery && s.awaitingThinkingRecovery(&value, now) {
+		return nil, errRoutingCredentialStale
 	}
 	limit := value.MaxConcurrent
 	if limit <= 0 {
@@ -2225,11 +2238,11 @@ func (s *Selector) claimAccountSlotTracked(ctx context.Context, value account.Cr
 	}}, nil
 }
 
-func (s *Selector) acquirePinnedCapacity(ctx context.Context, value account.Credential, materialFailures *credentialMaterialFailureTracker) (*accountLease, error) {
+func (s *Selector) acquirePinnedCapacity(ctx context.Context, value account.Credential, materialFailures *credentialMaterialFailureTracker, allowThinkingRecovery bool) (*accountLease, error) {
 	_, _, _, capacityWait := s.routingConfig()
 	deadline := time.Now().Add(capacityWait)
 	for {
-		lease, err := s.claimAccountSlotTracked(ctx, value, materialFailures)
+		lease, err := s.claimSlot(ctx, value, materialFailures, allowThinkingRecovery)
 		if err != nil || lease != nil {
 			return lease, err
 		}

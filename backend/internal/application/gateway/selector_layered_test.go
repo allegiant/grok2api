@@ -161,6 +161,84 @@ func (r *layeredAccountRepository) callCounts(model string) (int, int) {
 	return r.baseCalls, r.overlayCalls[model]
 }
 
+func TestSessionThinkingRecovery(t *testing.T) {
+	now := time.Now().UTC()
+	expired, future := now.Add(-time.Minute), now.Add(time.Minute)
+	for _, tc := range []struct {
+		name              string
+		provider          account.Provider
+		until             *time.Time
+		recovery, allowed bool
+	}{
+		{"Build pending", account.ProviderBuild, &expired, true, false},
+		{"Build timer cleared", account.ProviderBuild, nil, true, false},
+		{"Build verification off", account.ProviderBuild, &expired, false, true},
+		{"Console cooling", account.ProviderConsole, &future, true, false},
+		{"Console expired", account.ProviderConsole, &expired, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newLayeredRepositoryFixture()
+			c := &repo.bases[0].Credential
+			c.Provider, c.LastError, c.CooldownUntil = tc.provider, account.LastErrorMissingThinking, tc.until
+			s := NewSelector(repo, memory.NewConcurrencyLimiter(), memory.NewStickyStore(), nil, time.Hour, time.Second, time.Minute)
+			s.SetThinkingRecovery(tc.recovery)
+			session, err := s.beginSelectionSession(t.Context(), tc.provider, 0, "model-a", "", "", nil, true)
+			if !tc.allowed {
+				if session != nil || !isSelectionUnavailable(err, SelectionCooling) {
+					t.Fatalf("pending account entered request plan, err=%v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := session.Acquire(t.Context(), nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease.Release()
+		})
+	}
+}
+
+func TestSessionThinkingRecoveryAfterPlanning(t *testing.T) {
+	repo := newLayeredRepositoryFixture()
+	s := NewSelector(repo, memory.NewConcurrencyLimiter(), memory.NewStickyStore(), nil, time.Hour, time.Second, time.Minute)
+	s.SetThinkingRecovery(true)
+	session, err := s.beginSelectionSession(t.Context(), account.ProviderBuild, 0, "model-a", "", "", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired := time.Now().UTC().Add(-time.Second)
+	s.ApplyInvalidation(repository.InvalidationEvent{
+		Kind: repository.InvalidationAccountHealthChanged, Provider: account.ProviderBuild, AccountID: 1,
+		CooldownUntil: &expired, HealthMarker: account.LastErrorMissingThinking, PublishedAt: time.Now().UTC(),
+	})
+	if lease, err := session.Acquire(t.Context(), nil, true); lease != nil || err == nil {
+		if lease != nil {
+			lease.Release()
+		}
+		t.Fatal("old plan acquired a Build account awaiting verification")
+	}
+	probe, err := s.AcquirePinnedForThinkingRecovery(t.Context(), account.ProviderBuild, 1, 0, "model-a", "", clientkeydomain.AccountScope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe.Release()
+	s.ApplyInvalidation(repository.InvalidationEvent{
+		Kind: repository.InvalidationAccountHealthChanged, Provider: account.ProviderBuild, AccountID: 1, PublishedAt: time.Now().UTC(),
+	})
+	fresh, err := s.beginSelectionSession(t.Context(), account.ProviderBuild, 0, "model-a", "", "", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := fresh.Acquire(t.Context(), nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+}
+
 func TestThinkingRecoveryKeepsExpiredStrikeOutOfUserTraffic(t *testing.T) {
 	repo := newLayeredRepositoryFixture()
 	selector := NewSelector(repo, memory.NewConcurrencyLimiter(), memory.NewStickyStore(), nil, time.Hour, time.Second, time.Minute)

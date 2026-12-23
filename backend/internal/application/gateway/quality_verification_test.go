@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -87,6 +88,38 @@ func TestVerificationCannotShortenNewerCooldown(t *testing.T) {
 	stored, err := f.accounts.Get(t.Context(), old.ID)
 	if err != nil || stored.CooldownUntil == nil || !stored.CooldownUntil.Equal(long) || stored.LastError != lastErrorMissingThinking {
 		t.Fatalf("newer cooldown lost: %v %s %v", stored.CooldownUntil, stored.LastError, err)
+	}
+}
+
+func TestVerificationPendingAccountSkipsUserResponses(t *testing.T) {
+	reply := scriptedBuildResponse{status: 200, body: sse(pendingReasoning, pendingText)}
+	f := newQualityAttemptFixture(t, reply, reply)
+	pending, healthy := f.credentials[0], f.credentials[1]
+	past := time.Now().UTC().Add(-time.Minute)
+	if err := f.accounts.UpdateHealth(t.Context(), pending.ID, pending.Provider, 0, &past, lastErrorMissingThinking, false); err != nil {
+		t.Fatal(err)
+	}
+	f.service.SetThinkingRecoveryKey(f.key.ID)
+	f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, RetryBudget: 45 * time.Second})
+	result, err := f.service.CreateResponse(t.Context(), Input{
+		RequestID: "pending-account", PublicModel: "grok-4.7", ClientKey: f.key, Streaming: true,
+		Body: []byte(`{"model":"grok-4.7","input":"hello","stream":true}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer result.Body.Close()
+	_, err = io.Copy(io.Discard, result.Body)
+	result.Finalize(Usage{Reported: true, OutputTokens: 90, ReasoningTokens: 72}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.adapter.Attempts(); len(got) != 1 || got[0] != healthy.ID {
+		t.Fatalf("expected one attempt on the healthy account, got %v", got)
+	}
+	saved, err := f.accounts.Get(t.Context(), pending.ID)
+	if err != nil || saved.LastError != lastErrorMissingThinking || saved.CooldownUntil == nil || !saved.CooldownUntil.Equal(past) {
+		t.Fatalf("request changed pending account health: marker=%s deadline=%v err=%v", saved.LastError, saved.CooldownUntil, err)
 	}
 }
 

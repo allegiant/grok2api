@@ -96,6 +96,10 @@ func (s *Selector) beginSelectionSessionForKey(ctx context.Context, provider acc
 			earliestRetry = earlierFuture(earliestRetry, *value.CooldownUntil, now)
 			continue
 		}
+		if s.awaitingThinkingRecovery(&value, now) {
+			coolingCandidates++
+			continue
+		}
 		if recovery := candidate.QuotaRecovery; recovery != nil && recovery.Status != account.QuotaRecoveryStatusActive {
 			if recovery.NextProbeAt != nil && !now.Before(*recovery.NextProbeAt) {
 				session.probeCandidates = append(session.probeCandidates, index)
@@ -241,7 +245,7 @@ func (session *selectionSession) acquireNormal(ctx context.Context, excluded map
 				if candidate.Credential.ID != stickyID {
 					continue
 				}
-				lease, err := session.selector.acquirePinnedCapacity(ctx, candidate.Credential, &session.materialFailures)
+				lease, err := session.selector.acquirePinnedCapacity(ctx, candidate.Credential, &session.materialFailures, false)
 				if err != nil {
 					if errors.Is(err, errRoutingCredentialStale) {
 						session.markCandidateStale(stickyID)
