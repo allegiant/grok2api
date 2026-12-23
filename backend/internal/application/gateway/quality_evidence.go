@@ -13,6 +13,7 @@ const (
 	qualityTextWindow            = 2 * time.Second
 	qualityBurstReasoning  int64 = 80
 	qualityUsageOnlyRule         = "unverified_reasoning_usage"
+	qualityAwaitCipherRule       = "awaiting_cipher_usage"
 	qualitySmallCipherRule       = "insufficient_reasoning_cipher"
 	qualityZeroCipherRule        = "cipher_zero_reasoning"
 	qualityCipherBurstRule       = "encrypted_reasoning_burst"
@@ -28,8 +29,8 @@ func (o qualityObservation) needsVerification() bool {
 	return false
 }
 
-// Only the unconsumed suffix passes through this reader. A late anomaly can
-// trigger a probe, but cannot replace bytes already delivered to the client.
+// Only an explicit fail-open buffer overflow can release an encrypted text
+// stream before completion. Keep checking the suffix for account verification.
 type qualityTail struct {
 	io.ReadCloser
 	mu    sync.Mutex
@@ -90,21 +91,29 @@ func checkTextReasoning(sig QualityStreamSignals, minOutput int64) (QualityVerdi
 	plain := sig.HasReasoningDelta || sig.HasReasoningSnapshot
 	evidence := plain || sig.HasThinking
 	if !sig.Terminal {
+		// A ciphertext can meet the provisional floor and fall short once
+		// final billing arrives. Neither interim usage nor a timer can settle it.
+		if !plain && sig.HasThinking {
+			return QualityWait, qualityAwaitCipherRule
+		}
 		if !evidence && sig.ReasoningTokens > 0 && sig.VisibleTokens > 0 {
 			if sig.HoldExpired {
 				return QualityWithhold, "observation_timeout"
 			}
 			return QualityWait, "awaiting_reasoning_evidence"
 		}
-		// With genuine evidence we can hand off a sustained stream without
-		// buffering the entire answer. Late usage is checked at finalization.
-		if evidence && (!sig.HasTextTiming || sig.VisibleTokens == 0 || sig.VisibleFlushMS < qualityTextWindow.Milliseconds()) {
+		if plain && (!sig.HasTextTiming || sig.VisibleTokens == 0 || sig.VisibleFlushMS < qualityTextWindow.Milliseconds()) {
 			return QualityWait, "observing_reasoning"
 		}
 		return "", ""
 	}
 	if sig.VisibleTokens == 0 {
 		return "", ""
+	}
+	if !sig.Completed && !plain && sig.HasThinking && sig.EncryptedBytes > 0 {
+		// A bare EOF or [DONE] without a successful completion is not a
+		// verified reply. Retry safely without a missing-thinking strike.
+		return QualityWithhold, "incomplete_encrypted_text"
 	}
 	if !evidence && sig.ReasoningTokens > 0 {
 		if sig.EncryptedBytes > 0 {

@@ -163,6 +163,10 @@ qualityGuard:
   # Billed reasoning tokens alone do not establish reasoning. The gateway
   # checks nonempty reasoning text or summaries and the ciphertext floor.
   # Evaluate a rapid text burst only at completion, never on the first delta.
+  # Plain text backed solely by encrypted reasoning waits for completion so
+  # the final token count can raise the floor before the client sees any text.
+  # holdTimeout does not release this text. Above 4 MiB of buffered SSE,
+  # fail_closed withholds the attempt and fail_open permits early delivery.
   # A completed stream with only billed tokens and no response content is retried
   # when replay is safe and is never used as a fail-open fallback.
   # TUI follow-ups (previous_response_id) and hosted tools

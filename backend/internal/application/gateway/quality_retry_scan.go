@@ -469,7 +469,7 @@ func observeQualityChat(state *qualityScanState, payload []byte) {
 				state.otherOutput = true
 			}
 			// A text completion may have a separate usage chunk before [DONE].
-			state.terminal = !state.completed || !state.hasVisibleText || state.usage.Reported
+			state.terminal = !state.completed || !state.hasVisibleText || event.Usage != nil
 		}
 	}
 	if state.completed && event.Usage != nil {
@@ -1057,13 +1057,6 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 		sig := state.signals()
 		verdict, observation := state.classify(sig, cfg)
 		if verdict != QualityWait {
-			// Reuse the scanner after handoff. In particular, an early 256-byte
-			// ciphertext may fall below the floor when final usage arrives.
-			if verdict == QualityDeliver && !sig.Terminal && observation.rule == "encrypted_reasoning" &&
-				!sig.ToolCall && !sig.MixedOutput && !sig.OtherOutput {
-				observation.tail = &qualityTail{ReadCloser: pump, state: &state}
-				return newPrefixReplay(&held, observation.tail), verdict, observation, state.responseID, nil
-			}
 			return newPrefixReplay(&held, pump), verdict, observation, state.responseID, nil
 		}
 		if !shouldSwitchText(sig) {
@@ -1083,10 +1076,14 @@ func (state qualityScanState) peekQualityStream(ctx context.Context, body io.Rea
 			return finishQualityPeek(&held, pump, &state, cfg)
 		}
 		if held.Len() > qualityHoldMaxBufferBytes {
+			waitingForCipher := observation.rule == qualityAwaitCipherRule
 			observation.rule = qualityBufferLimitRule
 			verdict = QualityDeliver
 			if cfg.OnExhausted == qualityRetryFailClosed {
 				verdict = QualityWithhold
+			} else if waitingForCipher {
+				observation.tail = &qualityTail{ReadCloser: pump, state: &state}
+				return newPrefixReplay(&held, observation.tail), verdict, observation, state.responseID, nil
 			}
 			return newPrefixReplay(&held, pump), verdict, observation, state.responseID, nil
 		}
