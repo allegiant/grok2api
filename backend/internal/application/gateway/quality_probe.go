@@ -95,7 +95,25 @@ func (s *Service) ProbeEgressQuality(ctx context.Context, nodeID uint64, input e
 		return egressapp.QualityProbeResult{}, fmt.Errorf("质量探测上游返回 %d: %s", result.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	var firstGeneratedAt time.Time
+	firstTokenMS, firstReasoningMS, firstVisibleMS := int64(-1), int64(-1), int64(-1)
+	markGenerated := func(reasoning, visible bool) {
+		if (!reasoning || firstReasoningMS >= 0) && (!visible || firstVisibleMS >= 0) {
+			return
+		}
+		elapsed := time.Since(startedAt).Milliseconds()
+		if firstTokenMS < 0 {
+			firstTokenMS = elapsed
+			if result.MarkFirstToken != nil {
+				result.MarkFirstToken()
+			}
+		}
+		if reasoning && firstReasoningMS < 0 {
+			firstReasoningMS = elapsed
+		}
+		if visible && firstVisibleMS < 0 {
+			firstVisibleMS = elapsed
+		}
+	}
 	var visible strings.Builder
 	chunkCount := 0
 	totalBytes := 0
@@ -111,12 +129,7 @@ func (s *Service) ProbeEgressQuality(ctx context.Context, nodeID uint64, input e
 		}
 		line = []byte(strings.TrimSpace(string(line)))
 		if bytes.Equal(line, []byte(": grok2api-reasoning-start")) {
-			if firstGeneratedAt.IsZero() {
-				firstGeneratedAt = time.Now()
-				if result.MarkFirstToken != nil {
-					result.MarkFirstToken()
-				}
-			}
+			markGenerated(true, false)
 			continue
 		}
 		if !strings.HasPrefix(string(line), "data:") {
@@ -144,13 +157,7 @@ func (s *Service) ProbeEgressQuality(ctx context.Context, nodeID uint64, input e
 		}
 		for _, choice := range event.Choices {
 			delta := choice.Delta
-			generated := qualityProbeHasGeneratedDelta(delta.Content, delta.Reasoning, delta.ReasoningContent, delta.ThinkingContent)
-			if generated && firstGeneratedAt.IsZero() {
-				firstGeneratedAt = time.Now()
-				if result.MarkFirstToken != nil {
-					result.MarkFirstToken()
-				}
-			}
+			markGenerated(qualityProbeDeltaKinds(delta.Content, delta.Reasoning, delta.ReasoningContent, delta.ThinkingContent))
 			if delta.Content != "" {
 				visible.WriteString(delta.Content)
 				chunkCount++
@@ -174,22 +181,17 @@ func (s *Service) ProbeEgressQuality(ctx context.Context, nodeID uint64, input e
 	if visibleTokens <= 0 && visibleCharacters > 0 {
 		visibleTokens = int64((visibleCharacters + 3) / 4)
 	}
-	var firstTokenMS int64
-	if !firstGeneratedAt.IsZero() {
-		firstTokenMS = firstGeneratedAt.Sub(startedAt).Milliseconds()
-	}
 	durationMS := completedAt.Sub(startedAt).Milliseconds()
 	var generationMS int64
-	if !firstGeneratedAt.IsZero() {
-		generationMS = audit.GenerationWindowMS(firstTokenMS, durationMS, usage.ReasoningTokens)
-		if generationMS < 1 {
-			generationMS = 1
-		}
-	}
 	var outputTokensPerSecond float64
-	if !firstGeneratedAt.IsZero() {
-		outputTokensPerSecond = qualityProbeOutputTokensPerSecond(usage.OutputTokens, usage.ReasoningTokens, durationMS, firstTokenMS)
+	if firstTokenMS >= 0 {
+		outputTokensPerSecond, generationMS = qualityProbeThroughput(usage.OutputTokens, usage.ReasoningTokens, durationMS, firstTokenMS)
+	} else {
+		firstTokenMS = 0
 	}
+	s.logger.Info("quality_probe_timing", "request_id", requestID, "first_reasoning_ms", firstReasoningMS,
+		"first_visible_ms", firstVisibleMS, "duration_ms", durationMS, "generation_ms", generationMS,
+		"output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens, "output_tps", outputTokensPerSecond)
 	digest := sha256.Sum256([]byte(text))
 	return egressapp.QualityProbeResult{
 		RequestID: requestID, NodeID: nodeID, Model: input.Model, StatusCode: result.StatusCode,
@@ -215,10 +217,11 @@ func normalizeQualityProbeRequestError(err error) error {
 	return err
 }
 
-func qualityProbeOutputTokensPerSecond(outputTokens, reasoningTokens, durationMS, firstTokenMS int64) float64 {
-	return audit.OutputTokensPerSecond(outputTokens, reasoningTokens, firstTokenMS, durationMS)
+func qualityProbeThroughput(outputTokens, reasoningTokens, durationMS, firstTokenMS int64) (float64, int64) {
+	speed, window := audit.MeasureOutputSpeed(outputTokens, reasoningTokens, firstTokenMS, durationMS)
+	return speed, max(1, window)
 }
 
-func qualityProbeHasGeneratedDelta(content, reasoning, reasoningContent, thinkingContent string) bool {
-	return content != "" || reasoning != "" || reasoningContent != "" || thinkingContent != ""
+func qualityProbeDeltaKinds(content, reasoning, reasoningContent, thinkingContent string) (hasReasoning, hasVisible bool) {
+	return reasoning != "" || reasoningContent != "" || thinkingContent != "", content != ""
 }

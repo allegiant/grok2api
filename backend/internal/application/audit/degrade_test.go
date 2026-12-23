@@ -147,6 +147,8 @@ func TestDegradeSummaryUsesReasoningEvidenceForLateFlushFallback(t *testing.T) {
 	records := []auditdomain.Record{
 		{RequestID: "reasoning-late-flush", ClientKeyID: 1, ModelRouteID: 1, Provider: "grok_build", AccountID: &accountID, StatusCode: 200, Streaming: true, OutputTokens: 2000, ReasoningTokens: 1900, FirstTokenMS: &first, DurationMS: 10100, CreatedAt: now.Add(-2 * time.Minute)},
 		{RequestID: "visible-output-burst", ClientKeyID: 1, ModelRouteID: 1, Provider: "grok_build", AccountID: &accountID, StatusCode: 200, Streaming: true, OutputTokens: 2000, FirstTokenMS: &first, DurationMS: 10100, CreatedAt: now.Add(-time.Minute)},
+		{RequestID: "slow-reasoning", ClientKeyID: 1, ModelRouteID: 1, Provider: "grok_build", AccountID: &accountID, StatusCode: 200, Streaming: true, OutputTokens: 2400, ReasoningTokens: 2200, FirstTokenMS: &first, DurationMS: 12000, CreatedAt: now.Add(-3 * time.Minute)},
+		{RequestID: "fast-visible", ClientKeyID: 1, ModelRouteID: 1, Provider: "grok_build", AccountID: &accountID, StatusCode: 200, Streaming: true, OutputTokens: 2500, ReasoningTokens: 1500, FirstTokenMS: &first, DurationMS: 12000, CreatedAt: now.Add(-4 * time.Minute)},
 	}
 	if err := repo.CreateBatch(ctx, records); err != nil {
 		t.Fatal(err)
@@ -157,7 +159,8 @@ func TestDegradeSummaryUsesReasoningEvidenceForLateFlushFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary.Totals.Hits != 1 || summary.Totals.Burst != 1 || len(summary.Events) != 1 || summary.Events[0].RequestID != "visible-output-burst" {
+	if summary.Totals.Hits != 2 || summary.Totals.Burst != 1 || summary.Totals.Soft != 1 || len(summary.Events) != 2 ||
+		summary.Events[0].RequestID != "visible-output-burst" || summary.Events[1].RequestID != "fast-visible" || summary.Events[1].TPS != 500 {
 		t.Fatalf("reasoning-aware summary = totals %#v events %#v", summary.Totals, summary.Events)
 	}
 }

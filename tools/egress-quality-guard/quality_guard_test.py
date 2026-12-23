@@ -77,6 +77,35 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual((classification, reason, output), ("healthy", "within_threshold", 1511))
         self.assertAlmostEqual(speed, 1511 * 1000 / 19827)
 
+    def test_late_reasoning_matches_active_and_passive_speed(self):
+        cfg = config()
+        profile = quality_guard.builtin_probe_profiles()["quality-marker"]
+        for output, reasoning, first, duration, tokens, window, label in [
+            (1339, 1015, 14113, 17981, 324, 3868, "healthy"),
+            (2518, 2312, 21120, 23270, 2518, 23270, "healthy"),
+            (1491, 1241, 10891, 13193, 1491, 13193, "healthy"),
+            (5000, 3000, 10000, 12000, 2000, 2000, "hard"),
+            (2500, 1500, 10000, 12000, 1000, 2000, "soft"),
+            (2000, 1000, 10000, 12000, 2000, 2000, "hard"),
+            (2000, 1900, 2000, 4000, 2000, 2000, "hard"),
+            (5000, 3000, 11000, 11999, 5000, 11999, "healthy"),
+        ]:
+            with self.subTest(output=output, reasoning=reasoning, first=first):
+                sample = {
+                    "provider": "grok_build", "streaming": True, "statusCode": 200,
+                    "firstTokenMs": first, "durationMs": duration, "outputTokens": output,
+                    "reasoningTokens": reasoning, "expectedMatched": True, "thinkingRequired": True,
+                    "outputTokensPerSecond": output * 1000 / (duration - first),
+                    "generationMs": duration - first,
+                }
+                expected = tokens * 1000 / window
+                self.assertEqual(quality_guard.probe_throughput(sample), (expected, window))
+                self.assertEqual(quality_guard.classify_result(sample, cfg, profile)[0], label)
+                status, _, speed, billed = quality_guard.classify_audit(sample, cfg)
+                self.assertEqual((status, speed, billed), (label, expected, output))
+                self.assertEqual(quality_guard.classify_result({**sample, "expectedMatched": False}, cfg, profile)[1], "expected_marker_missing")
+                self.assertEqual(quality_guard.classify_result({**sample, "reasoningTokens": 0}, cfg, profile)[1], "missing_thinking")
+
     def test_passive_late_first_token_without_reasoning_remains_burst(self):
         cfg = config(fail_closed=True, min_generation_ms=1000)
         classification, reason, speed, output = quality_guard.classify_audit({
@@ -609,6 +638,27 @@ class GuardTests(unittest.TestCase):
             guard.run_active_cycle()
             self.assertEqual(api.quality_account_calls, ["101"])
             self.assertEqual(api.leases, {})
+            self.assertEqual(guard.state["recent_events"][-1]["event"], "lease_restored")
+
+    def test_late_reasoning_recovers_lease_even_with_old_gateway_rate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = config(state_file=Path(directory) / "state.json", node_ids=("1",))
+            nodes = self.nodes(2)
+            nodes[0]["accountBoundProxy"] = True
+            result = {
+                "expectedMatched": True, "thinkingRequired": True,
+                "outputTokens": 2518, "reasoningTokens": 2312,
+                "firstTokenMs": 21120, "durationMs": 23270,
+                "generationMs": 2150, "outputTokensPerSecond": 1171.163,
+            }
+            api = FakeApi(nodes, [result])
+            guard = quality_guard.Guard(cfg, api)
+            guard._quarantine_lease(nodes[0], {"accountId": "101"}, "hard_tps", time.time())
+            next(iter(api.leases.values()))["cooldownUntil"] = 0
+            guard.run_active_cycle()
+            self.assertEqual(api.quality_account_calls, ["101"])
+            self.assertEqual(api.leases, {})
+            self.assertEqual(guard.state["nodes"]["1"]["last_output_tps"], round(2518 * 1000 / 23270, 3))
             self.assertEqual(guard.state["recent_events"][-1]["event"], "lease_restored")
 
     def test_repeated_account_anomaly_extends_one_lease_without_double_counting(self):

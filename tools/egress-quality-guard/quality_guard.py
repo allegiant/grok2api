@@ -431,6 +431,22 @@ class ApiClient:
         return payload
 
 
+def probe_throughput(result: dict[str, Any]) -> tuple[float, int]:
+    # During a rolling upgrade the gateway may still count buffered reasoning
+    # in the final stream interval. Use the same raw measurements as audits.
+    first = int(result.get("firstTokenMs") or 0)
+    duration = int(result.get("durationMs") or 0)
+    output = int(result.get("outputTokens") or 0)
+    reasoning = max(0, int(result.get("reasoningTokens") or result.get("reasoning_tokens") or 0))
+    if result.get("firstTokenMs") is not None and 0 <= first < duration and output > 0:
+        return measure_output_speed(output, reasoning, first, duration)
+    speed = result.get("outputTokensPerSecond")
+    if speed is None:
+        speed = result.get("visibleTokensPerSecond")
+    window = int(result.get("generationMs") or 0)
+    return float(speed or 0), window if window > 0 else generation_window_ms(first, duration, reasoning)
+
+
 def classify_result(result: dict[str, Any], config: Config, profile: dict[str, Any] | None = None) -> tuple[str, str]:
     expected = ""
     if profile:
@@ -440,19 +456,8 @@ def classify_result(result: dict[str, Any], config: Config, profile: dict[str, A
     if profile is None and not bool(result.get("expectedMatched")):
         return "soft", "expected_marker_missing"
     output_tokens = int(result.get("outputTokens") or result.get("visibleTokens") or 0)
-    speed_value = result.get("outputTokensPerSecond")
-    if speed_value is None:
-        # Rolling upgrades may still expose panel-equivalent TPS under the legacy name.
-        speed_value = result.get("visibleTokensPerSecond")
-    speed = float(speed_value or 0.0)
+    speed, generation_ms = probe_throughput(result)
     reasoning_tokens = max(0, int(result.get("reasoningTokens") or result.get("reasoning_tokens") or 0))
-    generation_ms = int(result.get("generationMs") or 0)
-    if generation_ms <= 0:
-        generation_ms = generation_window_ms(
-            int(result.get("firstTokenMs") or 0),
-            int(result.get("durationMs") or 0),
-            reasoning_tokens,
-        )
     # QUALITY_OK is a content marker, not a quality proof. Apply the same
     # token / window / TPS rules used for user-traffic audits.
     min_output = _profile_int(profile, "min_output_tokens")
@@ -570,15 +575,12 @@ def classify_audit(value: dict[str, Any], config: Config) -> tuple[str, str, flo
     if first_token_ms is None:
         return "ignored", "missing_first_token", 0.0, 0
     reasoning_tokens = max(0, int(value.get("reasoningTokens") or 0))
-    generation_ms = generation_window_ms(
-        int(first_token_ms),
-        int(value.get("durationMs") or 0),
-        reasoning_tokens,
-    )
     output_tokens = max(0, int(value.get("outputTokens") or 0))
+    speed, generation_ms = measure_output_speed(
+        output_tokens, reasoning_tokens, int(first_token_ms), int(value.get("durationMs") or 0),
+    )
     if generation_ms <= 0 or output_tokens < 32:
         return "ignored", "insufficient_output_tokens", 0.0, output_tokens
-    speed = float(output_tokens) * 1000 / float(generation_ms)
     if config.fail_closed and generation_ms < config.min_generation_ms and speed >= config.soft_tps:
         return "hard", "buffered_burst", speed, output_tokens
     if speed >= config.hard_tps:
@@ -586,6 +588,19 @@ def classify_audit(value: dict[str, Any], config: Config) -> tuple[str, str, flo
     if speed >= config.soft_tps:
         return "soft", "soft_tps", speed, output_tokens
     return "healthy", "within_threshold", speed, output_tokens
+
+
+def measure_output_speed(output: int, reasoning: int, first_ms: int, duration_ms: int) -> tuple[float, int]:
+    """Match audit.MeasureOutputSpeed, including its short-flush fallback."""
+    window = generation_window_ms(first_ms, duration_ms, reasoning)
+    if output <= 0 or window <= 0:
+        return 0.0, window
+    visible = output - reasoning
+    if window < first_ms and 0 <= visible < reasoning:
+        if visible * duration_ms > output * window:
+            return visible * 1000.0 / window, window
+        return output * 1000.0 / duration_ms, duration_ms
+    return output * 1000.0 / window, window
 
 
 def generation_window_ms(first_token_ms: int, duration_ms: int, reasoning_tokens: int = 0) -> int:
@@ -1141,10 +1156,7 @@ class Guard:
         node_id = str(node["id"])
         state = self._state_for(node_id)
         output_tokens = int(result.get("outputTokens") or result.get("visibleTokens") or 0)
-        output_tps_value = result.get("outputTokensPerSecond")
-        if output_tps_value is None:
-            output_tps_value = result.get("visibleTokensPerSecond")
-        output_tps = float(output_tps_value or 0.0)
+        output_tps, generation_ms = probe_throughput(result)
         state["last_probe_at"] = now
         state.update({
             "last_observed_at": now,
@@ -1175,6 +1187,7 @@ class Guard:
             output_tps=round(output_tps, 3),
             output_tokens=output_tokens,
             reasoning_tokens=max(0, int(result.get("reasoningTokens") or result.get("reasoning_tokens") or 0)),
+            generation_ms=generation_ms,
             first_token_ms=int(result.get("firstTokenMs") or 0),
             duration_ms=int(result.get("durationMs") or 0),
             chunk_count=int(result.get("chunkCount") or 0),

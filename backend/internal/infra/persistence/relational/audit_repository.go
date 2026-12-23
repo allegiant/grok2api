@@ -970,15 +970,34 @@ func (r *AuditRepository) SummarizeDegrade(ctx context.Context, input repository
 	return result, err
 }
 
+// auditThroughputSQL mirrors audit.MeasureOutputSpeed. Both dashboard sums and
+// degradation reports must use the token count belonging to the chosen window.
+func auditThroughputSQL(prefix string) (tokens, window string) {
+	first, duration := prefix+"first_token_ms", prefix+"duration_ms"
+	output, reasoning := prefix+"output_tokens", prefix+"reasoning_tokens"
+	tail := "(" + duration + " - " + first + ")"
+	visible := "(" + output + " - " + reasoning + ")"
+	late := reasoning + " > 0 AND " + tail + " < " + first
+	short := fmt.Sprintf("%s < %d", tail, audit.DefaultDegradeMinGenMS)
+	dominant := reasoning + " <= " + output + " AND " + reasoning + " > " + visible
+	// Multiply in floating point to avoid overflowing the integer columns.
+	faster := "1.0 * " + visible + " * " + duration + " > 1.0 * " + output + " * " + tail
+	tokens = fmt.Sprintf("(CASE WHEN %s AND NOT (%s) AND %s AND %s THEN %s ELSE %s END)",
+		late, short, dominant, faster, visible, output)
+	window = fmt.Sprintf("(CASE WHEN %s AND (%s OR (%s AND NOT (%s))) THEN %s ELSE %s END)",
+		late, short, dominant, faster, duration, tail)
+	return tokens, window
+}
+
 func (r *AuditRepository) degradeClassifiedQuery(tx *gorm.DB, input repository.DegradeSummaryQuery) *gorm.DB {
 	castType := "REAL"
 	if r.db.dialect == "postgres" {
 		castType = "DOUBLE PRECISION"
 	}
-	generationExpression := fmt.Sprintf("(CASE WHEN a.reasoning_tokens > 0 AND a.duration_ms - a.first_token_ms < a.first_token_ms AND a.duration_ms - a.first_token_ms < %d THEN a.duration_ms ELSE a.duration_ms - a.first_token_ms END)", audit.DefaultDegradeMinGenMS)
+	tokenExpression, generationExpression := auditThroughputSQL("a.")
 	// NULLIF keeps PostgreSQL safe even if its planner evaluates the throughput
 	// expression before the duration guard in the WHERE clause.
-	tpsExpression := fmt.Sprintf("(CAST(a.output_tokens AS %s) * 1000.0 / NULLIF(%s, 0))", castType, generationExpression)
+	tpsExpression := fmt.Sprintf("(CAST(%s AS %s) * 1000.0 / NULLIF(%s, 0))", tokenExpression, castType, generationExpression)
 	selectTPS := fmt.Sprintf("CASE WHEN a.error_code = ? THEN 0 ELSE %s END", tpsExpression)
 	classExpression := fmt.Sprintf("CASE WHEN a.error_code = ? THEN ? WHEN ? AND %s < ? THEN ? WHEN %s >= ? THEN ? ELSE ? END", generationExpression, tpsExpression)
 	speedPredicate := fmt.Sprintf(

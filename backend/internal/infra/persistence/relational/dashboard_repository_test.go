@@ -220,6 +220,8 @@ func TestDashboardRepositoryUsesFullDurationOnlyWithReasoningEvidence(t *testing
 		{RequestID: "late-reasoning-flush", ClientKeyID: 1, ModelRouteID: 1, ModelPublicID: "grok-4.6", Provider: "grok_build", Operation: "chat", UsageSource: "upstream", StatusCode: 200, Streaming: true, OutputTokens: 1511, ReasoningTokens: 1400, FirstTokenMS: &lateFirst, DurationMS: 19827, CreatedAt: now.Add(-time.Hour)},
 		{RequestID: "normal-tail", ClientKeyID: 1, ModelRouteID: 1, ModelPublicID: "grok-4.6", Provider: "grok_build", Operation: "chat", UsageSource: "upstream", StatusCode: 200, Streaming: true, OutputTokens: 80, FirstTokenMS: &normalFirst, DurationMS: 2200, CreatedAt: now.Add(-30 * time.Minute)},
 		{RequestID: "no-reasoning-burst", ClientKeyID: 1, ModelRouteID: 1, ModelPublicID: "grok-4.6", Provider: "grok_build", Operation: "chat", UsageSource: "upstream", StatusCode: 200, Streaming: true, OutputTokens: 2000, FirstTokenMS: &burstFirst, DurationMS: 10100, CreatedAt: now.Add(-15 * time.Minute)},
+		{RequestID: "late-long-reasoning", ClientKeyID: 1, ModelRouteID: 1, ModelPublicID: "grok-4.6", Provider: "grok_build", Operation: "chat", UsageSource: "upstream", StatusCode: 200, Streaming: true, OutputTokens: 2400, ReasoningTokens: 2200, FirstTokenMS: &burstFirst, DurationMS: 12000, CreatedAt: now.Add(-12 * time.Minute)},
+		{RequestID: "fast-visible", ClientKeyID: 1, ModelRouteID: 1, ModelPublicID: "grok-4.6", Provider: "grok_build", Operation: "chat", UsageSource: "upstream", StatusCode: 200, Streaming: true, OutputTokens: 2500, ReasoningTokens: 1500, FirstTokenMS: &burstFirst, DurationMS: 12000, CreatedAt: now.Add(-10 * time.Minute)},
 	}
 	if err := database.db.WithContext(ctx).Create(&rows).Error; err != nil {
 		t.Fatal(err)
@@ -229,8 +231,9 @@ func TestDashboardRepositoryUsesFullDurationOnlyWithReasoningEvidence(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.Usage.ThroughputTokens != 3591 || snapshot.Usage.GenerationTotalMS != 19827+2000+100 {
-		t.Fatalf("short-tail generation window = %#v", snapshot.Usage)
+	if snapshot.Usage.ThroughputTokens != 3591+2400+1000 || snapshot.Usage.GenerationTotalMS != 19827+2000+100+12000+2000 ||
+		snapshot.Usage.OutputTokens != 3591+2400+2500 {
+		t.Fatalf("throughput and usage = %#v", snapshot.Usage)
 	}
 }
 

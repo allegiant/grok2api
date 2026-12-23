@@ -15,16 +15,14 @@ const (
 	DefaultDegradeMinOutput = int64(32)
 )
 
-// ClassifyOutputSpeed matches the quality-guard panel formula:
-// output tokens / GenerationWindowMS. In fail-closed mode, short generation
-// windows with a soft-or-higher rate are buffered_burst; otherwise the hard
-// and soft thresholds apply in that order.
+// ClassifyOutputSpeed uses the quality-guard panel measurement.
+// In fail-closed mode, short windows at or above the soft threshold
+// count as buffered_burst. Otherwise the hard and soft thresholds apply.
 func ClassifyOutputSpeed(outputTokens, reasoningTokens, firstTokenMS, durationMS int64, softTPS, hardTPS float64, minGenMS int64, failClosed bool) (class string, tps float64, genMS int64) {
-	genMS = GenerationWindowMS(firstTokenMS, durationMS, reasoningTokens)
+	tps, genMS = MeasureOutputSpeed(outputTokens, reasoningTokens, firstTokenMS, durationMS)
 	if genMS <= 0 || outputTokens <= 0 {
 		return "", 0, genMS
 	}
-	tps = OutputTokensPerSecond(outputTokens, reasoningTokens, firstTokenMS, durationMS)
 	if failClosed && minGenMS > 0 && genMS < minGenMS && tps >= softTPS {
 		return DegradeClassBurst, tps, genMS
 	}
@@ -37,8 +35,8 @@ func ClassifyOutputSpeed(outputTokens, reasoningTokens, firstTokenMS, durationMS
 	return "", tps, genMS
 }
 
-// GenerationWindowMS is the Token/s denominator shared by the audit panel,
-// dashboard, probes, and quality guard.
+// GenerationWindowMS returns the initial observation window before matching
+// the reported reasoning and non-reasoning token counts to their intervals.
 //
 // Normally that is duration − first token. Older audit rows may have measured
 // first token only when buffered reasoning was finally flushed. For rows that
@@ -62,10 +60,32 @@ func GenerationWindowMS(firstTokenMS, durationMS, reasoningTokens int64) int64 {
 	return generationMS
 }
 
-func OutputTokensPerSecond(outputTokens, reasoningTokens, firstTokenMS, durationMS int64) float64 {
+// MeasureOutputSpeed returns the rate and the time window used to compute it.
+// When most output is reasoning and the first event arrives past halfway,
+// buffered reasoning may already have been generated before the event. Take
+// the higher of the whole-request rate and the non-reasoning stream rate so
+// a long first-token wait cannot hide fast visible output. Subsecond flushes
+// keep GenerationWindowMS's existing full-duration fallback.
+func MeasureOutputSpeed(outputTokens, reasoningTokens, firstTokenMS, durationMS int64) (float64, int64) {
 	generationMS := GenerationWindowMS(firstTokenMS, durationMS, reasoningTokens)
 	if outputTokens <= 0 || generationMS <= 0 {
-		return 0
+		return 0, generationMS
 	}
-	return float64(outputTokens) * 1000 / float64(generationMS)
+	if generationMS < firstTokenMS && reasoningTokens > 0 && reasoningTokens <= outputTokens {
+		visible := outputTokens - reasoningTokens
+		if reasoningTokens > visible {
+			streamRate := float64(visible) * 1000 / float64(generationMS)
+			wholeRate := float64(outputTokens) * 1000 / float64(durationMS)
+			if streamRate > wholeRate {
+				return streamRate, generationMS
+			}
+			return wholeRate, durationMS
+		}
+	}
+	return float64(outputTokens) * 1000 / float64(generationMS), generationMS
+}
+
+func OutputTokensPerSecond(outputTokens, reasoningTokens, firstTokenMS, durationMS int64) float64 {
+	tps, _ := MeasureOutputSpeed(outputTokens, reasoningTokens, firstTokenMS, durationMS)
+	return tps
 }

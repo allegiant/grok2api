@@ -20,12 +20,20 @@ your own traffic before allowing automatic quarantine.
 
 ## How it works
 
-1. Passive mode polls recent successful streaming audits and computes the same
-   speed shown by the grok2api panel: `output / generation window`.
-   `output` includes reasoning tokens. The window is `duration - first token`,
-   except when that tail is both shorter than the first-token wait and under
-   1s: then the full duration is used so buffered thinking is not assigned to
-   a few milliseconds.
+1. Passive audits, active probes and the panel normally divide all output
+   tokens by the time from the first generation event to completion.
+   - If reasoning tokens are present and the first event arrives past halfway,
+     a remaining interval under one second uses the full request duration.
+   - For the same late arrival with at least one second remaining and more
+     than half the output in reasoning tokens, use the higher of two rates.
+     Compare all output over the full request with non-reasoning output over
+     the remaining interval. This accounts for buffered reasoning while
+     keeping fast visible output detectable.
+   - Zero-reasoning streams keep their original window. Marker checks,
+     reasoning floors and billed token counts are unchanged. The
+     `quality_probe_timing` log reports milliseconds from request start to
+     the first reasoning event, first visible text and completion. Missing
+     events are recorded as -1.
 2. Active mode calls a quality-guard-only internal probe endpoint. The scoped
    credential cannot access account exports, administrator management, or the
    rest of the administrator API.
