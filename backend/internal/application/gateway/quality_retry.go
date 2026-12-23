@@ -478,6 +478,7 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 type qualityRequest struct {
 	hosted          bool
 	toolRetryChoice string
+	revision        *toolRevision
 	localShell      bool
 	hostedShell     bool
 	hasToolResult   bool
@@ -523,6 +524,9 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 		// A later user message starts a new turn, even with tools in the history.
 		request.afterToolResult = isQualityToolResult(kind)
 		request.hasToolResult = request.hasToolResult || request.afterToolResult
+	}
+	if request.afterToolResult && !request.hosted {
+		request.revision = inspectToolRevision(payload, items)
 	}
 	return request
 }

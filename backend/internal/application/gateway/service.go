@@ -1047,9 +1047,11 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		return nil, err
 	}
 	var turn *continuationAttempt
+	var revision *toolRevision
 	if qualityHoldEnabled && qualityCrossAccountReplay && qualityInput.afterToolResult &&
 		operation == audit.OperationResponses && route.Provider == accountdomain.ProviderBuild &&
 		input.ForcedAccountID == 0 && !input.ThinkingRecovery {
+		revision = qualityInput.revision
 		turn, err = s.beginContinuation(ctx, auditBase, startedAt, reasoningReplayKey, input.Body)
 		if err != nil {
 			return nil, err
@@ -1773,6 +1775,7 @@ attemptLoop:
 					defaultReasoningEffort: normalizedMetadata.DefaultReasoningEffort,
 					localShell:             qualityInput.localShell && !qualityInput.hostedShell,
 					replyMatch:             qualityReplyMatch{previous: qualityInput.previousReply},
+					revision:               toolRevisionScan{request: revision},
 					fence:                  qualityFenceScan{candidate: qualityInput.afterToolResult},
 				}
 				peekStarted := time.Now()
@@ -1861,6 +1864,14 @@ attemptLoop:
 				}
 				exhaustion := holdCfg.OnExhausted
 				message := errQualityDegraded.Error()
+				if observation.rule == qualityRepeatedSubmissionRule || observation.rule == qualityRepeatedLookupRule {
+					// A repeat after a revision warrants at most one replacement,
+					// never an account strike or a fallback to a stale submission.
+					holdCfg.MaxAttempts = min(holdCfg.MaxAttempts, qualityAccountAttempts+1)
+					exhaustion = qualityRetryFailClosed
+					message = "上游在收到修订后重复了历史工具调用"
+					discardFallback(true)
+				}
 				if observation.rule == qualityEmptyOutputRule || observation.rule == qualityBareFenceRule {
 					// Neither a usage-only response nor a bare fence is a usable fallback.
 					exhaustion = qualityRetryFailClosed

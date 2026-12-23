@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"strings"
 	"unicode"
@@ -193,8 +192,8 @@ func inspectDiagnosticTools(body []byte) *diagnosticToolContext {
 				return nil
 			}
 			if item.CallID != "" && item.Name != "" {
-				if args, ok := diagnosticArguments(item.Arguments); ok {
-					calls[item.CallID] = diagnosticCallDigest(item.Name, args)
+				if args, ok := provider.FunctionArguments(item.Arguments); ok {
+					calls[item.CallID] = provider.FunctionCallDigest(item.Name, args)
 				}
 			}
 		case "function_call_output":
@@ -206,31 +205,6 @@ func inspectDiagnosticTools(body []byte) *diagnosticToolContext {
 	}
 	ctx.literals = diagnosticResultLiterals(latest)
 	return ctx
-}
-
-func diagnosticArguments(raw json.RawMessage) (map[string]any, bool) {
-	if jsonValueKind(raw) == "string" {
-		var encoded string
-		if json.Unmarshal(raw, &encoded) != nil {
-			return nil, false
-		}
-		raw = []byte(encoded)
-	}
-	// Keep adjacent large integers distinct. Reject null and trailing values.
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	var args map[string]any
-	if decoder.Decode(&args) != nil || args == nil || decoder.Decode(new(any)) != io.EOF {
-		return nil, false
-	}
-	return args, true
-}
-
-func diagnosticCallDigest(name string, args map[string]any) [32]byte {
-	// encoding/json sorts object keys. Call IDs and insignificant whitespace
-	// vary across attempts and must not split otherwise equal groups.
-	canonical, _ := json.Marshal([]any{name, args})
-	return sha256.Sum256(canonical)
 }
 
 // Lexical evidence only. A token may be irrelevant or a value may have been
@@ -296,12 +270,12 @@ func (b *diagnosticToolBatch) summary(terminal bool) slog.Value {
 				undeclared++
 			}
 		}
-		args, ok := diagnosticArguments(item.Arguments)
+		args, ok := provider.FunctionArguments(item.Arguments)
 		if !ok {
 			invalid++
 			continue
 		}
-		digest := diagnosticCallDigest(item.Name, args)
+		digest := provider.FunctionCallDigest(item.Name, args)
 		if item.Name != "" {
 			batch = append(batch, digest[:]...)
 			if seen[digest] {

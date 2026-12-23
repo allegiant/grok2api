@@ -42,6 +42,7 @@ type qualityScanState struct {
 	defaultReasoningEffort          string
 	textDeadline                    time.Time // Set only for native Responses with a known reasoning effort.
 	replyMatch                      qualityReplyMatch
+	revision                        toolRevisionScan
 	fence                           qualityFenceScan
 	finalZeroReasoningOutput        *int64
 	nonTextOutput                   bool // Non-text evidence other than a client tool call or its arguments.
@@ -147,9 +148,21 @@ func (o qualityObservation) LogValue() slog.Value {
 
 func (s *qualityScanState) classify(sig QualityStreamSignals, cfg QualityRetryRuntime) (QualityVerdict, qualityObservation) {
 	verdict, rule := classifyQualityHold(sig, cfg.MinOutputTokens, cfg.LateTextMinOutputTokens)
+	// A reasoning item can arrive before the arguments, even after the hold
+	// timer. Keep this one kind of pending turn private until we can compare
+	// the complete call. Preserve stronger zero-reasoning and timeout rules.
+	if s.revision.request != nil && s.reasoningExpected && !s.nonTextOutput && !sig.OtherOutput && sig.VisibleTokens == 0 {
+		if !sig.Terminal && verdict == QualityDeliver {
+			verdict, rule = QualityWait, ""
+		}
+		if rule == "tool_call" && sig.ReasoningExpected && (s.revision.rule == qualityRepeatedSubmissionRule ||
+			s.revision.rule == qualityRepeatedLookupRule && sig.ExplicitZeroReasoning && !sig.HasThinking && sig.ReasoningTokens == 0) {
+			verdict, rule = QualityWithhold, s.revision.rule
+		}
+	}
 	// An opt-in tool turn may be waiting on an actual invocation. Preserve
 	// the original handoff deadline once a real summary has already started.
-	if s.awaitToolChoice && sig.HoldExpired && !sig.Terminal && sig.HasReasoningDelta {
+	if s.awaitToolChoice && s.revision.request == nil && sig.HoldExpired && !sig.Terminal && sig.HasReasoningDelta {
 		verdict, rule = QualityDeliver, "reasoning_delta"
 	}
 	// A completed response can spend every output token on private reasoning.
@@ -695,6 +708,9 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		state.noteAggregateRunes(state.contentPartRunes(event.Part))
 	case "response.output_item.added", "response.output_item.done":
 		noteResponsesReasoningItem(state, event.Item)
+		if event.Type == "response.output_item.done" && event.Item.Type != "reasoning" && state.revision.request != nil {
+			state.revision.observe([]qualityResponsesOutputItem{event.Item}, false)
+		}
 		if state.awaitToolChoice && event.Type == "response.output_item.done" && event.Item.Type == "message" {
 			// Some streams only carry usage in response.completed. Accept one
 			// complete assistant message from the item stream in that case.
@@ -745,12 +761,16 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		// non-text output included in the same usage total.
 		state.nonTextOutput = true
 	}
-	if state.awaitToolChoice && event.Type == "response.completed" {
+	if (state.awaitToolChoice || state.revision.request != nil) && event.Type == "response.completed" {
 		if event.Response == nil || event.Response.Status != "" && event.Response.Status != "completed" ||
 			len(event.Response.Error) > 0 && string(event.Response.Error) != "null" {
 			state.awaitToolChoice = false
+			state.revision = toolRevisionScan{}
 		} else if len(event.Response.Output) != 0 {
-			state.completedTextOnly = completedAssistantText(event.Response.Output)
+			state.revision.observe(event.Response.Output, true)
+			if state.awaitToolChoice {
+				state.completedTextOnly = completedAssistantText(event.Response.Output)
+			}
 		}
 	}
 	if event.Response != nil {

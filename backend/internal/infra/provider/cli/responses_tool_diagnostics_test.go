@@ -196,7 +196,7 @@ func TestToolDiagnosticsScalarConstraints(t *testing.T) {
 		{`{"i":1e-1}`, 1, 1},
 		{`{"i":10,"s":null}`, 0, 1},
 	} {
-		args, valid := diagnosticArguments(json.RawMessage(tc.args))
+		args, valid := provider.FunctionArguments(json.RawMessage(tc.args))
 		result, checked := checkDiagnosticSchema(json.RawMessage(schema), args)
 		if !valid || !checked || result.mismatched != tc.types || result.outsideChoices != tc.choices {
 			t.Errorf("constraint result %+v, want types=%d choices=%d", result, tc.types, tc.choices)
