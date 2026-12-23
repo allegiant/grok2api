@@ -205,6 +205,7 @@ qualityGuard:
   activeInterval: 45m
   requestRetry:
     enabled: true
+    retryBudget: 75s
     autoDisable: true
     lateTextMinOutputTokens: 6
     zeroReasoningToolEfforts: [low, high, xhigh]
@@ -220,6 +221,9 @@ qualityGuard:
 		t.Fatalf("qualityGuard = %#v", value.QualityGuard)
 	}
 	retry := value.QualityGuard.RequestRetry
+	if retry.RetryBudget.Value() != 75*time.Second {
+		t.Fatalf("loaded retry budget = %v, want 75s", retry.RetryBudget)
+	}
 	if retry.LateTextMinOutputTokens != 6 {
 		t.Fatalf("loaded late text threshold = %d, want 6", retry.LateTextMinOutputTokens)
 	}
@@ -231,6 +235,9 @@ qualityGuard:
 func TestDefaultQualityGuardRequestRetryContract(t *testing.T) {
 	t.Parallel()
 	got := defaultConfig().QualityGuard.RequestRetry
+	if got.RetryBudget.Value() != 45*time.Second {
+		t.Fatalf("default retry budget = %v, want 45s", got.RetryBudget)
+	}
 	if got.LateTextMinOutputTokens != 4 {
 		t.Fatalf("default late text threshold = %d, want 4", got.LateTextMinOutputTokens)
 	}
@@ -251,6 +258,7 @@ func TestAutoDisableValidatesRequestPolicyWithoutSidecar(t *testing.T) {
 		change func(*QualityGuardConfig)
 	}{
 		{"retry limit", func(c *QualityGuardConfig) { c.RequestRetry.MaxAttempts = 7 }},
+		{"negative retry budget", func(c *QualityGuardConfig) { c.RequestRetry.RetryBudget = -1 }},
 		{"hold timeout", func(c *QualityGuardConfig) { c.RequestRetry.HoldTimeout = Duration(time.Minute) }},
 		{"output floor", func(c *QualityGuardConfig) { c.RequestRetry.MinOutputTokens = 1 }},
 		{"negative late text floor", func(c *QualityGuardConfig) { c.RequestRetry.LateTextMinOutputTokens = -1 }},

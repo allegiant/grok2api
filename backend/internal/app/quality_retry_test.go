@@ -61,6 +61,9 @@ func TestDegradedAccountSwitchAppliesAndRestoresRequestRetryPolicy(t *testing.T)
 					t.Fatal(err)
 				}
 				wantEnabled := retryEnabled || autoDisable
+				if applied.RetryBudget != 45*time.Second {
+					t.Fatalf("hot reload changed retry budget to %v", applied.RetryBudget)
+				}
 				if applied.Enabled != wantEnabled || applied.AutoDisable != autoDisable || applied.LateTextMinOutputTokens != 5 {
 					t.Fatalf("hot reload: autoDisable=%t runtime=%#v", autoDisable, applied)
 				}
@@ -69,6 +72,9 @@ func TestDegradedAccountSwitchAppliesAndRestoresRequestRetryPolicy(t *testing.T)
 					t.Fatal(err)
 				}
 				runtime := qualityRetryRuntime(reloaded.QualityGuard)
+				if runtime.RetryBudget != 45*time.Second {
+					t.Fatalf("restart changed retry budget to %v", runtime.RetryBudget)
+				}
 				if runtime.Enabled != wantEnabled || runtime.AutoDisable != autoDisable || runtime.LateTextMinOutputTokens != 5 || reloaded.QualityGuard.RequestRetry.Enabled != retryEnabled {
 					t.Fatalf("restart: autoDisable=%t runtime=%#v", autoDisable, runtime)
 				}

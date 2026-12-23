@@ -59,6 +59,7 @@ var (
 type QualityRetryRuntime struct {
 	Enabled                 bool
 	MaxAttempts             int
+	RetryBudget             time.Duration
 	HoldTimeout             time.Duration
 	MinOutputTokens         int64
 	LateTextMinOutputTokens int64
@@ -198,6 +199,16 @@ func (s *Service) qualityRetryConfig() QualityRetryRuntime {
 		return *value
 	}
 	return normalizeQualityRetry(QualityRetryRuntime{})
+}
+
+// estimateRetry includes the first attempt and time spent routing. It only
+// gates a new attempt, so a slow stream can still finish and be verified.
+func (cfg QualityRetryRuntime) estimateRetry(elapsed time.Duration, attempts int) (estimate time.Duration, fits bool) {
+	if attempts <= 0 || cfg.RetryBudget <= 0 {
+		return 0, true
+	}
+	estimate = elapsed / time.Duration(attempts)
+	return estimate, elapsed < cfg.RetryBudget && estimate <= cfg.RetryBudget-elapsed
 }
 
 // encryptedThinkingFloor is max(minBytes, reasoningTokens*bytesPerToken).

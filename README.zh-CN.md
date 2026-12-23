@@ -362,6 +362,7 @@ qualityGuard:
   requestRetry:
     enabled: true
     maxAttempts: 6
+    retryBudget: 45s
     holdTimeout: 30s
     minOutputTokens: 8
     lateTextMinOutputTokens: 4
@@ -373,6 +374,8 @@ qualityGuard:
 ```
 
 `requestRetry` 在网关处理请求时生效，独立于 sidecar 的探测和隔离。开启 `enabled` 或 `autoDisable` 都会启用请求内质量检测，两项默认关闭。当正文达到 `minOutputTokens` 且缺少推理证据时，网关会在可安全重试的情况下换账号。尝试耗尽时，`onExhausted` 决定返回 `503 quality_degraded` 或交付暂存的有效内容。只有用量的空回复不能作为回退结果。
+
+**重试时间预算**  对启用质量检测的流式请求，网关用本次请求已耗时除以已发起的尝试次数，估算再试一次需要多久。预计总耗时超过 `retryBudget`（默认 45 秒）时，网关停止换号和同账号工具补试，记录 `quality_retry_budget_exhausted`，沿用原有的尝试耗尽处理。首轮和已开始的生成会继续，实际等待可能超过 45 秒。前两次共用 24 秒时，预计第三次需要 12 秒，仍可重试。若第一次就用了 40 秒，网关会跳过下一次尝试。设为 `0s` 可关闭时间估算。次数限制和质量检查仍然生效。
 
 **推理证据与正文速度**  纯文本流的密文默认至少需要 `max(256, reasoning_tokens × 4)` 字节。只有正数用量时，正文达到 `minOutputTokens` 或推理达到 80 个 token 会触发复核。低于门槛的非空密文也会触发复核。仅在完整结束、推理至少 80 个 token、正文估算或扣除推理后的输出达到 `minOutputTokens` 时才判断异常速度。首段到末段正文不足 2 秒，且只有密文证据，或有可见推理且推理占总输出至少 80%，会触发复核。有非空推理文本或摘要的回复在正文持续输出满 2 秒后可以提前交付。
 

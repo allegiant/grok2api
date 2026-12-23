@@ -319,6 +319,7 @@ type QualityGuardConfig struct {
 type QualityGuardRequestRetryConfig struct {
 	Enabled                 bool     `yaml:"enabled"`
 	MaxAttempts             int      `yaml:"maxAttempts"`
+	RetryBudget             Duration `yaml:"retryBudget"`
 	HoldTimeout             Duration `yaml:"holdTimeout"`
 	MinOutputTokens         int      `yaml:"minOutputTokens"`
 	LateTextMinOutputTokens int      `yaml:"lateTextMinOutputTokens"`
@@ -894,6 +895,9 @@ func validateQualityGuardRequestRetry(value QualityGuardRequestRetryConfig) erro
 	if value.MaxAttempts != 0 && (value.MaxAttempts < 1 || value.MaxAttempts > 6) {
 		return errors.New("qualityGuard.requestRetry.maxAttempts 必须在 1 到 6 之间")
 	}
+	if value.RetryBudget.Value() < 0 {
+		return errors.New("qualityGuard.requestRetry.retryBudget 不能为负数")
+	}
 	if value.ContinuationRecoveryAfter != 0 && (value.ContinuationRecoveryAfter < 1 || value.ContinuationRecoveryAfter > 6) {
 		return errors.New("qualityGuard.requestRetry.continuationRecoveryAfter 必须在 1 到 6 之间")
 	}
@@ -1060,7 +1064,8 @@ func defaultConfig() Config {
 			MinimumHealthyNodes: 3, MaxOutputTokens: 384,
 			MinimumGenerationWindow: Duration(time.Second), RotationTimeout: Duration(45 * time.Second),
 			RequestRetry: QualityGuardRequestRetryConfig{
-				MaxAttempts: 6, HoldTimeout: Duration(30 * time.Second), MinOutputTokens: 8, LateTextMinOutputTokens: 4, OnExhausted: "fail_closed",
+				MaxAttempts: 6, RetryBudget: Duration(45 * time.Second), HoldTimeout: Duration(30 * time.Second),
+				MinOutputTokens: 8, LateTextMinOutputTokens: 4, OnExhausted: "fail_closed",
 				AccountCooldown: Duration(12 * time.Hour), IdleAccountCooldown: Duration(15 * time.Minute),
 				MinEncryptedBytes: 256, EncryptedBytesPerReasoningToken: 4,
 			},

@@ -523,6 +523,7 @@ func qualityRetryRuntime(value config.QualityGuardConfig) gateway.QualityRetryRu
 		// restores the original policy without persisting a second switch.
 		Enabled:                         retry.Enabled || retry.AutoDisable || retry.ContinuationRecoveryEnabled,
 		MaxAttempts:                     retry.MaxAttempts,
+		RetryBudget:                     retry.RetryBudget.Value(),
 		HoldTimeout:                     retry.HoldTimeout.Value(),
 		MinOutputTokens:                 int64(retry.MinOutputTokens),
 		LateTextMinOutputTokens:         int64(retry.LateTextMinOutputTokens),

@@ -1066,6 +1066,16 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	// Count accounts that actually reached the upstream. Credential-only skips
 	// do not consume the quality retry budget; refreshes stay on the same account.
 	qualityAccountAttempts := 0
+	retryFitsBudget := func() bool {
+		elapsed := time.Since(startedAt)
+		estimate, fits := holdCfg.estimateRetry(elapsed, qualityAccountAttempts)
+		if !fits {
+			s.logger.Info("quality_retry_budget_exhausted", "request_id", input.RequestID,
+				"quality_attempts", qualityAccountAttempts, "elapsed_ms", elapsed.Milliseconds(),
+				"estimated_next_ms", estimate.Milliseconds(), "retry_budget_ms", holdCfg.RetryBudget.Milliseconds())
+		}
+		return fits
+	}
 	var toolCallGroups *provider.ToolCallGroups
 	if qualityHoldEnabled && operation == audit.OperationResponses && route.Provider == accountdomain.ProviderBuild {
 		toolCallGroups = &provider.ToolCallGroups{}
@@ -1361,7 +1371,8 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	toolRetryAvailable := pendingToolTurn
 attemptLoop:
 	for attempt := 0; attemptPolicy.allows(attempt); attempt++ {
-		if qualityHoldEnabled && qualityAccountAttempts >= holdCfg.MaxAttempts {
+		// Also cover transport failures and empty streams that skip the hold decision.
+		if qualityHoldEnabled && (qualityAccountAttempts >= holdCfg.MaxAttempts || !retryFitsBudget()) {
 			break
 		}
 		var lease *accountLease
@@ -1813,7 +1824,13 @@ attemptLoop:
 				}
 				response.Body = replay
 				heldObservation = observation
-				if observation.retryToolChoice && ctx.Err() == nil {
+				// Decide before releasing the lease so exhaustion follows the normal
+				// audit, verification and fail-open/closed paths for this response.
+				hasNextAccount := qualityCrossAccountReplay && attemptPolicy.hasNext(attempt) && qualityAccountAttempts < holdCfg.MaxAttempts
+				if hasNextAccount && (verdict == QualityWithhold || observation.retryToolChoice) {
+					hasNextAccount = retryFitsBudget()
+				}
+				if hasNextAccount && observation.retryToolChoice && ctx.Err() == nil {
 					// The caller marked this turn as unfinished. Nothing from the
 					// first answer has been handed off. Spend one normal attempt on
 					// the same lease, with a fresh key and no assistant text appended.
@@ -1835,7 +1852,6 @@ attemptLoop:
 						goto sendAttempt
 					}
 				}
-				hasNextAccount := qualityCrossAccountReplay && attemptPolicy.hasNext(attempt) && qualityAccountAttempts < holdCfg.MaxAttempts
 				if observation.isShortTextRetry() {
 					hasNextAccount = hasNextAccount && !retriedShortText
 					retriedShortText = true

@@ -180,6 +180,10 @@ qualityGuard:
   requestRetry:
     enabled: false
     maxAttempts: 6
+    # Estimate the next attempt from elapsed request time / upstream attempts.
+    # Skip a retry that would exceed this budget. Never cancel an active stream.
+    # Set to 0s to use only the existing attempt limits.
+    retryBudget: 45s
     holdTimeout: 30s
     # Experimental: after confirmed zero-reasoning failures on distinct accounts,
     # fork the upstream identity once while keeping client history/session unchanged.

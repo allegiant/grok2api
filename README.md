@@ -395,6 +395,7 @@ qualityGuard:
   requestRetry:
     enabled: true
     maxAttempts: 6
+    retryBudget: 45s
     holdTimeout: 30s
     minOutputTokens: 8
     lateTextMinOutputTokens: 4
@@ -406,6 +407,8 @@ qualityGuard:
 ```
 
 `requestRetry` runs on the gateway request path independently of the sidecar. Either `enabled` or `autoDisable` turns it on. Both default to off. When text reaches `minOutputTokens` without reasoning evidence, the gateway retries on another account if the request can be replayed safely. If all attempts fail, `onExhausted` selects a `503 quality_degraded` error or a held response with content. A completed usage-only response cannot serve as a fallback.
+
+**Retry budget**  For streams with quality checks enabled, the gateway estimates the next attempt by dividing elapsed request time by the number of attempts made. If the projected total exceeds `retryBudget` (45 seconds by default), the gateway skips further account changes and tool retries on the same account, logs `quality_retry_budget_exhausted`, and applies the existing exhaustion policy. The first attempt always runs. An active stream can finish after the budget expires. Two attempts taking 24 seconds in total leave room for a third at an estimated 12 seconds. A first attempt taking 40 seconds leaves too little time to retry. Set `0s` to disable the estimate. Attempt limits and quality checks still apply.
 
 **Reasoning evidence and timing**  For plain text, the default ciphertext floor is `max(256, reasoning_tokens × 4)` bytes. Usage alone triggers verification at `minOutputTokens` of text or 80 reasoning tokens. Undersized ciphertext also triggers verification without a nonempty reasoning summary or text. The burst check requires a completed response, at least 80 reasoning tokens, and at least `minOutputTokens` of estimated text or output excluding reasoning. A first-to-last text span under 2 seconds triggers verification when ciphertext is the only evidence, or when there is visible reasoning and its share of output is at least 80%. Streams with nonempty reasoning text or a summary can start delivery after 2 seconds of sustained text.
 
