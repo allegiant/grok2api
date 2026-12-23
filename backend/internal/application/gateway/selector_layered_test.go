@@ -214,6 +214,10 @@ func TestSessionThinkingRecoveryAfterPlanning(t *testing.T) {
 		Kind: repository.InvalidationAccountHealthChanged, Provider: account.ProviderBuild, AccountID: 1,
 		CooldownUntil: &expired, HealthMarker: account.LastErrorMissingThinking, PublishedAt: time.Now().UTC(),
 	})
+	// A token refresh after the strike also invalidates the credential cache.
+	s.ApplyInvalidation(repository.InvalidationEvent{
+		Kind: repository.InvalidationAccountCredentialChanged, Provider: account.ProviderBuild, AccountID: 1,
+	})
 	if lease, err := session.Acquire(t.Context(), nil, true); lease != nil || err == nil {
 		if lease != nil {
 			lease.Release()

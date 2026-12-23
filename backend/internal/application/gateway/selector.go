@@ -1848,7 +1848,11 @@ func (s *Selector) ApplyInvalidation(event repository.InvalidationEvent) {
 		s.applyHealthInvalidation(event)
 		return
 	}
-	s.clearHealthOverrides(event.Provider, event.AccountID)
+	// A credential refresh rebuilds the base cache, but requests that already
+	// hold a plan still need health updates published since that plan was built.
+	if event.Kind != repository.InvalidationAccountCredentialChanged {
+		s.clearHealthOverrides(event.Provider, event.AccountID)
+	}
 	layer := event.Layer()
 	if layer != repository.InvalidationLayerRoute && layer != repository.InvalidationLayerBase && layer != repository.InvalidationLayerOverlay {
 		return

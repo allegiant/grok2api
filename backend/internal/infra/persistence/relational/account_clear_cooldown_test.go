@@ -10,6 +10,46 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/repository"
 )
 
+func TestAccountRepositoryUpdateTokensPreservesQualityMarkers(t *testing.T) {
+	ctx := t.Context()
+	repo := NewAccountRepository(openTestDatabase(t))
+	now := time.Now().UTC()
+	until := now.Add(time.Minute)
+	for _, tc := range []struct {
+		marker, want string
+	}{
+		{account.LastErrorMissingThinking, account.LastErrorMissingThinking},
+		{account.LastErrorMissingThinkingDisabled, account.LastErrorMissingThinkingDisabled},
+		{"expired login", ""},
+	} {
+		t.Run(tc.marker, func(t *testing.T) {
+			c, _, err := repo.UpsertByIdentity(ctx, account.Credential{
+				Provider: account.ProviderBuild, Name: tc.marker, SourceKey: tc.marker,
+				EncryptedAccessToken: testEncryptedToken, Enabled: true, AuthStatus: account.AuthStatusActive,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.UpdateHealth(ctx, c.ID, c.Provider, 2, &until, tc.marker, false); err != nil {
+				t.Fatal(err)
+			}
+			got, err := repo.UpdateTokens(ctx, c.ID, "refreshed", "", now.Add(time.Hour), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.LastError != tc.want || got.FailureCount != 2 || got.CooldownUntil == nil || !got.CooldownUntil.Equal(until) {
+				t.Fatalf("after refresh marker=%q failures=%d until=%v", got.LastError, got.FailureCount, got.CooldownUntil)
+			}
+			if tc.marker == account.LastErrorMissingThinking {
+				ids, err := repo.ListThinkingRecoveryIDs(ctx, until.Add(time.Second), 4)
+				if err != nil || len(ids) != 1 || ids[0] != c.ID {
+					t.Fatalf("pending verification lost after refresh: ids=%v err=%v", ids, err)
+				}
+			}
+		})
+	}
+}
+
 func TestAccountRepositoryClearCooldownsPreservesQualityMarkers(t *testing.T) {
 	ctx := context.Background()
 	database := openTestDatabase(t)

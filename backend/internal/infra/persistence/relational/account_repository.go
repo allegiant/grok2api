@@ -2106,6 +2106,15 @@ func applyAssociationFilter(query *gorm.DB, providerValue, association string) *
 	}
 }
 
+// A successful login or a timer reset cannot establish that inference quality
+// has recovered. Preserve any current strike in the same database update.
+func preservedQualityMarker() clause.Expr {
+	return gorm.Expr(
+		"CASE WHEN last_error IN (?, ?) THEN last_error ELSE '' END",
+		account.LastErrorMissingThinking, account.LastErrorMissingThinkingDisabled,
+	)
+}
+
 func (r *AccountRepository) UpdateTokens(ctx context.Context, id uint64, accessToken, refreshToken string, expiresAt time.Time, buildBotFlagSource int) (account.Credential, error) {
 	now := time.Now().UTC()
 	refreshDueAt := account.CredentialRefreshDueAt(id, expiresAt)
@@ -2125,7 +2134,9 @@ func (r *AccountRepository) UpdateTokens(ctx context.Context, id uint64, accessT
 		if err := tx.Model(&accountCredentialModel{}).Where("account_id = ?", id).Updates(updates).Error; err != nil {
 			return err
 		}
-		return tx.Model(&accountModel{}).Where("id = ?", id).Updates(map[string]any{"auth_status": string(account.AuthStatusActive), "last_error": "", "reauth_marked_at": nil}).Error
+		return tx.Model(&accountModel{}).Where("id = ?", id).Updates(map[string]any{
+			"auth_status": string(account.AuthStatusActive), "last_error": preservedQualityMarker(), "reauth_marked_at": nil,
+		}).Error
 	}); err != nil {
 		return account.Credential{}, err
 	}
@@ -2287,10 +2298,7 @@ func (r *AccountRepository) ClearCooldowns(ctx context.Context, providerValue ac
 		return 0, repository.ErrAccountPoolMismatch
 	}
 	var clearedUntil *time.Time
-	preservedError := gorm.Expr(
-		"CASE WHEN last_error IN (?, ?) THEN last_error ELSE '' END",
-		account.LastErrorMissingThinking, account.LastErrorMissingThinkingDisabled,
-	)
+	preservedError := preservedQualityMarker()
 	type clearedHealth struct {
 		id     uint64
 		marker string
