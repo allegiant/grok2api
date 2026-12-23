@@ -13,6 +13,7 @@ import (
 )
 
 const revisionReceipt = "第一版已接收。收到修订，请基于原计划将 D 的耗时从 11 改为 5，其余任务耗时和全部依赖关系保持不变。按修订后的计划重新计算，调用 record_finish 提交第二版五个整数。"
+const exactRetryReceipt = "工具传输失败，计划内容没有变化。请原样重试，调用 record_finish，和上次提交相同的五个参数。"
 
 func rejectedSubmissionHistory() string {
 	return strings.Replace(revisionHistory, revisionReceipt, "上一版结果错误。请重新计算，调用 record_finish 重新提交。", 1)
@@ -222,6 +223,8 @@ func TestToolRevisionAllowsRefresh(t *testing.T) {
 		strings.ReplaceAll(revisionHistory, "read_plan", "get_status"),
 		strings.Replace(revisionHistory, revisionReceipt, "请先重新读取计划。"+revisionReceipt, 1),
 		strings.Replace(revisionHistory, revisionReceipt, "先执行 read_plan。"+revisionReceipt, 1),
+		strings.Replace(revisionHistory, revisionReceipt, "请先刷新计划。"+exactRetryReceipt, 1),
+		strings.Replace(revisionHistory, revisionReceipt, "先执行 read_plan。"+exactRetryReceipt, 1),
 	} {
 		rev := inspectQualityRequest([]byte(body), 8).revision
 		if rev == nil || rev.lookup != "" {
@@ -251,7 +254,7 @@ func TestToolRevisionPreciseArguments(t *testing.T) {
 
 func TestExplicitToolRetryDelivery(t *testing.T) {
 	for _, receipt := range []string{
-		"工具传输失败，计划内容没有变化。请原样重试，调用 record_finish，和上次提交相同的五个参数。",
+		exactRetryReceipt,
 		"此前提交未送达。请原样重试，调用 record_finish 重新提交结果。",
 		"Delivery failed. Call record_finish again with exactly the same arguments.",
 	} {
@@ -275,6 +278,62 @@ func TestExplicitToolRetryDelivery(t *testing.T) {
 		if err != nil || !a.Enabled || a.LastError != "" || a.CooldownUntil != nil || !strings.Contains(logs.String(), "requested_tool_resubmission") {
 			t.Fatalf("unexpected health change or missing retry diagnosis, err=%v", err)
 		}
+	}
+}
+
+func TestExplicitToolRetryLookup(t *testing.T) {
+	body := []byte(strings.Replace(revisionHistory, revisionReceipt, exactRetryReceipt, 1))
+	stale := revisionResponse(repeatedLookup, 0, 6)
+	submit := revisionResponse(repeatedSubmission, 0, 28)
+	reasoned := revisionResponse(repeatedLookup, 362, 368)
+	for _, tc := range []struct {
+		name          string
+		first, second scriptedBuildResponse
+		attempts      int
+		want          string
+	}{
+		{"retry then submit", stale, submit, 2, submit.body},
+		{"stop after one replacement", stale, stale, 2, ""},
+		{"allow lookup with reasoning", reasoned, submit, 1, reasoned.body},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQualityAttemptFixture(t, tc.first, tc.second, submit)
+			f.service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, MaxAttempts: 5, AutoDisable: true, OnExhausted: qualityRetryFailOpen})
+			var logs strings.Builder
+			f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
+			r, err := f.service.CreateResponse(t.Context(), Input{RequestID: "retry-lookup", PublicModel: "grok-4.7", ClientKey: f.key, Streaming: true, Body: body})
+			if r != nil {
+				defer r.Body.Close()
+			}
+			if tc.want == "" {
+				var failure *UpstreamFailure
+				if r != nil || !errors.As(err, &failure) || failure.Code != ErrorQualityDegraded || failure.HTTPStatus != 503 {
+					t.Fatalf("expected repeated lookup to be withheld, got %v", err)
+				}
+			} else {
+				if err != nil || r == nil {
+					t.Fatalf("missing response to retry receipt, err=%v", err)
+				}
+				data, err := io.ReadAll(r.Body)
+				r.Finalize(Usage{}, "", "")
+				if err != nil || string(data) != tc.want {
+					t.Fatalf("unexpected response to retry receipt, err=%v", err)
+				}
+			}
+			ids := f.adapter.Attempts()
+			if len(ids) != tc.attempts || len(ids) == 2 && ids[0] == ids[1] {
+				t.Fatalf("unexpected account attempts %v", ids)
+			}
+			if strings.Contains(logs.String(), qualityRepeatedLookupRule) != (tc.attempts == 2) || strings.Contains(logs.String(), "quality_verification_requested") {
+				t.Fatal("unexpected lookup diagnosis or account verification")
+			}
+			for _, id := range ids {
+				a, err := f.accounts.Get(t.Context(), id)
+				if err != nil || !a.Enabled || a.LastError != "" || a.CooldownUntil != nil {
+					t.Fatalf("unexpected account penalty on %d, err=%v", id, err)
+				}
+			}
+		})
 	}
 }
 

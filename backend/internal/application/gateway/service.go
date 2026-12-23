@@ -1865,11 +1865,11 @@ attemptLoop:
 				exhaustion := holdCfg.OnExhausted
 				message := errQualityDegraded.Error()
 				if observation.rule == qualityRepeatedSubmissionRule || observation.rule == qualityRepeatedLookupRule {
-					// A repeat after a revision warrants at most one replacement,
+					// A repeat contrary to the receipt warrants at most one replacement,
 					// never an account strike or a fallback to a stale submission.
 					holdCfg.MaxAttempts = min(holdCfg.MaxAttempts, qualityAccountAttempts+1)
 					exhaustion = qualityRetryFailClosed
-					message = "上游在收到修订后重复了历史工具调用"
+					message = "上游未按工具回执要求提交，重复了历史工具调用"
 					discardFallback(true)
 				}
 				if observation.rule == qualityEmptyOutputRule || observation.rule == qualityBareFenceRule {

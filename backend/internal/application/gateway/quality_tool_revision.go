@@ -113,12 +113,9 @@ func inspectToolRevision(payload map[string]any, items []any) *toolRevision {
 		return nil
 	}
 	revision := &toolRevision{submission: provider.FunctionCallDigest(name, args), onRepeat: onRepeat, priorCallID: callID}
-	if onRepeat == qualityRequestedRetryRule {
-		return revision
-	}
-	// A return to the immediately preceding empty lookup is a weaker signal.
-	// Consider only that one pair, within this turn, and only with explicit
-	// zero reasoning. A request to refresh the lookup itself takes precedence.
+	// An exact retry authorizes only the submission. Check the immediately
+	// preceding empty lookup on explicit zero reasoning unless the receipt
+	// asks to refresh it.
 	i := n - 3
 	for i >= 1 {
 		item, _ := items[i].(map[string]any)
