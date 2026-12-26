@@ -32,6 +32,13 @@ func (g *ConcurrencyGate) UpdateLimit(limit int) {
 	g.mu.Unlock()
 }
 
+// Active reports client requests currently admitted by the inference gate.
+func (g *ConcurrencyGate) Active() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.active
+}
+
 // Middleware 返回绑定当前 Gate 状态的 Gin 中间件。
 func (g *ConcurrencyGate) Middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {

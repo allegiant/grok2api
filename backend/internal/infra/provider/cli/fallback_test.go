@@ -103,6 +103,38 @@ func TestForwardResponsePrimary403Fallback200Activates(t *testing.T) {
 	}
 }
 
+func TestSingleAttemptPreservesFirstBuildResponse(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden, http.StatusTooManyRequests, http.StatusFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			adapter, encrypted := newFallbackTestAdapter(t)
+			calls := 0
+			adapter.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls != 1 || req.URL.Host != "primary.test" || req.GetBody != nil {
+					t.Fatalf("unexpected call %d to %s, replayable=%t", calls, req.URL, req.GetBody != nil)
+				}
+				resp := jsonResponse(status, `{"error":"Could not decrypt the provided encrypted_content. Ensure the value is unmodified."}`, req)
+				resp.Header.Set("Location", "/redirected")
+				resp.Header.Set("Retry-After", "1800")
+				return resp, nil
+			})
+			response, err := adapter.ForwardResponse(t.Context(), provider.ResponseResourceRequest{
+				Credential: account.Credential{ID: 11, Provider: account.ProviderBuild, EncryptedAccessToken: encrypted},
+				Billing:    &account.Billing{MonthlyLimit: 100}, Method: http.MethodPost, Path: "/responses", Model: "grok-4.7",
+				Body:          []byte(`{"model":"grok-4.7","input":[{"type":"reasoning","encrypted_content":"opaque"},{"role":"user","content":"continue"}]}`),
+				IdempotencyID: "probe", Streaming: true, SingleAttempt: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			if calls != 1 || response.StatusCode != status || response.Header.Get("Retry-After") != "1800" {
+				t.Fatalf("calls=%d status=%d headers=%v", calls, response.StatusCode, response.Header)
+			}
+		})
+	}
+}
+
 func TestForwardResponseBlockedAccountDoesNotProbeXAI(t *testing.T) {
 	adapter, encrypted := newFallbackTestAdapter(t)
 	marker := &fallbackMarkerStub{}

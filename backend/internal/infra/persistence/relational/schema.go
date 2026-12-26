@@ -44,6 +44,8 @@ var schemaModels = []any{
 	&accountModelSyncStateModel{},
 	&accountModelQuotaBlockModel{},
 	&continuationRecoveryModel{},
+	&poolInspectionModel{},
+	&poolInspectionBudgetModel{},
 	&accountEgressLeaseBlockModel{},
 	&clientKeyModel{},
 	&clientKeyModelPermission{},
@@ -160,6 +162,9 @@ func (d *Database) initializeSchema(ctx context.Context) error {
 	}
 	if migrateErr != nil {
 		return fmt.Errorf("初始化数据库表: %w", migrateErr)
+	}
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&poolInspectionBudgetModel{ID: 1}).Error; err != nil {
+		return fmt.Errorf("初始化账号池巡检预算: %w", err)
 	}
 	if hadGlobalSubscriptionProxy {
 		if err := d.migratePerSourceSubscriptionProxy(ctx); err != nil {

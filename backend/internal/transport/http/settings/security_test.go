@@ -162,6 +162,34 @@ func TestFreeVideoDurationCapPresenceIsPreserved(t *testing.T) {
 	}
 }
 
+func TestPoolInspectionSettingsDTO(t *testing.T) {
+	want := config.DefaultPoolInspectionConfig()
+	want.Enabled = true
+	response := newSettingsResponse(settingsapp.Snapshot{
+		Config: settingsapp.EditableConfig{PoolInspection: &want}, ContinuationCheck: "verify",
+	})
+	data, err := json.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"continuationCheck":"verify"`, `"poolInspection":{"enabled":true`, `"idleConcurrency":5`, `"dailyBudget":1200`, `"tickSeconds":15`} {
+		if !strings.Contains(string(data), field) {
+			t.Fatalf("missing field %s", field)
+		}
+	}
+	var req updateRequest
+	if err := json.Unmarshal(data, &req); err != nil {
+		t.Fatal(err)
+	}
+	got := req.Config.toApplication().PoolInspection
+	if got == nil || *got != want {
+		t.Fatalf("inspection round trip failed: %#v", got)
+	}
+	if (settingsConfigDTO{}).toApplication().PoolInspection != nil {
+		t.Fatal("missing poolInspection treated as an explicit update")
+	}
+}
+
 func TestLegacySettingsRequestMayOmitAccounts(t *testing.T) {
 	var dto settingsConfigDTO
 	if err := json.Unmarshal([]byte(`{"server":{"maxConcurrentRequests":64}}`), &dto); err != nil {

@@ -395,6 +395,12 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	if call.err != nil {
 		return nil, call.err
 	}
+	if request.SingleAttempt && !isHTTPSuccess(call.response.StatusCode) {
+		// Preserve the original rejection before reasoning recovery, plane
+		// fallback, or diagnostic body reads can replace or hide its status.
+		resp := call.response
+		return &provider.Response{StatusCode: resp.StatusCode, Status: resp.Status, Header: resp.Header.Clone(), Body: resp.Body, UpstreamURL: call.upstreamURL}, nil
+	}
 	if err := normalizeGzipResponse(call.response); err != nil {
 		return nil, err
 	}
@@ -741,7 +747,15 @@ func (a *Adapter) doResponseRequest(ctx context.Context, request provider.Respon
 	if request.Streaming && a.logger != nil && (request.Operation == conversation.OperationResponses || request.Operation == "") {
 		req, timing = traceResponsesHTTP(req)
 	}
-	resp, err := a.http.Do(req)
+	client := a.http
+	if request.SingleAttempt {
+		// Do not let the transport replay a POST with an idempotency key.
+		req.GetBody = nil
+		once := *client
+		once.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &once
+	}
+	resp, err := client.Do(req)
 	if timing != nil {
 		timing.log(a.logger, request, plane, resp, err)
 	}

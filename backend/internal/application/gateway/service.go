@@ -245,6 +245,7 @@ type Service struct {
 	continuationPauses          *resultcache.Cache[continuationKey, time.Time]
 	thinkingRecoveryKey         atomic.Uint64
 	continuationCheck           *continuationMonitor
+	pool                        *poolInspector
 }
 
 type teamModelRateLimit struct {
@@ -1427,7 +1428,11 @@ attemptLoop:
 				selection, err = s.selector.beginSelectionSessionForKey(ctx, route.Provider, route.ID, route.UpstreamModel, quotaMode, affinityKey, excluded, !quotaProbeAttempted, accountScope)
 			}
 			if err == nil {
-				lease, err = selection.Acquire(ctx, excluded, !quotaProbeAttempted)
+				selectionCtx := ctx
+				if qualityInput.afterToolResult && !qualityInput.hosted && route.UpstreamModel == thinkingRecoveryModel {
+					selectionCtx = s.pool.rankTools(ctx)
+				}
+				lease, err = selection.Acquire(selectionCtx, excluded, !quotaProbeAttempted)
 			}
 		}
 		timing.markSelection(time.Since(selectionStarted))

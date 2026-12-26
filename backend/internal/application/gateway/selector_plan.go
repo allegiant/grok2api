@@ -20,6 +20,7 @@ type candidateScore struct {
 	quotaAvailable    bool
 	billingFresh      bool
 	inFlight          int
+	toolReliability   int
 	remaining         float64
 	lastSelected      time.Time
 }
@@ -100,6 +101,9 @@ func candidateScoreBetter(values []account.RoutingCandidate, leftScore, rightSco
 	if leftScore.inFlight != rightScore.inFlight {
 		return leftScore.inFlight < rightScore.inFlight
 	}
+	if leftScore.toolReliability != rightScore.toolReliability {
+		return leftScore.toolReliability > rightScore.toolReliability
+	}
 	if leftScore.remaining != rightScore.remaining {
 		return leftScore.remaining > rightScore.remaining
 	}
@@ -174,6 +178,7 @@ func (s *Selector) planCandidateIndexesWithHints(ctx context.Context, values []a
 		}
 	}
 
+	ranks, _ := ctx.Value(inspectionRanksKey{}).(inspectionRanks)
 	s.selectionMu.RLock()
 	scores := make([]candidateScore, 0, length)
 	for position := range length {
@@ -195,6 +200,7 @@ func (s *Selector) planCandidateIndexesWithHints(ctx context.Context, values []a
 			index: index, tier: tierOrderRank(tierOrder, candidate.Credential.WebTier),
 			webCatalogSupport: candidate.Credential.Provider == account.ProviderWeb && len(tierOrder) > 0 && webTierInOrder(tierOrder, candidate.Credential.WebTier),
 			preferFreeBuild:   preferFreeBuild && candidate.IsKnownFreeBuild(),
+			toolReliability:   ranks[candidate.Credential.ID],
 			inFlight:          inFlight[position], lastSelected: s.lastSelectedAt[candidate.Credential.ID],
 		}
 		// 只有真实上游快照能够证明账号具备该模式额度。历史默认值和

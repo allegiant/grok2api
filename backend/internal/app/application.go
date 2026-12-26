@@ -381,6 +381,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 	quotaRecoveryService := quotarecoveryapp.NewService(logger, quotaQueue, accountService, cfg.Provider.Web.RecoveryBackoffBase.Value(), cfg.Provider.Web.RecoveryBackoffMax.Value())
 	quotaRecoveryService.SetBulkPool(syncPool)
 	inferenceConcurrency := httpmiddleware.NewConcurrencyGate(cfg.Server.MaxConcurrentRequests)
+	gatewayService.ConfigurePoolInspection(cfg.PoolInspection, inferenceConcurrency.Active)
 	var notifySettings func(context.Context)
 	if settingsBus != nil {
 		notifySettings = func(notifyCtx context.Context) {
@@ -393,6 +394,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 	}
 	settingsService := settingsapp.NewService(cfg, settingsUpdatedAt, settingsRevision, runtimeSettingsRepo, notifySettings, func(next config.Config) {
 		inferenceConcurrency.UpdateLimit(next.Server.MaxConcurrentRequests)
+		gatewayService.UpdatePoolInspection(next.PoolInspection)
 		bulkPool.UpdateLimit(maxBatchConcurrency(next.Batch))
 		importPool.UpdateLimit(next.Batch.ImportConcurrency)
 		conversionPool.UpdateLimit(next.Batch.ConversionConcurrency)
@@ -617,6 +619,7 @@ func (a *Application) Run(ctx context.Context) error {
 	})
 	startBackground("thinking_recovery", a.gateway.RunThinkingRecovery)
 	startBackground("continuation_check", a.gateway.RunContinuationCheck)
+	startBackground("pool_inspection", a.gateway.RunPoolInspection)
 	startBackground("continuation_recovery", a.gateway.RunContinuationRecovery)
 	startBackground("billing_reservation_cleanup", func(taskCtx context.Context) error {
 		a.runPeriodicTask(taskCtx, 10*time.Minute, "billing_reservation_cleanup", func(runCtx context.Context) error {

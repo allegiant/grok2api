@@ -34,6 +34,10 @@ func referenceOutcome(grade probeOutcome, usage Usage, streamedSummary bool) pro
 // Use generated data only. The two prior exchanges contain the correct answers
 // for their own tickets, never for the tickets being checked.
 func inventoryProbe(seed uint64) ([]byte, map[string]inventoryAnswer) {
+	return inventoryProbeWithRows(seed, 650)
+}
+
+func inventoryProbeWithRows(seed uint64, rowCount int) ([]byte, map[string]inventoryAnswer) {
 	type obj = map[string]any
 	rng := rand.New(rand.NewPCG(seed, 173))
 	names := []string{"lookup_north", "lookup_central", "lookup_south"}
@@ -52,8 +56,8 @@ func inventoryProbe(seed uint64) ([]byte, map[string]inventoryAnswer) {
 		}
 		tools = append(tools, obj{"type": "function", "name": name, "description": "Validate this warehouse's ticket. Supply units = opening + received - shipped + adjustment.", "parameters": obj{"type": "object", "properties": props, "required": []string{"batch", "row", "units"}, "additionalProperties": false}})
 		fmt.Fprintf(&prompt, "ORIGINAL %s INVENTORY\n", name)
-		rows := rng.Perm(650)[:3]
-		for i := 0; i < 650; i++ {
+		rows := rng.Perm(rowCount)[:3]
+		for i := 0; i < rowCount; i++ {
 			a, b, c := 500+rng.IntN(500), 100+rng.IntN(300), 100+rng.IntN(300)
 			fmt.Fprintf(&prompt, "row=%03d | opening=%d | received=%d | shipped=%d\n", i+1, a, b, c)
 			for j, row := range rows {

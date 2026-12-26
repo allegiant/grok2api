@@ -21,6 +21,7 @@ type continuationSample struct {
 	invalid, tool, incomplete, eligible, firstTurn bool
 	metered, streamedSummary                       bool
 	textRunes                                      int
+	finalInputTokens                               int64
 }
 
 type continuationSignal string
@@ -116,6 +117,9 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		signal = zeroTool
 	}
 	target := continuationTarget{c.Provider, c.ID, route, quota, scope}
+	if signal == withSummary && st.continuation.eligible && st.continuation.tool {
+		s.pool.deferRoutine(c.ID, time.Now())
+	}
 	if s.continuationCheck.observe(time.Now(), target, st.responseID, signal) {
 		if signal == textWithoutSummary || signal == withoutSummary {
 			signal = repeatedMissingSummary
@@ -231,6 +235,9 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 	}
 	result, usage, attempts := s.verifyContinuation(ctx, j.target, j)
 	current := m.current(j, true)
+	if current && result == probePassed {
+		s.pool.recordPass(ctx, j.target)
+	}
 	s.logger.Info("continuation_check_result", "account_id", j.target.id, "provider", j.target.provider,
 		"signal", j.signal, "outcome", result, "attempts", attempts, "current", current, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
 	if current && ctx.Err() == nil && m.cooldown && result == probeWrongTool {
@@ -323,17 +330,21 @@ func checkInventory(raw []byte, want map[string]inventoryAnswer) (probeOutcome, 
 }
 
 func scanInventory(raw []byte, want map[string]inventoryAnswer, sample *continuationSample) (probeOutcome, Usage, bool) {
+	return scanInventoryMinimum(raw, want, sample, 25000)
+}
+
+func scanInventoryMinimum(raw []byte, want map[string]inventoryAnswer, sample *continuationSample, minimum int64) (probeOutcome, Usage, bool) {
 	state := qualityScanState{protocol: qualityProtocolResponses, continuation: sample}
 	ObserveQualityChunk(&state, raw)
 	ObserveQualityChunk(&state, []byte{'\n'})
 	usage := state.usage
-	if state.continuation.invalid || usage.InputTokens < 25000 || usage.OutputTokens <= 0 || usage.ResponseModel != thinkingRecoveryModel {
+	if state.continuation.invalid || usage.InputTokens < minimum || usage.OutputTokens <= 0 || usage.ResponseModel != thinkingRecoveryModel {
 		return probeInconclusive, usage, false
 	}
 	if !state.completed {
 		return probeInconclusive, usage, state.continuation.incomplete
 	}
-	if !sample.eligible {
+	if !sample.metered || sample.finalInputTokens < minimum {
 		// Metadata in earlier events cannot substitute for final metering.
 		return probeInconclusive, usage, false
 	}

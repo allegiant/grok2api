@@ -100,6 +100,9 @@ func (s *Service) finishContinuationRecovery(ctx context.Context, h account.Cont
 	if changed {
 		s.invalidateContinuation(h)
 	}
+	if changed && outcome == probePassed {
+		s.pool.recordPass(ctx, continuationTarget{provider: h.Provider, id: h.AccountID})
+	}
 	s.logger.Info("continuation_recovery_result", "account_id", h.AccountID, "provider", h.Provider, "model", h.UpstreamModel,
 		"outcome", outcome, "attempts", attempts, "current", changed, "stage", stage, "next_probe_at", next,
 		"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)

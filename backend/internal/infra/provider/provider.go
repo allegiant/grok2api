@@ -378,6 +378,9 @@ type ResponseResourceRequest struct {
 	// ClientFunctionsOnly keeps both legs of an opted-in tool retry free of
 	// injected hosted tools, including on accounts that normally enable them.
 	ClientFunctionsOnly bool
+	// SingleAttempt limits a background inspection to one inference POST.
+	// The scheduler must see the original status, including a 402 or 429.
+	SingleAttempt bool `json:"-"`
 	// DefaultReasoningSummary lets monitored native streams request a concise
 	// summary when the client supplied an effort but no summary preference.
 	DefaultReasoningSummary bool

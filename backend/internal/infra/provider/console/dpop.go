@@ -313,9 +313,10 @@ func (a *Adapter) doDPoPRequestWithContentType(
 }
 
 type dpopRequestOptions struct {
-	contentType string
-	accept      string
-	referer     string
+	contentType   string
+	accept        string
+	referer       string
+	singleAttempt bool
 	// skipAPIKey disables x-apikey injection for Console management RPCs such
 	// as CreateApiKey, which run before any key exists.
 	skipAPIKey bool
@@ -385,6 +386,11 @@ func (a *Adapter) doDPoPRequestWithOptions(
 		}
 		if err := applyDPoPAuthorization(request, session); err != nil {
 			return nil, err
+		}
+		if options.singleAttempt {
+			request.GetBody = nil
+			// Skip both the 401 DPoP replay and 403/429 API key repair.
+			return lease.DoDeferredForbidden(request)
 		}
 		response, err := lease.DoDeferredForbidden(request)
 		if err != nil {

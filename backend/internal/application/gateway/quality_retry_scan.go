@@ -714,6 +714,9 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 			}
 			sample.metered = u != nil && u.InputTokens > 0 && u.OutputTokens > 0 && event.Response.Model == thinkingRecoveryModel
 			sample.eligible = sample.metered && u.InputTokens >= 25000
+			if sample.metered {
+				sample.finalInputTokens = u.InputTokens
+			}
 			if sample.metered && completedAssistantText(event.Response.Output) {
 				for _, item := range event.Response.Output {
 					if item.Type == "message" {

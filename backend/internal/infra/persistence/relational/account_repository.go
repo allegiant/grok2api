@@ -1435,6 +1435,11 @@ func upsertKnownAccountByIdentity(tx *gorm.DB, value account.Credential, existin
 		if err := tx.Save(&row).Error; err != nil {
 			return repository.AccountUpsertResult{}, accountModel{}, err
 		}
+		if existing.IdentityKey != row.IdentityKey || existing.SourceKey != row.SourceKey {
+			if err := tx.Where("account_id = ?", row.ID).Delete(&poolInspectionModel{}).Error; err != nil {
+				return repository.AccountUpsertResult{}, accountModel{}, err
+			}
+		}
 		if _, err := deleteInvalidEgressLeaseBlocksForAccount(tx, row); err != nil {
 			return repository.AccountUpsertResult{}, accountModel{}, err
 		}
@@ -1474,7 +1479,7 @@ func (r *AccountRepository) Update(ctx context.Context, value account.Credential
 	var storedProvider account.Provider
 	if err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var existing accountModel
-		if err := tx.Select("id", "identity_key", "created_at", "provider", "auth_status", "reauth_marked_at").First(&existing, value.ID).Error; err != nil {
+		if err := tx.Select("id", "identity_key", "source_key", "user_id", "team_id", "email", "created_at", "provider", "auth_status", "reauth_marked_at").First(&existing, value.ID).Error; err != nil {
 			return err
 		}
 		storedProvider = account.Provider(existing.Provider)
@@ -1487,6 +1492,11 @@ func (r *AccountRepository) Update(ctx context.Context, value account.Credential
 		applyReauthMarkedAtTransition(&row, existing)
 		if err := tx.Save(&row).Error; err != nil {
 			return err
+		}
+		if existing.SourceKey != row.SourceKey || existing.UserID != row.UserID || existing.TeamID != row.TeamID || existing.Email != row.Email {
+			if err := tx.Where("account_id = ?", row.ID).Delete(&poolInspectionModel{}).Error; err != nil {
+				return err
+			}
 		}
 		if _, err := deleteInvalidEgressLeaseBlocksForAccount(tx, row); err != nil {
 			return err

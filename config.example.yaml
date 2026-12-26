@@ -153,6 +153,27 @@ provider:
 # 每道复核题消耗约 3.3 万输入 token。无需启动 quality-guard 容器。
 continuationCheck: "off"
 
+# [按需启用] 账号池主动巡检会额外消耗上游额度，要求 continuationCheck 为 verify 或 cooldown。
+# 管理端可在线调整。数据库已有巡检设置时，优先使用保存的设置。
+poolInspection:
+  enabled: false
+  # 空闲、低负载、正常负载的并发数依次不增，取值 1–32。
+  idleConcurrency: 5
+  lowConcurrency: 3
+  normalConcurrency: 1
+  # 业务并发阈值，1–100000，lowLoad < highLoad。高负载时暂停发起新巡检。
+  lowLoad: 3
+  highLoad: 10
+  # 健康账号占比阈值，1–100，lowPercent < targetPercent。
+  targetPercent: 30
+  lowPercent: 10
+  # 优秀、健康、可疑账号的复查间隔，1–720 小时，依次不增。
+  excellentHours: 48
+  healthyHours: 24
+  suspectHours: 2
+  dailyBudget: 1200 # 主动巡检每日最多发起的上游请求次数，1–100000
+  tickSeconds: 15   # 调度间隔，5–3600 秒
+
 # [按需启用] Grok Build 出口质量守护。仅配置后仍不会自动启动 sidecar；
 # 使用 docker compose --profile quality-guard up -d --build 启动。
 qualityGuard:

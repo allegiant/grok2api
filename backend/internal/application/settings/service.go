@@ -159,6 +159,8 @@ type AccountsConfig struct {
 	AutoDisableDegradedAccountsProvided bool
 }
 
+type PoolInspectionConfig = settingsdomain.PoolInspectionConfig
+
 // EditableConfig 聚合管理端允许修改的运行参数。
 type EditableConfig struct {
 	Server            ServerConfig
@@ -172,6 +174,7 @@ type EditableConfig struct {
 	Audit             AuditConfig
 	ClientKeyDefaults ClientKeyDefaultsConfig
 	Accounts          AccountsConfig
+	PoolInspection    *PoolInspectionConfig
 	// AccountsProvided 区分旧管理端未发送 accounts 与显式提交默认值。
 	AccountsProvided bool
 }
@@ -179,6 +182,7 @@ type EditableConfig struct {
 // Snapshot 表示当前运行设置和需要重启才能生效的字段。
 type Snapshot struct {
 	Config                   EditableConfig
+	ContinuationCheck        string
 	RecommendedProviderBuild ProviderBuildRecommendation
 	UpdatedAt                time.Time
 	Revision                 uint64
@@ -310,6 +314,13 @@ func (s *Service) ReloadPersisted(ctx context.Context) error {
 }
 
 func applyDomainConfig(base config.Config, value settingsdomain.Config) config.Config {
+	if value.PoolInspection != nil {
+		base.PoolInspection = *value.PoolInspection
+		// 运维在 YAML 关闭工具续接复核时，已保存的巡检开关不能阻止服务启动。
+		if base.ContinuationCheck == "" || base.ContinuationCheck == "off" {
+			base.PoolInspection.Enabled = false
+		}
+	}
 	// 旧版运行设置没有 Server 字段，反序列化后为零；升级时沿用当前配置默认值。
 	if value.Server.MaxConcurrentRequests > 0 {
 		base.Server.MaxConcurrentRequests = value.Server.MaxConcurrentRequests
@@ -464,11 +475,13 @@ func applyDomainConfig(base config.Config, value settingsdomain.Config) config.C
 }
 
 func toDomainConfig(value config.Config) settingsdomain.Config {
+	inspection := value.PoolInspection
 	randomDelay := value.Batch.RandomDelay.Value()
 	accountIsolatedConnections := value.Routing.AccountIsolatedConnections
 	autoDisableDegradedAccounts := value.QualityGuard.RequestRetry.AutoDisable
 	return settingsdomain.Config{
-		Server: settingsdomain.ServerConfig{MaxConcurrentRequests: value.Server.MaxConcurrentRequests},
+		PoolInspection: &inspection,
+		Server:         settingsdomain.ServerConfig{MaxConcurrentRequests: value.Server.MaxConcurrentRequests},
 		ProviderBuild: settingsdomain.ProviderBuildConfig{
 			BaseURL: value.Provider.Build.BaseURL, FallbackBaseURL: config.NormalizeBuildFallbackBaseURL(value.Provider.Build.FallbackBaseURL),
 			ClientVersion: value.Provider.Build.ClientVersion, ClientIdentifier: value.Provider.Build.ClientIdentifier,
@@ -543,6 +556,10 @@ func intPointer(value int) *int { return &value }
 func boolPointer(value bool) *bool { return &value }
 
 func (s *Service) snapshotLocked() Snapshot {
+	continuationCheck := s.cfg.ContinuationCheck
+	if continuationCheck == "" {
+		continuationCheck = "off"
+	}
 	restartRequired := []string{}
 	if s.cfg.Audit.BufferSize != s.activeBufferSize {
 		restartRequired = append(restartRequired, "audit.bufferSize")
@@ -551,7 +568,8 @@ func (s *Service) snapshotLocked() Snapshot {
 		restartRequired = append(restartRequired, "providerWeb.mediaConcurrency")
 	}
 	return Snapshot{
-		Config: toEditable(s.cfg),
+		ContinuationCheck: continuationCheck,
+		Config:            toEditable(s.cfg),
 		RecommendedProviderBuild: ProviderBuildRecommendation{
 			ClientVersion: config.RecommendedBuildClientVersion,
 			UserAgent:     config.RecommendedBuildUserAgent,
@@ -565,6 +583,9 @@ func mergeEditable(current config.Config, input EditableConfig) (config.Config, 
 		return config.Config{}, errors.New("audit.commitDelayMS 不能为负数")
 	}
 	next := current
+	if input.PoolInspection != nil {
+		next.PoolInspection = *input.PoolInspection
+	}
 	next.Server.MaxConcurrentRequests = input.Server.MaxConcurrentRequests
 	next.Provider.Build.BaseURL = strings.TrimSpace(input.ProviderBuild.BaseURL)
 	next.Provider.Build.FallbackBaseURL = config.NormalizeBuildFallbackBaseURL(input.ProviderBuild.FallbackBaseURL)
@@ -717,8 +738,10 @@ func mergeEditable(current config.Config, input EditableConfig) (config.Config, 
 }
 
 func toEditable(cfg config.Config) EditableConfig {
+	inspection := cfg.PoolInspection
 	return EditableConfig{
-		Server: ServerConfig{MaxConcurrentRequests: cfg.Server.MaxConcurrentRequests},
+		PoolInspection: &inspection,
+		Server:         ServerConfig{MaxConcurrentRequests: cfg.Server.MaxConcurrentRequests},
 		ProviderBuild: ProviderBuildConfig{
 			BaseURL: cfg.Provider.Build.BaseURL, FallbackBaseURL: config.NormalizeBuildFallbackBaseURL(cfg.Provider.Build.FallbackBaseURL),
 			ClientVersion: cfg.Provider.Build.ClientVersion, ClientIdentifier: cfg.Provider.Build.ClientIdentifier,

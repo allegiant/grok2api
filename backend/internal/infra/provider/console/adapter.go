@@ -146,6 +146,10 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	if !ok {
 		return jsonProviderResponse(http.StatusBadRequest, map[string]any{"error": map[string]any{"type": "invalid_request_error", "message": "Console 模型不存在"}}), nil
 	}
+	if request.SingleAttempt && strings.TrimSpace(request.Credential.ConsoleAPIKeyID) == "" {
+		// Inspections must not provision keys or report missing keys as egress failures.
+		return nil, errConsoleAPIKeyUnavailable
+	}
 	token, err := a.cipher.Decrypt(request.Credential.EncryptedAccessToken)
 	if err != nil {
 		return nil, err
@@ -186,7 +190,8 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		cancel()
 		return nil, err
 	}
-	response, err := a.doDPoPRequest(requestCtx, request.Credential, token, lease, http.MethodPost, consoleEndpoint(cfg.BaseURL), body, "*/*")
+	response, err := a.doDPoPRequestWithOptions(requestCtx, request.Credential, token, lease, http.MethodPost, consoleEndpoint(cfg.BaseURL), body,
+		dpopRequestOptions{accept: "*/*", singleAttempt: request.SingleAttempt})
 	if err != nil {
 		a.egress.FeedbackForScope(context.WithoutCancel(ctx), egressdomain.ScopeConsole, lease.NodeID, 0, err)
 		lease.Release()
@@ -198,7 +203,8 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	}
 	responseBodyTruncated := false
 	var rateLimit *provider.RateLimitMetadata
-	if response.StatusCode == http.StatusTooManyRequests {
+	// The inspector pauses on the first 429, even if its body is unreadable.
+	if response.StatusCode == http.StatusTooManyRequests && !request.SingleAttempt {
 		responseBodyTruncated, rateLimit, err = normalizeRateLimitResponse(response)
 		if err != nil {
 			_ = response.Body.Close()

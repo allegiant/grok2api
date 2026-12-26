@@ -2,8 +2,23 @@ import { apiRequest } from "@/shared/api/client";
 import { createObjectDecoder, decodeBooleanResult, hasShape, isArrayOf, isBoolean, isNumber, isOneOf, isOptional, isRecordOf, isString } from "@/shared/api/decoder";
 import type { SortOrder } from "@/shared/lib/table-sort";
 
+const continuationModes = ["off", "verify", "cooldown"] as const;
+const inspectionReasons = ["disabled", "starting", "paused", "budget", "busy", "ready", "empty", "waiting", "error"] as const;
+
+export type PoolInspectionStatusDTO = {
+  enabled: boolean; mode: typeof continuationModes[number]; reason: typeof inspectionReasons[number];
+  load: number; concurrency: number; running: number;
+  eligible: number; healthy: number; excellent: number; suspect: number; unknown: number; target: number; due: number;
+  used: number; budget: number; pausedUntil?: string; updatedAt?: string;
+};
+
 export type SettingsConfigDTO = {
   server: { maxConcurrentRequests: number };
+  poolInspection?: {
+    enabled: boolean; idleConcurrency: number; lowConcurrency: number; normalConcurrency: number;
+    lowLoad: number; highLoad: number; lowPercent: number; targetPercent: number;
+    excellentHours: number; healthyHours: number; suspectHours: number; dailyBudget: number; tickSeconds: number;
+  };
   providerBuild: { baseURL: string; fallbackBaseURL: string; clientVersion: string; clientIdentifier: string; tokenAuth: string; tokenAuthConfigured: boolean; userAgent: string; injectNativeSearchTools?: boolean; responseHeaderTimeout: string; streamIdleTimeout: string };
   providerWeb: {
     baseURL: string; quotaTimeout: string; chatTimeout: string; streamIdleTimeout: string; imageTimeout: string; videoTimeout: string;
@@ -111,6 +126,7 @@ export type EgressUnhealthyCleanupPreviewDTO = { nodes: number; boundAccounts: n
 
 export type SettingsSnapshotDTO = {
   config: SettingsConfigDTO;
+  continuationCheck?: typeof continuationModes[number];
   recommendedProviderBuild: { clientVersion: string; userAgent: string };
   updatedAt: string;
   revision: string;
@@ -119,6 +135,11 @@ export type SettingsSnapshotDTO = {
 
 const settingsConfigValidator = hasShape({
   server: hasShape({ maxConcurrentRequests: isNumber }),
+  poolInspection: isOptional(hasShape({
+    enabled: isBoolean, idleConcurrency: isNumber, lowConcurrency: isNumber, normalConcurrency: isNumber,
+    lowLoad: isNumber, highLoad: isNumber, lowPercent: isNumber, targetPercent: isNumber,
+    excellentHours: isNumber, healthyHours: isNumber, suspectHours: isNumber, dailyBudget: isNumber, tickSeconds: isNumber,
+  })),
   providerBuild: hasShape({ baseURL: isString, fallbackBaseURL: isString, clientVersion: isString, clientIdentifier: isString, tokenAuth: isString, tokenAuthConfigured: isBoolean, userAgent: isString, injectNativeSearchTools: isOptional(isBoolean), responseHeaderTimeout: isString, streamIdleTimeout: isString }),
   providerWeb: hasShape({
     baseURL: isString, quotaTimeout: isString, chatTimeout: isString, streamIdleTimeout: isOptional(isString), imageTimeout: isString, videoTimeout: isString,
@@ -210,12 +231,19 @@ function withSettingsDefaults(snapshot: SettingsSnapshotDTO): SettingsSnapshotDT
 }
 const decodeSettingsSnapshotRaw = createObjectDecoder<SettingsSnapshotDTO>("settings", {
   config: settingsConfigValidator,
+  continuationCheck: isOptional(isOneOf(...continuationModes)),
   recommendedProviderBuild: hasShape({ clientVersion: isString, userAgent: isString }),
   updatedAt: isString,
   revision: isString,
   restartRequired: isArrayOf(isString),
 });
 const decodeSettingsSnapshot = (value: unknown) => withSettingsDefaults(decodeSettingsSnapshotRaw(value));
+const decodePoolInspectionStatus = createObjectDecoder<PoolInspectionStatusDTO>("pool inspection", {
+  enabled: isBoolean, mode: isOneOf(...continuationModes), reason: isOneOf(...inspectionReasons),
+  load: isNumber, concurrency: isNumber, running: isNumber,
+  eligible: isNumber, healthy: isNumber, excellent: isNumber, suspect: isNumber, unknown: isNumber, target: isNumber, due: isNumber,
+  used: isNumber, budget: isNumber, pausedUntil: isOptional(isString), updatedAt: isOptional(isString),
+});
 const egressIPProbeValidator = hasShape({
   status: isOneOf("unknown", "healthy", "unhealthy"), testedAt: isOptional(isString), latencyMs: isNumber, exitIp: isOptional(isString), error: isOptional(isString),
 });
@@ -345,6 +373,10 @@ const decodeEgressProbeResult = (value: unknown): EgressProbeResultDTO => {
 
 export function getSettings(): Promise<SettingsSnapshotDTO> {
   return apiRequest("/api/admin/v1/settings", {}, decodeSettingsSnapshot);
+}
+
+export function getPoolInspectionStatus(): Promise<PoolInspectionStatusDTO> {
+  return apiRequest("/api/admin/v1/settings/pool-inspection", {}, decodePoolInspectionStatus);
 }
 
 export function updateSettings(revision: string, config: SettingsConfigDTO): Promise<SettingsSnapshotDTO> {

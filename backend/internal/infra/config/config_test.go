@@ -212,6 +212,67 @@ func TestContinuationCheckConfig(t *testing.T) {
 	}
 }
 
+func TestLoadPoolInspection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	load := func(extra string) (Config, error) {
+		t.Helper()
+		data := "secrets:\n  jwtSecret: '12345678901234567890123456789012'\n  credentialEncryptionKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='\nbootstrapAdmin:\n  password: 'password123'\n"
+		if err := os.WriteFile(path, []byte(data+extra), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+	want := PoolInspectionConfig{
+		IdleConcurrency: 5, LowConcurrency: 3, NormalConcurrency: 1, LowLoad: 3, HighLoad: 10,
+		LowPercent: 10, TargetPercent: 30, ExcellentHours: 48, HealthyHours: 24, SuspectHours: 2,
+		DailyBudget: 1200, TickSeconds: 15,
+	}
+	if cfg, err := load(""); err != nil || cfg.PoolInspection != want {
+		t.Fatalf("legacy YAML: %#v, err=%v", cfg.PoolInspection, err)
+	}
+	const enabled = "poolInspection:\n  enabled: true\n  dailyBudget: 42\n  idleConcurrency: 8\n"
+	want.Enabled, want.DailyBudget, want.IdleConcurrency = true, 42, 8
+	for _, mode := range []string{"verify", "cooldown"} {
+		cfg, err := load("continuationCheck: " + mode + "\n" + enabled)
+		if err != nil || cfg.PoolInspection != want {
+			t.Fatalf("mode %s: %#v, err=%v", mode, cfg.PoolInspection, err)
+		}
+	}
+	for _, yaml := range []string{enabled, "continuationCheck: 'off'\n" + enabled} {
+		if _, err := load(yaml); err == nil || !strings.Contains(err.Error(), "continuationCheck") {
+			t.Fatalf("enabled without verification: %v", err)
+		}
+	}
+}
+
+func TestPoolInspectionValidation(t *testing.T) {
+	for name, mutate := range map[string]func(*PoolInspectionConfig){
+		"idle too large":     func(c *PoolInspectionConfig) { c.IdleConcurrency = 33 },
+		"normal zero":        func(c *PoolInspectionConfig) { c.NormalConcurrency = 0 },
+		"idle below low":     func(c *PoolInspectionConfig) { c.IdleConcurrency = 2 },
+		"low below normal":   func(c *PoolInspectionConfig) { c.NormalConcurrency = 4 },
+		"load overlap":       func(c *PoolInspectionConfig) { c.LowLoad = c.HighLoad },
+		"load too large":     func(c *PoolInspectionConfig) { c.HighLoad = 100001 },
+		"percent overlap":    func(c *PoolInspectionConfig) { c.LowPercent = c.TargetPercent },
+		"percent too large":  func(c *PoolInspectionConfig) { c.TargetPercent = 101 },
+		"hours too large":    func(c *PoolInspectionConfig) { c.ExcellentHours = 721 },
+		"excellent too soon": func(c *PoolInspectionConfig) { c.ExcellentHours = 23 },
+		"suspect too late":   func(c *PoolInspectionConfig) { c.SuspectHours = 25 },
+		"budget zero":        func(c *PoolInspectionConfig) { c.DailyBudget = 0 },
+		"budget too large":   func(c *PoolInspectionConfig) { c.DailyBudget = 100001 },
+		"tick too short":     func(c *PoolInspectionConfig) { c.TickSeconds = 4 },
+		"tick too long":      func(c *PoolInspectionConfig) { c.TickSeconds = 3601 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := DefaultPoolInspectionConfig()
+			mutate(&cfg)
+			if err := validatePoolInspectionConfig(cfg, "verify"); err == nil {
+				t.Fatal("invalid inspection settings accepted")
+			}
+		})
+	}
+}
+
 func TestLoadQualityGuardFromYAML(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	data := []byte(`secrets:

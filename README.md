@@ -246,6 +246,16 @@ Automatic deletion of old `reauthRequired` accounts is available but disabled by
 
 
 
+### Account pool inspection
+
+Set `continuationCheck` to `verify` for observation or `cooldown` for model-specific holds. After restart, enable inspection in runtime settings. Inspection defaults to off. Saved settings take precedence over YAML. Disabling inspection cancels local probes and preserves existing holds.
+
+The scheduler checks eligible Build and Console accounts for `grok-4.7` using generated history and three read-only tool calls. A failed 48-row task triggers a 650-row confirmation after two hours. Only two conclusive failures can trigger a proactive hold in cooldown mode. Missing summaries, timeouts and broken streams do not count as failures. One pass stays fresh for 24 hours and repeated passes for 48 hours. In cooldown mode, recent results break ties for unbound tool continuations.
+
+The default scheduler samples every 15 seconds. At 0, 1–3, 4–9 and 10+ active client requests it allows up to 5, 3, 1 and 0 concurrent probes respectively. It checks more frequently below 10% healthy coverage, halves concurrency at the 30% reserve target and caps it at one at 50% or a higher configured target.
+
+Active probes consume upstream quota. Instances share a default budget of 1,200 calls per UTC day and pause for at least 15 minutes on 402 or 429, respecting longer Retry-After values. Request-triggered checks and cooldown recovery have independent schedules. Administrators can read the latest snapshot at `GET /api/admin/v1/settings/pool-inspection`.
+
 ## Models and routing
 
 Build models are discovered from each account's actual capabilities. Web and Console use built-in catalogs. The **Model Routes** page shows Provider-qualified routes, endpoint capabilities, and supporting-account counts; clients should treat the currently serviceable results from `GET /v1/models` as authoritative.

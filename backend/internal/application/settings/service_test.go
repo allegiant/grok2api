@@ -881,6 +881,71 @@ func TestUpdateAccountsAutoCleanRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPoolInspectionUpdateAndReload(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.ContinuationCheck = "cooldown"
+	repo := &runtimeSettingsRepositoryStub{}
+	var applied, reloaded config.Config
+	service := NewService(cfg, time.Time{}, 0, repo, nil, func(next config.Config) { applied = next })
+	peer := NewService(cfg, time.Time{}, 0, repo, nil, func(next config.Config) { reloaded = next })
+	ctx := context.Background()
+	input := service.Get().Config
+	input.PoolInspection.Enabled = true
+	input.PoolInspection.DailyBudget = 456
+	want := *input.PoolInspection
+	if service.Get().Config.PoolInspection.Enabled {
+		t.Fatal("editing a snapshot modified runtime settings")
+	}
+	saved, err := service.Update(ctx, 0, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied.PoolInspection != want || *saved.Config.PoolInspection != want || saved.ContinuationCheck != "cooldown" || len(saved.RestartRequired) != 0 {
+		t.Fatalf("inspection was not hot applied: %#v", applied.PoolInspection)
+	}
+	if err := peer.ReloadPersisted(ctx); err != nil || reloaded.PoolInspection != want {
+		t.Fatalf("peer reload: %#v, err=%v", reloaded.PoolInspection, err)
+	}
+	saved.Config.PoolInspection = nil // Older clients omit this entire section.
+	if _, err := service.Update(ctx, saved.Revision, saved.Config); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _, _, err := LoadPersisted(ctx, cfg, repo)
+	if err != nil || loaded.PoolInspection != want {
+		t.Fatalf("legacy client reset inspection: %#v, err=%v", loaded.PoolInspection, err)
+	}
+	cfg.ContinuationCheck = "off"
+	want.Enabled = false
+	loaded, _, _, err = LoadPersisted(ctx, cfg, repo)
+	if err != nil || loaded.PoolInspection != want || !repo.value.PoolInspection.Enabled {
+		t.Fatalf("YAML off must suspend inspection without rewriting settings: %#v, err=%v", loaded.PoolInspection, err)
+	}
+}
+
+func TestPoolInspectionLegacySettingsAndInvalidUpdates(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.ContinuationCheck = "verify"
+	cfg.PoolInspection.Enabled = true
+	cfg.PoolInspection.DailyBudget = 999
+	repo := &runtimeSettingsRepositoryStub{value: toDomainConfig(cfg), found: true}
+	repo.value.PoolInspection = nil
+	loaded, _, _, err := LoadPersisted(context.Background(), cfg, repo)
+	if err != nil || loaded.PoolInspection != cfg.PoolInspection {
+		t.Fatalf("legacy settings overrode YAML: %#v, err=%v", loaded.PoolInspection, err)
+	}
+	cfg.ContinuationCheck = ""
+	cfg.PoolInspection.Enabled = false
+	service := NewService(cfg, time.Time{}, 0, repo, nil, nil)
+	snapshot := service.Get()
+	if snapshot.ContinuationCheck != "off" {
+		t.Fatalf("unexpected default mode: %q", snapshot.ContinuationCheck)
+	}
+	snapshot.Config.PoolInspection.Enabled = true
+	if _, err := service.Update(context.Background(), 0, snapshot.Config); !errors.Is(err, ErrInvalidInput) || repo.revision != 0 {
+		t.Fatalf("inspection enabled while verification is off: err=%v revision=%d", err, repo.revision)
+	}
+}
+
 func TestUpdateAutoDisableDegradedAccountsRoundTrip(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.QualityGuard.RequestRetry.AutoDisable = false

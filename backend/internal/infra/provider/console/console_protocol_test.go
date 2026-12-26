@@ -312,6 +312,48 @@ func TestConsoleAPIKeyRepairsRejectedCachedKey(t *testing.T) {
 	}
 }
 
+func TestSingleAttemptPreservesFirstConsoleResponse(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusPaymentRequired} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/dpop/token":
+					serveTestDPoPToken(t, w, r)
+				case "/v1/responses":
+					calls.Add(1)
+					w.Header().Set("Retry-After", "1800")
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, `{"error":"Free usage quota exceeded. Purchase credits or provision an API key"}`)
+				default:
+					t.Errorf("unexpected key management call %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			adapter, credential := newConsoleTestAdapter(t, server.URL)
+			req := provider.ResponseResourceRequest{
+				Credential: credential, Method: http.MethodPost, Path: "/responses", Model: "grok-4.7",
+				Operation: conversation.OperationResponses, Body: []byte(`{"model":"grok-4.7","input":"hi"}`),
+				NormalizeBody: true, Streaming: true, SingleAttempt: true,
+			}
+			resp, err := adapter.ForwardResponse(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if calls.Load() != 1 || resp.StatusCode != status || resp.Header.Get("Retry-After") != "1800" {
+				t.Fatalf("calls=%d status=%d headers=%v", calls.Load(), resp.StatusCode, resp.Header)
+			}
+			req.Credential.ConsoleAPIKeyID = ""
+			if _, err := adapter.ForwardResponse(t.Context(), req); !errors.Is(err, errConsoleAPIKeyUnavailable) || calls.Load() != 1 {
+				t.Fatalf("missing-key inspection calls=%d err=%v", calls.Load(), err)
+			}
+		})
+	}
+}
+
 func TestConsoleHTMLUnauthorizedIsTransient(t *testing.T) {
 	var responseCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {

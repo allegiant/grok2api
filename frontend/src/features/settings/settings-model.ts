@@ -12,6 +12,24 @@ export const UNLIMITED_ROUTING_ATTEMPTS = -1;
 
 const durationSchema = z.object({ value: z.number().positive(), unit: z.enum(["s", "m", "h", "d"]) });
 const positiveInteger = z.number().int().positive();
+const inspectionConcurrency = positiveInteger.max(32);
+const inspectionHours = positiveInteger.max(720);
+const inspectionPercent = positiveInteger.max(100);
+const inspectionCount = positiveInteger.max(100_000);
+const poolInspectionSchema = z.object({
+  enabled: z.boolean(),
+  idleConcurrency: inspectionConcurrency, lowConcurrency: inspectionConcurrency, normalConcurrency: inspectionConcurrency,
+  lowLoad: inspectionCount, highLoad: inspectionCount,
+  lowPercent: inspectionPercent, targetPercent: inspectionPercent,
+  excellentHours: inspectionHours, healthyHours: inspectionHours, suspectHours: inspectionHours,
+  dailyBudget: inspectionCount, tickSeconds: z.number().int().min(5).max(3600),
+})
+  .refine((v) => v.idleConcurrency >= v.lowConcurrency, { path: ["idleConcurrency"] })
+  .refine((v) => v.lowConcurrency >= v.normalConcurrency, { path: ["lowConcurrency"] })
+  .refine((v) => v.lowLoad < v.highLoad, { path: ["highLoad"] })
+  .refine((v) => v.lowPercent < v.targetPercent, { path: ["targetPercent"] })
+  .refine((v) => v.excellentHours >= v.healthyHours, { path: ["excellentHours"] })
+  .refine((v) => v.healthyHours >= v.suspectHours, { path: ["healthyHours"] });
 const byteSizeSchema = z.object({ value: z.number().positive(), unit: z.enum(["MiB", "GiB"]) });
 const routingTTLDuration = durationSchema.refine((value) => durationSeconds(value) <= 30 * 86_400);
 const routingCooldownDuration = durationSchema.refine((value) => durationSeconds(value) <= 86_400);
@@ -63,6 +81,7 @@ function validPublicAPIBaseURL(value: string): boolean {
 }
 
 export const settingsSchema = z.object({
+  poolInspection: poolInspectionSchema.optional(),
   server: z.object({
     maxConcurrentRequests: positiveInteger.max(100_000),
   }),
@@ -191,6 +210,7 @@ export type SettingsForm = z.infer<typeof settingsSchema>;
 
 export function toSettingsForm(config: SettingsConfigDTO): SettingsForm {
   return {
+    poolInspection: config.poolInspection,
     server: config.server,
     providerBuild: { ...config.providerBuild, injectNativeSearchTools: config.providerBuild.injectNativeSearchTools ?? true, responseHeaderTimeout: parseDuration(config.providerBuild.responseHeaderTimeout), streamIdleTimeout: parseDuration(config.providerBuild.streamIdleTimeout) },
     providerWeb: {
@@ -244,6 +264,7 @@ export function toSettingsForm(config: SettingsConfigDTO): SettingsForm {
 
 export function toSettingsDTO(config: SettingsForm): SettingsConfigDTO {
   return {
+    poolInspection: config.poolInspection,
     server: config.server,
     providerBuild: { ...config.providerBuild, responseHeaderTimeout: formatDuration(config.providerBuild.responseHeaderTimeout), streamIdleTimeout: formatDuration(config.providerBuild.streamIdleTimeout) },
     providerWeb: {

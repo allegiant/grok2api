@@ -21,17 +21,18 @@ func (h *Handler) Register(router *gin.RouterGroup) {
 }
 
 type settingsConfigDTO struct {
-	Server            serverConfigDTO            `json:"server"`
-	ProviderBuild     providerBuildConfigDTO     `json:"providerBuild"`
-	ProviderWeb       providerWebConfigDTO       `json:"providerWeb"`
-	ProviderConsole   providerConsoleConfigDTO   `json:"providerConsole"`
-	Batch             batchConfigDTO             `json:"batch"`
-	Media             mediaConfigDTO             `json:"media"`
-	Frontend          frontendConfigDTO          `json:"frontend"`
-	Routing           routingConfigDTO           `json:"routing"`
-	Audit             auditConfigDTO             `json:"audit"`
-	ClientKeyDefaults clientKeyDefaultsConfigDTO `json:"clientKeyDefaults"`
-	Accounts          *accountsConfigDTO         `json:"accounts,omitempty"`
+	Server            serverConfigDTO                   `json:"server"`
+	ProviderBuild     providerBuildConfigDTO            `json:"providerBuild"`
+	ProviderWeb       providerWebConfigDTO              `json:"providerWeb"`
+	ProviderConsole   providerConsoleConfigDTO          `json:"providerConsole"`
+	Batch             batchConfigDTO                    `json:"batch"`
+	Media             mediaConfigDTO                    `json:"media"`
+	Frontend          frontendConfigDTO                 `json:"frontend"`
+	Routing           routingConfigDTO                  `json:"routing"`
+	Audit             auditConfigDTO                    `json:"audit"`
+	ClientKeyDefaults clientKeyDefaultsConfigDTO        `json:"clientKeyDefaults"`
+	Accounts          *accountsConfigDTO                `json:"accounts,omitempty"`
+	PoolInspection    *settingsapp.PoolInspectionConfig `json:"poolInspection,omitempty"`
 }
 
 type serverConfigDTO struct {
@@ -145,6 +146,7 @@ type accountsConfigDTO struct {
 
 type settingsResponse struct {
 	Config                   settingsConfigDTO              `json:"config"`
+	ContinuationCheck        string                         `json:"continuationCheck"`
 	RecommendedProviderBuild providerBuildRecommendationDTO `json:"recommendedProviderBuild"`
 	UpdatedAt                time.Time                      `json:"updatedAt"`
 	Revision                 uint64                         `json:"revision,string"`
@@ -191,7 +193,8 @@ func (value settingsConfigDTO) toApplication() settingsapp.EditableConfig {
 	clearanceProvided := value.ProviderWeb.ClearanceMode != nil || value.ProviderWeb.FlareSolverrURL != nil ||
 		value.ProviderWeb.ClearanceTimeout != nil || value.ProviderWeb.ClearanceRefresh != nil
 	result := settingsapp.EditableConfig{
-		Server: settingsapp.ServerConfig{MaxConcurrentRequests: value.Server.MaxConcurrentRequests},
+		PoolInspection: value.PoolInspection,
+		Server:         settingsapp.ServerConfig{MaxConcurrentRequests: value.Server.MaxConcurrentRequests},
 		ProviderBuild: settingsapp.ProviderBuildConfig{
 			BaseURL: value.ProviderBuild.BaseURL, FallbackBaseURL: value.ProviderBuild.FallbackBaseURL,
 			ClientVersion: value.ProviderBuild.ClientVersion, ClientIdentifier: value.ProviderBuild.ClientIdentifier,
@@ -280,8 +283,10 @@ func (value settingsConfigDTO) toApplication() settingsapp.EditableConfig {
 func newSettingsResponse(value settingsapp.Snapshot) settingsResponse {
 	config := value.Config
 	return settingsResponse{
+		ContinuationCheck: value.ContinuationCheck,
 		Config: settingsConfigDTO{
-			Server: serverConfigDTO{MaxConcurrentRequests: config.Server.MaxConcurrentRequests},
+			PoolInspection: config.PoolInspection,
+			Server:         serverConfigDTO{MaxConcurrentRequests: config.Server.MaxConcurrentRequests},
 			ProviderBuild: providerBuildConfigDTO{
 				BaseURL: config.ProviderBuild.BaseURL, FallbackBaseURL: config.ProviderBuild.FallbackBaseURL,
 				ClientVersion: config.ProviderBuild.ClientVersion, ClientIdentifier: config.ProviderBuild.ClientIdentifier,

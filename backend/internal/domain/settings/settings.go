@@ -41,6 +41,25 @@ type Config struct {
 	Audit             AuditConfig
 	ClientKeyDefaults ClientKeyDefaultsConfig
 	Accounts          AccountsConfig
+	// 旧版持久化配置没有此字段，加载时保留 YAML 中的设置。
+	PoolInspection *PoolInspectionConfig
+}
+
+// PoolInspectionConfig 控制账号池主动巡检的负载、覆盖率、复查周期和上游请求预算。
+type PoolInspectionConfig struct {
+	Enabled           bool `json:"enabled" yaml:"enabled"`
+	IdleConcurrency   int  `json:"idleConcurrency" yaml:"idleConcurrency"`
+	LowConcurrency    int  `json:"lowConcurrency" yaml:"lowConcurrency"`
+	NormalConcurrency int  `json:"normalConcurrency" yaml:"normalConcurrency"`
+	LowLoad           int  `json:"lowLoad" yaml:"lowLoad"`
+	HighLoad          int  `json:"highLoad" yaml:"highLoad"`
+	TargetPercent     int  `json:"targetPercent" yaml:"targetPercent"`
+	LowPercent        int  `json:"lowPercent" yaml:"lowPercent"`
+	ExcellentHours    int  `json:"excellentHours" yaml:"excellentHours"`
+	HealthyHours      int  `json:"healthyHours" yaml:"healthyHours"`
+	SuspectHours      int  `json:"suspectHours" yaml:"suspectHours"`
+	DailyBudget       int  `json:"dailyBudget" yaml:"dailyBudget"`
+	TickSeconds       int  `json:"tickSeconds" yaml:"tickSeconds"`
 }
 
 // ServerConfig 定义可热更新的推理入口容量参数。

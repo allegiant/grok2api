@@ -1,0 +1,278 @@
+package gateway
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/chenyme/grok2api/backend/internal/domain/account"
+	"github.com/chenyme/grok2api/backend/internal/domain/settings"
+)
+
+type poolInspectionStore interface {
+	ConsolePoolInspectionIDs(context.Context) ([]uint64, error)
+	PoolInspections(context.Context, time.Time) ([]account.PoolInspection, int, time.Time, error)
+	ClaimPoolInspection(context.Context, account.PoolInspection, time.Time, time.Time, int, int) (bool, error)
+	FinishPoolInspection(context.Context, account.PoolInspection, time.Time) (bool, error)
+	RecordPoolInspectionPass(context.Context, uint64, account.Provider, time.Time) error
+}
+
+type poolInspector struct {
+	store       poolInspectionStore
+	load        func() int
+	wake        chan struct{}
+	workers     sync.WaitGroup
+	mu          sync.Mutex
+	cfg         settings.PoolInspectionConfig
+	status      PoolInspectionStatus
+	ranks       inspectionRanks
+	running     map[uint64]context.CancelFunc
+	recent      map[uint64]time.Time
+	unavailable map[uint64]time.Time
+}
+
+// ConfigurePoolInspection is startup-only. Routing and admission need no
+// database reads or probes on behalf of an individual client.
+func (s *Service) ConfigurePoolInspection(cfg settings.PoolInspectionConfig, load func() int) {
+	p := &poolInspector{load: load, wake: make(chan struct{}, 1), running: make(map[uint64]context.CancelFunc), recent: make(map[uint64]time.Time), unavailable: make(map[uint64]time.Time)}
+	if s.selector != nil {
+		p.store, _ = s.selector.accounts.(poolInspectionStore)
+	}
+	s.pool = p
+	s.UpdatePoolInspection(cfg)
+}
+
+func (s *Service) UpdatePoolInspection(cfg settings.PoolInspectionConfig) {
+	p := s.pool
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cfg == cfg && p.status.Mode != "" {
+		return
+	}
+	p.cfg = cfg
+	p.ranks = nil
+	mode := "off"
+	if s.continuationCheck != nil {
+		mode = "verify"
+		if s.continuationCheck.cooldown {
+			mode = "cooldown"
+		}
+	}
+	p.status = PoolInspectionStatus{Mode: mode, Enabled: cfg.Enabled && mode != "off", Budget: cfg.DailyBudget, Reason: "starting", PausedUntil: p.status.PausedUntil}
+	if !p.status.Enabled {
+		p.status.Reason = "disabled"
+		clear(p.recent)
+		for _, cancel := range p.running {
+			cancel()
+		}
+	}
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) PoolInspectionStatus() PoolInspectionStatus {
+	if s == nil || s.pool == nil {
+		return PoolInspectionStatus{Mode: "off", Reason: "disabled"}
+	}
+	p := s.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := p.status
+	out.Running = len(p.running)
+	out.Load = p.load()
+	return out
+}
+
+// A metered continuation with a live summary and a tool call can defer
+// routine sampling. Never use ungraded client arguments to clear a failure.
+func (p *poolInspector) deferRoutine(id uint64, now time.Time) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.status.Enabled && len(p.recent) < 100000 {
+		p.recent[id] = now
+	}
+}
+
+func (p *poolInspector) recordPass(ctx context.Context, t continuationTarget) {
+	if p == nil || p.store == nil {
+		return
+	}
+	p.mu.Lock()
+	enabled := p.status.Enabled
+	p.mu.Unlock()
+	if enabled {
+		ctx, cancel := context.WithTimeout(ctx, finalizationTimeout)
+		defer cancel()
+		if err := p.store.RecordPoolInspectionPass(ctx, t.id, t.provider, time.Now().UTC()); err != nil {
+			p.fail()
+		}
+	}
+}
+
+func (p *poolInspector) fail() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.status.Enabled {
+		p.status.Reason = "error"
+		p.status.Concurrency = 0
+	}
+}
+
+func (s *Service) RunPoolInspection(ctx context.Context) error {
+	p := s.pool
+	if p == nil {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	defer p.workers.Wait()
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.wake:
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		wait := s.inspectPool(ctx, time.Now().UTC())
+		timer.Reset(wait)
+	}
+}
+
+func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration {
+	p := s.pool
+	p.mu.Lock()
+	c, prev := p.cfg, p.status
+	if !prev.Enabled {
+		p.mu.Unlock()
+		return time.Hour
+	}
+	interval := time.Duration(c.TickSeconds) * time.Second
+	if p.load() >= c.HighLoad {
+		p.status.Reason, p.status.Concurrency = "busy", 0
+		p.mu.Unlock()
+		return interval
+	}
+	p.mu.Unlock()
+	if p.store == nil {
+		p.fail()
+		return interval
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, finalizationTimeout)
+	defer cancel()
+	records, used, pause, err := p.store.PoolInspections(scanCtx, now)
+	if err != nil {
+		s.logger.Warn("pool_inspection_read_failed", "error", err)
+		p.fail()
+		return interval
+	}
+	cs, err := s.inspectionCandidates(scanCtx, now)
+	if err != nil {
+		s.logger.Warn("pool_inspection_candidates_failed", "error", err)
+		p.fail()
+		return interval
+	}
+
+	skip := make(map[uint64]time.Time)
+	m := s.continuationCheck
+	m.mu.Lock()
+	for id, h := range m.history {
+		if h.pending != nil {
+			skip[id] = now.Add(continuationWindow)
+		} else if h.retryAt.After(now) {
+			skip[id] = h.retryAt
+		}
+	}
+	m.mu.Unlock()
+	p.mu.Lock()
+	for _, r := range records {
+		if r.Failures > 0 {
+			delete(p.recent, r.AccountID)
+		}
+	}
+	for id, at := range p.recent {
+		until := at.Add(time.Duration(c.HealthyHours) * time.Hour)
+		if !until.After(now) {
+			delete(p.recent, id)
+		} else {
+			skip[id] = until
+		}
+	}
+	for id, until := range p.unavailable {
+		if !until.After(now) {
+			delete(p.unavailable, id)
+		} else {
+			skip[id] = until
+		}
+	}
+	for id := range p.running {
+		skip[id] = now.Add(thinkingRecoveryTimeout)
+	}
+	p.mu.Unlock()
+	st := PoolInspectionStatus{Mode: prev.Mode, Enabled: true, Budget: c.DailyBudget, Used: used, Reason: "ready"}
+	due, ranks := inspectionPlan(c, now, cs, records, skip, &st)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cfg != c || ctx.Err() != nil {
+		return interval
+	}
+	if t := p.status.PausedUntil; t != nil && t.After(pause) {
+		pause = *t
+	}
+	if pause.After(now) {
+		st.PausedUntil = &pause
+	}
+	st.Load = p.load()
+	switch {
+	case st.PausedUntil != nil:
+		st.Reason = "paused"
+	case used >= c.DailyBudget:
+		st.Reason = "budget"
+	case st.Load >= c.HighLoad:
+		st.Reason = "busy"
+	case len(cs) == 0:
+		st.Reason = "empty"
+	case len(due) == 0:
+		st.Reason = "waiting"
+	default:
+		st.Concurrency = inspectionCapacity(c, st.Load, st.Healthy, st.Eligible)
+		n := min(st.Concurrency-len(p.running), c.DailyBudget-used, len(due))
+		for i := 0; i < n; i++ {
+			item := due[i]
+			job, cancelJob := context.WithTimeout(ctx, thinkingRecoveryTimeout)
+			p.running[item.AccountID] = cancelJob
+			p.workers.Go(func() {
+				defer func() {
+					cancelJob()
+					p.mu.Lock()
+					delete(p.running, item.AccountID)
+					p.mu.Unlock()
+					if recover() != nil {
+						s.logger.Error("pool_inspection_worker_failed", "account_id", item.AccountID)
+						p.fail()
+					}
+				}()
+				s.runPoolProbe(job, item, c, st.Concurrency)
+			})
+		}
+	}
+	p.status = st
+	p.ranks = ranks
+	// Refill more often while the reserve is critically low, without
+	// exceeding the load cap or holding any client response.
+	if st.Reason == "ready" && st.Healthy*100 < c.LowPercent*st.Eligible {
+		return max(5*time.Second, interval/2)
+	}
+	return interval
+}

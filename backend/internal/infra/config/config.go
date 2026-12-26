@@ -69,6 +69,7 @@ type Config struct {
 	Audit             AuditConfig             `yaml:"audit"`
 	QualityGuard      QualityGuardConfig      `yaml:"qualityGuard"`
 	ContinuationCheck string                  `yaml:"continuationCheck,omitempty"`
+	PoolInspection    PoolInspectionConfig    `yaml:"poolInspection"`
 	ClientKeyDefaults ClientKeyDefaultsConfig `yaml:"clientKeyDefaults"`
 	Accounts          AccountsConfig          `yaml:"-"`
 }
@@ -810,6 +811,9 @@ func (c Config) Validate() error {
 	default:
 		return errors.New("continuationCheck 仅支持 off、verify 或 cooldown")
 	}
+	if err := validatePoolInspectionConfig(c.PoolInspection, c.ContinuationCheck); err != nil {
+		return err
+	}
 	if err := validateQualityGuardConfig(c.QualityGuard); err != nil {
 		return err
 	}
@@ -1076,6 +1080,7 @@ func defaultConfig() Config {
 				MinEncryptedBytes: 256, EncryptedBytesPerReasoningToken: 4,
 			},
 		},
+		PoolInspection:    DefaultPoolInspectionConfig(),
 		ClientKeyDefaults: ClientKeyDefaultsConfig{RPMLimit: clientkeydomain.DefaultRPMLimit, MaxConcurrent: clientkeydomain.DefaultMaxConcurrent},
 		Accounts: AccountsConfig{
 			MarkBuildForbiddenReauth:             false,
