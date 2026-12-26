@@ -377,6 +377,16 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 				}
 			}
 		}
+		// Rebuild from the unmodified base on a 403 fallback. An XAI request
+		// must not inherit the Build-only default or its monitoring signal.
+		if request.DefaultReasoningSummary {
+			if request.NormalizedMetadata != nil {
+				request.NormalizedMetadata.DefaultedReasoningSummary = false
+			}
+			if strings.EqualFold(planeBase, primaryBase) && !strings.EqualFold(planeBase, a.fallbackBaseURL()) {
+				outbound = request.ApplyDefaultReasoningSummary(outbound)
+			}
+		}
 		a.logResponsesOutboundShape(request, request.Body, replayBaseBody, outbound, key, diagnostics, planeBase)
 		return outbound, key
 	}

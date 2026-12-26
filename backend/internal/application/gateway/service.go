@@ -1040,6 +1040,9 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	holdCfg := s.qualityRetryConfig()
 	qualityHoldEnabled := shouldHoldQualityStream(input, ownership, route, operation, holdCfg)
 	qualityInput := inspectQualityRequest(input.Body, holdCfg.MinOutputTokens)
+	observeSummaries := s.continuationCheck != nil && operation == audit.OperationResponses && path == "/responses" &&
+		!qualityHoldEnabled && input.Streaming && !input.skipQualityHold && input.ForcedAccountID == 0 &&
+		input.ForcedEgressNodeID == 0 && !input.ThinkingRecovery && !qualityInput.hosted && route.UpstreamModel == thinkingRecoveryModel
 	qualityCrossAccountReplay := qualityInput.canReplay(ownership)
 	attemptPolicy := newRequestRoutingAttemptPolicy(int(s.maxAttempts.Load()), ownership != nil || input.ForcedAccountID != 0)
 	idempotencyID, _ := security.NewOpaqueToken(18)
@@ -1126,6 +1129,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			PromptCacheKey: input.PromptCacheKey, ReasoningReplayKey: reasoningReplayKey,
 			AllowClientToolCacheRoute: input.AllowClientToolCacheRoute,
 			ClientFunctionsOnly:       pendingToolTurn,
+			DefaultReasoningSummary:   observeSummaries && qualityInput.defaultSummary && continuationAccount(credential),
 			GrokTurnIndex:             input.GrokTurnIndex, GrokRequestID: input.GrokRequestID, TransientRetry: transientRetry,
 			GrokDoomLoopCheck: input.GrokDoomLoopCheck, GrokExactRepetitionCheck: input.GrokExactRepetitionCheck,
 			IdempotencyID: requestKey, Body: body, Streaming: input.Streaming, NormalizeBody: true,
@@ -1166,11 +1170,8 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		accountID := credential.ID
 		body := &finalizingBody{ReadCloser: response.Body}
 		var monitor *qualityTail
-		if s.continuationCheck != nil && operation == audit.OperationResponses && path == "/responses" &&
-			!qualityHoldEnabled && input.Streaming && !input.skipQualityHold && input.ForcedAccountID == 0 &&
-			input.ForcedEgressNodeID == 0 && !input.ThinkingRecovery &&
-			qualityInput.checkSummary && !qualityInput.hosted &&
-			route.UpstreamModel == thinkingRecoveryModel && continuationAccount(credential) &&
+		if observeSummaries && (qualityInput.checkSummary || normalizedMetadata.DefaultedReasoningSummary) &&
+			continuationAccount(credential) &&
 			response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
 			monitor = &qualityTail{ReadCloser: response.Body, state: &qualityScanState{
 				protocol: qualityProtocolResponses, awaitToolChoice: qualityInput.requireFunction,

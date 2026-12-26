@@ -132,7 +132,9 @@ provider:
     experimentalToolHistoryMessages: false
 
 # 检查 Grok 4.7 原生 Responses 流式文本和长上下文客户端工具调用，重启主服务后生效。
-# 请求需明确设置 high 或 xhigh 并要求摘要。仅在流交付后观察完整、有用量的回复。
+# 请求需明确设置 high 或 xhigh。开启后，符合复核条件的 Build 主通道和 Console 流
+# 如未传 reasoning.summary，会向上游补发 concise。保留显式设置（包括 null），不改 XAI 回退。
+# 仅观察实际要求摘要且完整、有用量的回复。上游不一定返回摘要，网关不会合成摘要。
 # 普通纯文本去除首尾空白后至少 256 个字符，或输入至少 25,000 token 的工具续接，
 # 同一账号 15 分钟内同类两次未收到非空 reasoning_summary_text.delta 时后台核对固定库存题。
 # 加密条目、最终快照和推理用量不算流式摘要。真实摘要会重置未触发的累计。

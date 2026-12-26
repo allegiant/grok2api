@@ -168,6 +168,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			return invalidConversationResponse(request.Operation, err), nil
 		}
 	}
+	body = request.ApplyDefaultReasoningSummary(body)
 	cfg := a.config()
 	requestCtx, totalCancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds)*time.Second)
 	var idleCancel context.CancelCauseFunc

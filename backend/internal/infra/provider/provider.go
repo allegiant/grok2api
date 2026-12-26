@@ -378,6 +378,9 @@ type ResponseResourceRequest struct {
 	// ClientFunctionsOnly keeps both legs of an opted-in tool retry free of
 	// injected hosted tools, including on accounts that normally enable them.
 	ClientFunctionsOnly bool
+	// DefaultReasoningSummary lets monitored native streams request a concise
+	// summary when the client supplied an effort but no summary preference.
+	DefaultReasoningSummary bool
 	// GrokTurnIndex is the explicit Grok Shell client turn; it is validated before Build egress and never fabricated by the server.
 	GrokTurnIndex string
 	// TransientRetry is the one-based turn resubmission attempt. Zero marks the
@@ -452,6 +455,8 @@ func (g *ToolCallGroups) Group(digest [32]byte) int {
 // in audit records. It must never contain request content or credentials.
 type NormalizedRequestMetadata struct {
 	ReasoningEffort string
+	// True only if the final upstream request actually received the default.
+	DefaultedReasoningSummary bool
 	// DefaultReasoningEffort is the provider-declared effort for an automatic
 	// request. Only the explicit ReasoningEffort is written to request audits.
 	DefaultReasoningEffort string
