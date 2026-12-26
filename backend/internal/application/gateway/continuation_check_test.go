@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/clientkey"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/repository"
 )
 
@@ -164,6 +166,54 @@ type continuationProbeBody struct {
 }
 
 func (b continuationProbeBody) Close() error { b.onClose(); return nil }
+
+type timedContinuationAdapter struct {
+	*scriptedBuildAdapter
+	requests []context.Context
+}
+
+func (a *timedContinuationAdapter) ForwardResponse(ctx context.Context, req provider.ResponseResourceRequest) (*provider.Response, error) {
+	a.requests = append(a.requests, ctx)
+	return a.scriptedBuildAdapter.ForwardResponse(ctx, req)
+}
+
+func TestContinuationRetryDeadline(t *testing.T) {
+	for _, recovery := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recovery=%t", recovery), func(t *testing.T) {
+			var firstClosed time.Time
+			incomplete := strings.ReplaceAll(continuationSSE("p", continuationText, 0), "completed", "incomplete")
+			f := newQualityAttemptFixture(t, scriptedBuildResponse{status: 200, stream: continuationProbeBody{
+				strings.NewReader(incomplete), func() { firstClosed = time.Now() },
+			}})
+			f.service.ConfigureContinuationCheck("cooldown")
+			a := &timedContinuationAdapter{scriptedBuildAdapter: f.adapter}
+			f.service.providers = provider.NewRegistry(a)
+			target := continuationTarget{provider: account.ProviderBuild, id: f.credentials[0].ID}
+			a.responses[target.id] = append(a.responses[target.id], scriptedBuildResponse{status: 200, body: continuationSSE("q", continuationText, 10)})
+			var job *continuationJob
+			if !recovery {
+				m := f.service.continuationCheck
+				if !m.observe(time.Now(), target, "one", missingFunction) {
+					t.Fatal("not queued")
+				}
+				job = <-m.queue
+			}
+			outcome, _, attempts := f.service.verifyContinuation(t.Context(), target, job)
+			if outcome != probeWrongTool || attempts != 2 || len(a.requests) != 2 || firstClosed.IsZero() {
+				t.Fatalf("unexpected verification: %v %d", outcome, attempts)
+			}
+			second, ok := a.requests[1].Deadline()
+			if !ok || a.requests[0] == a.requests[1] || second.Before(firstClosed.Add(thinkingRecoveryTimeout)) {
+				t.Fatalf("retry inherited first attempt's remaining budget: %v", second.Sub(firstClosed))
+			}
+			for _, ctx := range a.requests {
+				if ctx.Err() == nil {
+					t.Fatal("probe context not released")
+				}
+			}
+		})
+	}
+}
 
 func TestContinuationRetry(t *testing.T) {
 	incomplete := strings.ReplaceAll(continuationSSE("p", continuationText, 0), "completed", "incomplete")

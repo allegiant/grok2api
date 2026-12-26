@@ -57,7 +57,9 @@ func (s *Service) RunContinuationRecovery(ctx context.Context) error {
 
 func (s *Service) recoverContinuation(ctx context.Context, now time.Time) bool {
 	claimCtx, cancel := context.WithTimeout(ctx, finalizationTimeout)
-	h, claimed, err := s.selector.accounts.ClaimContinuationRecovery(claimCtx, thinkingRecoveryModel, now, now.Add(2*thinkingRecoveryTimeout))
+	// Keep the claim through both full probe windows and the final database write.
+	leaseUntil := now.Add(2*thinkingRecoveryTimeout + time.Minute)
+	h, claimed, err := s.selector.accounts.ClaimContinuationRecovery(claimCtx, thinkingRecoveryModel, now, leaseUntil)
 	cancel()
 	if err != nil {
 		s.logger.Warn("continuation_recovery_claim_failed", "error", err)

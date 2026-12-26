@@ -193,20 +193,20 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 	}
 }
 
-// A nil job denotes a claimed, persisted recovery. Both checks share a
-// single time budget and use a fresh question and lease for each attempt.
+// A nil job denotes a claimed, persisted recovery. Each question gets its
+// own timeout. Shutdown and any shorter caller deadline still apply to both.
 func (s *Service) verifyContinuation(ctx context.Context, t continuationTarget, job *continuationJob) (probeOutcome, Usage, int) {
 	mode := pinnedContinuationCheck
 	if job == nil {
 		mode = pinnedContinuationRecovery
 	}
-	ctx, cancel := context.WithTimeout(ctx, thinkingRecoveryTimeout)
-	defer cancel()
+	started := time.Now()
 	result, usage, retry := s.probeContinuation(ctx, t, mode)
 	if !retry || ctx.Err() != nil || job != nil && !s.continuationCheck.current(job, false) {
 		return result, usage, 1
 	}
 	s.logger.Info("continuation_check_retry", "account_id", t.id, "provider", t.provider, "recovery", job == nil,
+		"first_attempt_ms", time.Since(started).Milliseconds(), "retry_timeout_ms", thinkingRecoveryTimeout.Milliseconds(),
 		"outcome", result, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
 	result, usage, _ = s.probeContinuation(ctx, t, mode)
 	return result, usage, 2
@@ -215,6 +215,8 @@ func (s *Service) verifyContinuation(ctx context.Context, t continuationTarget, 
 // Dedicated selector lease, no client data, no fallback account or replay.
 // The probe consumes upstream quota, never the triggering client's balance.
 func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, mode pinnedMode) (probeOutcome, Usage, bool) {
+	ctx, cancel := context.WithTimeout(ctx, thinkingRecoveryTimeout)
+	defer cancel()
 	fail := probeInconclusive
 	adapter, ok := s.providers.Responses(t.provider)
 	if !ok {
