@@ -366,6 +366,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 	clientKeyRepo.SetInvalidationObserver(invalidationService.Notify)
 	gatewayService := gateway.NewService(modelService, auditService, accountService, clientKeyService, providers, selector, responseRepo, cfg.Routing.MaxAttempts)
 	gatewayService.UpdateQualityRetry(qualityRetryRuntime(cfg.QualityGuard))
+	gatewayService.ConfigureContinuationCheck(cfg.ContinuationCheck)
 	if qualityGuardIdentity.Enabled {
 		gatewayService.SetThinkingRecoveryKey(qualityGuardIdentity.ID)
 	}
@@ -615,6 +616,7 @@ func (a *Application) Run(ctx context.Context) error {
 		return nil
 	})
 	startBackground("thinking_recovery", a.gateway.RunThinkingRecovery)
+	startBackground("continuation_check", a.gateway.RunContinuationCheck)
 	startBackground("billing_reservation_cleanup", func(taskCtx context.Context) error {
 		a.runPeriodicTask(taskCtx, 10*time.Minute, "billing_reservation_cleanup", func(runCtx context.Context) error {
 			_, err := a.clientKeys.CleanupExpiredBilling(runCtx, 1000)

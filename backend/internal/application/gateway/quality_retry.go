@@ -476,6 +476,7 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 }
 
 type qualityRequest struct {
+	checkSummary    bool
 	hosted          bool
 	toolRetryChoice string
 	revision        *toolRevision
@@ -506,6 +507,12 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 		}
 	}
 	request.observeTools(payload["tools"])
+	if reasoning, ok := payload["reasoning"].(map[string]any); ok {
+		switch reasoning["summary"] {
+		case "auto", "concise", "detailed":
+			request.checkSummary = reasoning["effort"] == "xhigh" || reasoning["effort"] == "high"
+		}
+	}
 	items, _ := payload["input"].([]any)
 	if !request.hosted {
 		request.toolRetryChoice = requestedToolRetryChoice(payload, items)

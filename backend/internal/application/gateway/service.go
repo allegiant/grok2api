@@ -244,6 +244,7 @@ type Service struct {
 	qualityRetry                atomic.Pointer[QualityRetryRuntime]
 	continuationPauses          *resultcache.Cache[continuationKey, time.Time]
 	thinkingRecoveryKey         atomic.Uint64
+	continuationCheck           *continuationMonitor
 }
 
 type teamModelRateLimit struct {
@@ -1164,6 +1165,16 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, observation qualityObservation) *Result {
 		accountID := credential.ID
 		body := &finalizingBody{ReadCloser: response.Body}
+		var monitor *qualityTail
+		if s.continuationCheck != nil && operation == audit.OperationResponses && path == "/responses" &&
+			!qualityHoldEnabled && input.Streaming && !input.skipQualityHold && input.ForcedAccountID == 0 &&
+			input.ForcedEgressNodeID == 0 && !input.ThinkingRecovery &&
+			qualityInput.checkSummary && qualityInput.afterToolResult && !qualityInput.hosted &&
+			route.UpstreamModel == thinkingRecoveryModel && continuationAccount(credential) &&
+			response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
+			monitor = &qualityTail{ReadCloser: response.Body, state: &qualityScanState{protocol: qualityProtocolResponses, continuation: &continuationSample{}}}
+			body.ReadCloser = monitor
+		}
 		// A reasoned reply can deliver all visible text in a single chunk.
 		skipSpeedPenalty := input.ThinkingRecovery || input.ForcedEgressNodeID != 0 || observation.signals.HasThinking || observation.signals.ReasoningTokens > 0 ||
 			(observation.rule == qualityBufferLimitRule || observation.signals.Terminal || observation.signals.HoldExpired) && !observation.hasTextForPenalty()
@@ -1211,6 +1222,9 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					s.scheduleQualityVerification(ctx, input.RequestID, credential, observation)
 				}
 				lease.Release()
+				if monitor != nil && successful {
+					s.observeContinuation(monitor, credential, route.ID, quotaMode, accountScope)
+				}
 				now := time.Now().UTC()
 				record := auditBase
 				if usage.Reported {

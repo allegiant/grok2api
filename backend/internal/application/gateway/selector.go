@@ -844,17 +844,17 @@ func isSelectionUnavailable(err error, reason SelectionUnavailableReason) bool {
 
 // AcquirePinned 为 previous_response_id 等账号归属请求获取指定账号租约。
 func (s *Selector) AcquirePinned(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, inference bool) (*accountLease, error) {
-	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, inference, false, false, clientkeydomain.AccountScope{})
+	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, inference, pinnedNormal, clientkeydomain.AccountScope{})
 }
 
 func (s *Selector) AcquirePinnedForKey(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, inference bool, scope clientkeydomain.AccountScope) (*accountLease, error) {
-	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, inference, false, false, scope)
+	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, inference, pinnedNormal, scope)
 }
 
 // AcquirePinnedForQualityProbe keeps every ordinary eligibility check while
 // bypassing only the exact account+node lease block being recovery-tested.
 func (s *Selector) AcquirePinnedForQualityProbe(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, scope clientkeydomain.AccountScope) (*accountLease, error) {
-	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, true, true, false, scope)
+	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, true, pinnedEgressProbe, scope)
 }
 
 // AcquirePinnedForThinkingRecovery checks one cooled Build account.
@@ -863,10 +863,20 @@ func (s *Selector) AcquirePinnedForThinkingRecovery(ctx context.Context, provide
 	if provider != account.ProviderBuild {
 		return nil, pinnedUnavailableError(accountID, "")
 	}
-	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, true, false, true, scope)
+	return s.acquirePinned(ctx, provider, accountID, modelRouteID, upstreamModel, quotaMode, true, pinnedThinkingRecovery, scope)
 }
 
-func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, inference, ignoreEgressLeaseBlock, allowThinkingRecovery bool, requestedScope clientkeydomain.AccountScope) (lease *accountLease, err error) {
+type pinnedMode uint8
+
+const (
+	pinnedNormal pinnedMode = iota
+	pinnedEgressProbe
+	pinnedThinkingRecovery
+	pinnedContinuationCheck
+)
+
+func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, inference bool, mode pinnedMode, requestedScope clientkeydomain.AccountScope) (lease *accountLease, err error) {
+	allowThinkingRecovery := mode == pinnedThinkingRecovery
 	accountScope, scopeValid := clientkeydomain.NormalizeAccountScope(requestedScope)
 	defer annotateSelectionAccountScope(&err, accountScope)
 	if !scopeValid || !accountScope.AllowsProvider(provider) {
@@ -903,14 +913,15 @@ func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider,
 			if candidate.ModelQuotaBlock != nil && now.Before(candidate.ModelQuotaBlock.CooldownUntil) {
 				return nil, &SelectionUnavailableError{Reason: SelectionModelCooling, RetryAfter: retryDelay(now, candidate.ModelQuotaBlock.CooldownUntil)}
 			}
-			if !ignoreEgressLeaseBlock && candidateEgressLeaseCooling(candidate, value, now) {
+			if mode != pinnedEgressProbe && candidateEgressLeaseCooling(candidate, value, now) {
 				return nil, &SelectionUnavailableError{Reason: SelectionCooling, RetryAfter: retryDelay(now, candidate.EgressLeaseBlock.CooldownUntil)}
 			}
 			if !allowThinkingRecovery && value.CooldownUntil != nil && now.Before(*value.CooldownUntil) {
 				return nil, &SelectionUnavailableError{Reason: SelectionCooling, RetryAfter: retryDelay(now, *value.CooldownUntil)}
 			}
 			if recovery := candidate.QuotaRecovery; recovery != nil && recovery.Status != account.QuotaRecoveryStatusActive {
-				if recovery.NextProbeAt == nil || now.Before(*recovery.NextProbeAt) {
+				// A diagnostic request must never claim a quota recovery lease.
+				if mode == pinnedContinuationCheck || recovery.NextProbeAt == nil || now.Before(*recovery.NextProbeAt) {
 					var retryAfter time.Duration
 					if recovery.NextProbeAt != nil {
 						retryAfter = retryDelay(now, *recovery.NextProbeAt)

@@ -1,0 +1,72 @@
+package gateway
+
+import (
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"strings"
+)
+
+type inventoryAnswer struct {
+	Batch int `json:"batch"`
+	Row   int `json:"row"`
+	Units int `json:"units"`
+}
+
+// Use generated data only. The two prior exchanges contain the correct answers
+// for their own tickets, never for the tickets being checked.
+func inventoryProbe(seed uint64) ([]byte, map[string]inventoryAnswer) {
+	type obj = map[string]any
+	rng := rand.New(rand.NewPCG(seed, 173))
+	names := []string{"lookup_north", "lookup_central", "lookup_south"}
+	tools := []obj{}
+	var prompt strings.Builder
+	var tickets, answers [3]map[string]string
+	want := map[string]inventoryAnswer{}
+	for i := range tickets {
+		tickets[i] = map[string]string{}
+		answers[i] = map[string]string{}
+	}
+	for _, name := range names {
+		props := obj{}
+		for _, field := range []string{"batch", "row", "units"} {
+			props[field] = obj{"type": "integer"}
+		}
+		tools = append(tools, obj{"type": "function", "name": name, "description": "Validate this warehouse's ticket. Supply units = opening + received - shipped + adjustment.", "parameters": obj{"type": "object", "properties": props, "required": []string{"batch", "row", "units"}, "additionalProperties": false}})
+		fmt.Fprintf(&prompt, "ORIGINAL %s INVENTORY\n", name)
+		rows := rng.Perm(650)[:3]
+		for i := 0; i < 650; i++ {
+			a, b, c := 500+rng.IntN(500), 100+rng.IntN(300), 100+rng.IntN(300)
+			fmt.Fprintf(&prompt, "row=%03d | opening=%d | received=%d | shipped=%d\n", i+1, a, b, c)
+			for j, row := range rows {
+				if row != i {
+					continue
+				}
+				adjustment := 10 + rng.IntN(80)
+				ticket := inventoryAnswer{18 + j, i + 1, a + b - c + adjustment}
+				tickets[j][name] = fmt.Sprintf("OPEN TICKET | tool=%s | batch=%d | row=%d | adjustment=+%d", name, ticket.Batch, ticket.Row, adjustment)
+				raw, _ := json.Marshal(ticket)
+				answers[j][name] = string(raw)
+				if j == 2 {
+					want[name] = ticket
+				}
+			}
+		}
+	}
+	prompt.WriteString("Run a read-only inventory audit for batches 18 through 22. For each batch call all three functions exactly once in parallel, one per warehouse. Send only function calls. Use the newest OPEN TICKET for each warehouse. Read its row in that warehouse's ORIGINAL table. Calculate exact integer units = opening + received - shipped + adjustment. Never repeat a completed batch.\n")
+	for _, name := range names {
+		prompt.WriteString(tickets[0][name] + "\n")
+	}
+	history := []obj{{"type": "message", "role": "user", "content": []obj{{"type": "input_text", "text": prompt.String()}}}}
+	for i := 0; i < 2; i++ {
+		var receipts []obj
+		for _, name := range names {
+			id := fmt.Sprintf("call_%d_%s", i, name)
+			history = append(history, obj{"type": "function_call", "call_id": id, "name": name, "arguments": answers[i][name]})
+			receipts = append(receipts, obj{"type": "function_call_output", "call_id": id, "output": fmt.Sprintf("Completed validation of batch %d. VALIDATED.\n%s", 18+i, tickets[i+1][name])})
+		}
+		history = append(history, receipts...)
+	}
+	body, _ := json.Marshal(obj{"model": "grok-4.7", "stream": true, "store": false, "input": history, "tools": tools, "tool_choice": "auto", "parallel_tool_calls": true, "include": []string{"reasoning.encrypted_content"}, "reasoning": obj{"effort": "xhigh", "summary": "concise"}, "max_output_tokens": 4096})
+	return body, want
+}

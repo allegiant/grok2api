@@ -131,6 +131,14 @@ provider:
     # 消息角色会变化，建议先在隔离环境验证。关闭可恢复全原生历史。
     experimentalToolHistoryMessages: false
 
+# 仅检查 Grok 4.7 原生 Responses 的长上下文工具续接，重启主服务后生效。
+# 请求需明确设置 high 或 xhigh 并要求摘要。上游输入至少 25,000 token。
+# 15 分钟内连续两次工具回复没有摘要且最近一次推理为零、无加密推理时，后台用合成数据复核。
+# 复核只返回文字或三次调用中至少两个库存数错误才算失败。超时、限流、结果不完整均跳过。
+# off 关闭。verify 仅后台复核并记录日志。cooldown 复核失败后仅暂停该账号的该模型 15 分钟。
+# 每次复核消耗约 3.3 万输入 token。无需启动 quality-guard 容器。
+continuationCheck: "off"
+
 # [按需启用] Grok Build 出口质量守护。仅配置后仍不会自动启动 sidecar；
 # 使用 docker compose --profile quality-guard up -d --build 启动。
 qualityGuard:

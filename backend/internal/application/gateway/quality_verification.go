@@ -119,45 +119,12 @@ func checkVerificationResponse(data []byte, expected string, cfg QualityRetryRun
 	if !sig.Completed || sig.OtherOutput {
 		return probeInconclusive, state.usage
 	}
-	var final []qualityResponsesOutputItem
-	var visible strings.Builder
-	for line := range bytes.Lines(data) {
-		raw, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
-		if !ok {
-			continue
-		}
-		raw = bytes.TrimSpace(raw)
-		if bytes.Equal(raw, []byte("[DONE]")) {
-			continue
-		}
-		var evt struct {
-			Type     string
-			Delta    string
-			Response struct {
-				Status string
-				Error  json.RawMessage
-				Output []qualityResponsesOutputItem
-			}
-		}
-		if json.Unmarshal(raw, &evt) != nil || final != nil {
-			return probeInconclusive, state.usage
-		}
-		switch evt.Type {
-		case "response.output_text.delta":
-			visible.WriteString(evt.Delta)
-		case "response.completed":
-			if evt.Response.Status != "completed" || len(evt.Response.Output) == 0 ||
-				(len(evt.Response.Error) > 0 && string(evt.Response.Error) != "null") {
-				return probeInconclusive, state.usage
-			}
-			final = evt.Response.Output
-		}
-	}
-	if len(final) == 0 {
+	final, visible, ok := verificationOutput(data)
+	if !ok {
 		return probeInconclusive, state.usage
 	}
 	if expected == "" {
-		if visible.Len() > 0 || !correctProbeTool(final) {
+		if len(visible) > 0 || !correctProbeTool(final) {
 			return probeWrongTool, state.usage
 		}
 		if !sig.HasThinking || (sig.ExplicitZeroReasoning && !sig.HasReasoningDelta && !sig.HasReasoningSnapshot) {
@@ -182,10 +149,53 @@ func checkVerificationResponse(data []byte, expected string, cfg QualityRetryRun
 			answer.WriteString(part.Text)
 		}
 	}
-	if sig.ToolCall || messages != 1 || strings.TrimSpace(answer.String()) != expected || (visible.Len() > 0 && strings.TrimSpace(visible.String()) != expected) {
+	if sig.ToolCall || messages != 1 || strings.TrimSpace(answer.String()) != expected || (len(visible) > 0 && strings.TrimSpace(visible) != expected) {
 		return probeWrongAnswer, state.usage
 	}
 	return probePassed, state.usage
+}
+
+func verificationOutput(data []byte) ([]qualityResponsesOutputItem, string, bool) {
+	var final []qualityResponsesOutputItem
+	var visible strings.Builder
+	for line := range bytes.Lines(data) {
+		raw, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+		if !ok {
+			continue
+		}
+		raw = bytes.TrimSpace(raw)
+		if bytes.Equal(raw, []byte("[DONE]")) {
+			continue
+		}
+		var evt struct {
+			Type     string
+			Delta    string
+			Response struct {
+				Status string
+				Error  json.RawMessage
+				Output []qualityResponsesOutputItem
+			}
+		}
+		if json.Unmarshal(raw, &evt) != nil || final != nil {
+			return nil, "", false
+		}
+		switch evt.Type {
+		case "error", "response.failed", "response.incomplete":
+			return nil, "", false
+		case "response.output_text.delta":
+			visible.WriteString(evt.Delta)
+		case "response.completed":
+			if evt.Response.Status != "completed" || len(evt.Response.Output) == 0 ||
+				(len(evt.Response.Error) > 0 && string(evt.Response.Error) != "null") {
+				return nil, "", false
+			}
+			final = evt.Response.Output
+		}
+	}
+	if len(final) == 0 {
+		return nil, "", false
+	}
+	return final, visible.String(), true
 }
 
 func correctProbeTool(items []qualityResponsesOutputItem) bool {

@@ -68,6 +68,7 @@ type Config struct {
 	Routing           RoutingConfig           `yaml:"routing"`
 	Audit             AuditConfig             `yaml:"audit"`
 	QualityGuard      QualityGuardConfig      `yaml:"qualityGuard"`
+	ContinuationCheck string                  `yaml:"continuationCheck,omitempty"`
 	ClientKeyDefaults ClientKeyDefaultsConfig `yaml:"clientKeyDefaults"`
 	Accounts          AccountsConfig          `yaml:"-"`
 }
@@ -803,6 +804,11 @@ func (c Config) Validate() error {
 	}
 	if c.Audit.LedgerQueueHighWatermarkPct < 50 || c.Audit.LedgerQueueHighWatermarkPct > 100 {
 		return errors.New("audit.ledgerQueueHighWatermarkPercent 必须在 50 到 100 之间")
+	}
+	switch c.ContinuationCheck {
+	case "", "off", "verify", "cooldown":
+	default:
+		return errors.New("continuationCheck 仅支持 off、verify 或 cooldown")
 	}
 	if err := validateQualityGuardConfig(c.QualityGuard); err != nil {
 		return err

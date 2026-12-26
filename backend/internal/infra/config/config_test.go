@@ -189,6 +189,29 @@ bootstrapAdmin:
 	}
 }
 
+func TestContinuationCheckConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, mode := range []string{"", "off", "verify", "cooldown", "typo"} {
+		data := "secrets:\n  jwtSecret: '12345678901234567890123456789012'\n  credentialEncryptionKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='\nbootstrapAdmin:\n  password: 'password123'\n"
+		if mode != "" {
+			data += "continuationCheck: '" + mode + "'\n"
+		}
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if mode == "typo" {
+			if err == nil || !strings.Contains(err.Error(), "continuationCheck") {
+				t.Fatal("invalid mode accepted")
+			}
+			continue
+		}
+		if err != nil || cfg.ContinuationCheck != mode || cfg.QualityGuard.Enabled || cfg.QualityGuard.RequestRetry.Enabled {
+			t.Fatalf("mode %q changed unrelated guard settings or failed to load: %v", mode, err)
+		}
+	}
+}
+
 func TestLoadQualityGuardFromYAML(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	data := []byte(`secrets:

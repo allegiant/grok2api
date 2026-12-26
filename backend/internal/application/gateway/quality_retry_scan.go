@@ -35,6 +35,7 @@ const (
 )
 
 type qualityScanState struct {
+	continuation                    *continuationSample
 	protocol                        string
 	awaitToolChoice                 bool
 	completedTextOnly               bool
@@ -356,6 +357,9 @@ func ObserveQualityChunk(state *qualityScanState, chunk []byte) {
 		index := bytes.IndexByte(state.pending, '\n')
 		if index < 0 {
 			if len(state.pending) > 1<<20 {
+				if state.continuation != nil {
+					state.continuation.invalid = true
+				}
 				state.nonTextOutput = true
 				state.pending = nil
 			}
@@ -685,8 +689,32 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		} `json:"response"`
 	}
 	if json.Unmarshal(payload, &event) != nil {
+		if state.continuation != nil {
+			state.continuation.invalid = true
+		}
 		state.nonTextOutput = true
 		return
+	}
+	if sample := state.continuation; sample != nil {
+		if state.terminal {
+			sample.invalid = true
+		}
+		if event.Type == "response.completed" && event.Response != nil &&
+			event.Response.Status == "completed" && (len(event.Response.Error) == 0 || string(event.Response.Error) == "null") {
+			u := event.Response.Usage
+			if event.Usage != nil {
+				u = event.Usage
+			}
+			if u != nil && u.OutputTokensDetails.ReasoningTokens != nil && *u.OutputTokensDetails.ReasoningTokens >= 0 &&
+				u.InputTokens >= 25000 && u.OutputTokens > 0 && event.Response.Model == thinkingRecoveryModel {
+				for _, item := range event.Response.Output {
+					if item.Type == "function_call" && item.CallID != "" && item.Name != "" &&
+						item.Arguments != nil && (item.Status == "" || item.Status == "completed") {
+						sample.tool = true
+					}
+				}
+			}
+		}
 	}
 	switch event.Type {
 	case "response.created", "response.queued", "response.in_progress", "ping":
