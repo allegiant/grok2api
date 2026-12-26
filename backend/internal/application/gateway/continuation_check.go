@@ -33,12 +33,7 @@ const (
 	textWithoutSummary     continuationSignal = "text_no_summary"
 	textWithSummary        continuationSignal = "text_summary"
 	repeatedMissingSummary continuationSignal = "repeated_missing_summary"
-	firstOutputTimedOut    continuationSignal = "first_output_timeout"
 )
-
-func (signal continuationSignal) usesReference() bool {
-	return signal == repeatedMissingSummary || signal == firstOutputTimedOut
-}
 
 type continuationTarget struct {
 	provider  account.Provider
@@ -61,15 +56,14 @@ type continuationJob struct {
 	started bool // Protected by continuationMonitor.mu. The trigger is immutable after claim.
 }
 type continuationMonitor struct {
-	mu                 sync.Mutex
-	history            map[uint64]continuationHistory
-	queue              chan *continuationJob
-	cooldown           bool
-	firstOutputTimeout time.Duration
+	mu       sync.Mutex
+	history  map[uint64]continuationHistory
+	queue    chan *continuationJob
+	cooldown bool
 }
 
-// ConfigureContinuationCheck is startup-only. Only cooldown enables the
-// first-output deadline. Neither mode enables the legacy quality hold.
+// ConfigureContinuationCheck is startup-only. It never enables stream holding,
+// an internal client key, or the legacy retry/disable policy.
 func (s *Service) ConfigureContinuationCheck(mode string) {
 	if s.selector != nil && s.selector.accounts != nil {
 		s.selector.accounts.SetContinuationRecoveryEnabled(mode == "cooldown")
@@ -78,10 +72,7 @@ func (s *Service) ConfigureContinuationCheck(mode string) {
 		s.continuationCheck = nil
 		return
 	}
-	s.continuationCheck = &continuationMonitor{
-		history: make(map[uint64]continuationHistory), queue: make(chan *continuationJob, 8),
-		cooldown: mode == "cooldown", firstOutputTimeout: 30 * time.Second,
-	}
+	s.continuationCheck = &continuationMonitor{history: make(map[uint64]continuationHistory), queue: make(chan *continuationJob, 8), cooldown: mode == "cooldown"}
 }
 
 func continuationAccount(c account.Credential) bool {
@@ -92,16 +83,6 @@ func continuationAccount(c account.Credential) bool {
 		return c.ConsoleAPIKeyID != ""
 	}
 	return false
-}
-
-func (s *Service) observeFirstOutputTimeout(c account.Credential, route uint64, quota string, scope clientkey.AccountScope) {
-	if s.continuationCheck == nil || c.ID == 0 || !continuationAccount(c) {
-		return
-	}
-	target := continuationTarget{c.Provider, c.ID, route, quota, scope}
-	if s.continuationCheck.observe(time.Now(), target, "", firstOutputTimedOut) {
-		s.logger.Info("continuation_check_queued", "account_id", c.ID, "provider", c.Provider, "signal", firstOutputTimedOut)
-	}
 }
 
 func (s *Service) observeContinuation(t *qualityTail, c account.Credential, route uint64, quota string, scope clientkey.AccountScope) {
@@ -153,7 +134,7 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 		if exists {
 			// A first-turn answer can invalidate weak evidence, never a
 			// missing required call or a confirmed zero-reasoning trigger.
-			if signal == textWithSummary && h.pending != nil && !h.pending.signal.usesReference() {
+			if signal == textWithSummary && h.pending != nil && h.pending.signal != repeatedMissingSummary {
 				return false
 			}
 			m.history[t.id] = continuationHistory{retryAt: h.retryAt}
@@ -163,14 +144,6 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 	if !exists && len(m.history) >= 4096 {
 		return false
 	}
-	if signal == firstOutputTimedOut {
-		// There is no completed response ID. Never count a stalled stream as
-		// a previous tool/text answer or carry its earlier evidence forward.
-		if h.pending != nil || now.Before(h.retryAt) {
-			return false
-		}
-		return m.enqueueLocked(now, t, signal, continuationHistory{})
-	}
 	if h.responseID == responseID || h.textID == responseID {
 		return false
 	}
@@ -178,7 +151,7 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 	strong := signal == missingFunction || signal == zeroTool && (t.provider == account.ProviderConsole || repeat)
 	if now.Before(h.retryAt) {
 		// Upgrade a waiting job in place without consuming a second probe.
-		if j := h.pending; strong && j != nil && !j.started && j.signal.usesReference() {
+		if j := h.pending; strong && j != nil && !j.started && j.signal == repeatedMissingSummary {
 			j.signal, j.target = signal, t
 		}
 		return false
@@ -194,28 +167,20 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 	}
 	// Console is stateless and consecutive turns can land on different accounts.
 	// Never borrow a previous turn's evidence from another account.
-	if (strong || signal == repeatedMissingSummary) && h.pending == nil && m.enqueueLocked(now, t, signal, h) {
-		return true
+	// Reserve half of the bounded queue for explicit failures.
+	if (strong || signal == repeatedMissingSummary && len(m.queue) < cap(m.queue)/2) && h.pending == nil {
+		j := &continuationJob{target: t, at: now, signal: signal}
+		select {
+		case m.queue <- j:
+			h.pending = j
+			h.retryAt = now.Add(continuationWindow)
+			m.history[t.id] = h
+			return true
+		default:
+		}
 	}
 	m.history[t.id] = h
 	return false
-}
-
-func (m *continuationMonitor) enqueueLocked(now time.Time, t continuationTarget, signal continuationSignal, h continuationHistory) bool {
-	// Reserve half of the bounded queue for explicit failures.
-	if signal.usesReference() && len(m.queue) >= cap(m.queue)/2 {
-		return false
-	}
-	j := &continuationJob{target: t, at: now, signal: signal}
-	select {
-	case m.queue <- j:
-		h.pending = j
-		h.retryAt = now.Add(continuationWindow)
-		m.history[t.id] = h
-		return true
-	default:
-		return false
-	}
 }
 
 func (m *continuationMonitor) current(j *continuationJob, finish bool) bool {
@@ -281,7 +246,7 @@ func (s *Service) verifyContinuation(ctx context.Context, t continuationTarget, 
 		mode = pinnedContinuationRecovery
 	}
 	started := time.Now()
-	fixed := job != nil && job.signal.usesReference()
+	fixed := job != nil && job.signal == repeatedMissingSummary
 	result, usage, retry := s.probeContinuation(ctx, t, mode, fixed)
 	if !retry || ctx.Err() != nil || job != nil && !s.continuationCheck.current(job, false) {
 		return result, usage, 1
