@@ -48,6 +48,9 @@ type diagnosticOutputItem struct {
 	Name      string          `json:"name"`
 	Status    string          `json:"status"`
 	Arguments json.RawMessage `json:"arguments"`
+
+	EncryptedContent diagnosticTextPresent    `json:"encrypted_content"`
+	Summary          diagnosticSummaryPresent `json:"summary"`
 }
 
 type diagnosticToolBatch struct {

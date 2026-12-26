@@ -122,3 +122,50 @@ func TestResponsesStreamTimingAndFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestResponsesReasoningStreamEvidence(t *testing.T) {
+	const comments = ": one\n\n: two\r\n\r\n"
+	const item = `data: {"type":"response.output_item.added","item":{"type":"reasoning","id":"private_id"}}` + "\n\n"
+	const empty = `data: {"type":"response.reasoning_summary_text.delta","delta":" \n "}` + "\n\n"
+	const summary = `data: {"type":"response.reasoning_summary_text.delta","delta":"private_summary"}` + "\n\n"
+	const text = `data: {"type":"response.reasoning_text.delta","delta":"private_text"}` + "\n\n"
+	const encrypted = `data: {"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"private_cipher","summary":[]}}` + "\n\n"
+	const snapshot = `data: {"type":"response.completed","response":{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"private_snapshot"}]}]}}`
+	for _, tc := range []struct {
+		name, stream                       string
+		comments, summaries, texts         int
+		item, encrypted, snapshot, skipped bool
+	}{
+		{"encrypted only", comments + item + ": later\n\n" + empty + encrypted, 2, 0, 0, true, true, false, false},
+		{"actual deltas", item + summary + empty + summary + text + encrypted + snapshot, 0, 2, 1, true, true, true, false},
+		{"snapshot only", snapshot, 0, 0, 0, true, false, true, false},
+		{"delta only", text, 0, 0, 1, false, false, false, false},
+		{"malformed", comments + "data: not-json\n\n", 2, 0, 0, false, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs strings.Builder
+			logger := slog.New(slog.NewJSONHandler(&logs, nil))
+			source := io.NopCloser(iotest.OneByteReader(strings.NewReader(tc.stream)))
+			r := wrapResponsesOutputShape(source, logger, provider.ResponseResourceRequest{}, 200, nil)
+			b, err := io.ReadAll(r)
+			r.Close()
+			if err != nil || string(b) != tc.stream {
+				t.Fatal("diagnostics changed response")
+			}
+			rec := readTimingLog(t, &logs)
+			if rec["sse_comments_before_data"] != float64(tc.comments) || rec["reasoning_summary_deltas"] != float64(tc.summaries) ||
+				rec["reasoning_text_deltas"] != float64(tc.texts) || rec["reasoning_item_has_summary"] != tc.snapshot ||
+				rec["reasoning_item_has_encrypted_content"] != tc.encrypted || rec["diagnostic_events_skipped"] != tc.skipped {
+				t.Fatalf("unexpected evidence: %v", rec)
+			}
+			for field, want := range map[string]bool{
+				"first_reasoning_item_ms": tc.item, "first_reasoning_summary_delta_ms": tc.summaries > 0, "first_reasoning_text_delta_ms": tc.texts > 0,
+			} {
+				ms, ok := rec[field].(float64)
+				if !ok || want && ms < 0 || !want && ms != -1 {
+					t.Errorf("%s = %v, want present=%t", field, rec[field], want)
+				}
+			}
+		})
+	}
+}

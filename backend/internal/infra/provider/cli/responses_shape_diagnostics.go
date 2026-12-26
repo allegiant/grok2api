@@ -467,6 +467,34 @@ func (a *Adapter) logResponsesOutboundShape(request provider.ResponseResourceReq
 	)
 }
 
+// Keep presence only. Neither the encrypted value nor the text belongs in
+// the stream diagnostics or the retained tool batch.
+type diagnosticTextPresent bool
+
+func (p *diagnosticTextPresent) UnmarshalJSON(raw []byte) error {
+	var s string
+	*p = len(raw) > 2 && raw[0] == '"' && json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != ""
+	return nil
+}
+
+type diagnosticSummaryPresent bool
+
+func (p *diagnosticSummaryPresent) UnmarshalJSON(raw []byte) error {
+	*p = false
+	parts, ok := diagnosticArray[struct {
+		Text diagnosticTextPresent `json:"text"`
+	}](raw, 256)
+	if ok {
+		for _, part := range parts {
+			if part.Text {
+				*p = true
+				break
+			}
+		}
+	}
+	return nil
+}
+
 type responsesOutputShapeTracker struct {
 	inner            io.ReadCloser
 	logger           *slog.Logger
@@ -494,6 +522,16 @@ type responsesOutputShapeTracker struct {
 	sawDone          bool
 	sawTerminal      bool
 	logged           bool
+
+	firstReasoningItemMS  int64
+	firstSummaryDeltaMS   int64
+	firstReasoningDeltaMS int64
+	commentsBeforeData    int
+	summaryDeltas         int
+	reasoningDeltas       int
+	encryptedSeen         bool
+	summarySeen           bool
+	eventsSkipped         bool
 }
 
 func wrapResponsesOutputShape(body io.ReadCloser, logger *slog.Logger, request provider.ResponseResourceRequest, statusCode int, outbound []byte) io.ReadCloser {
@@ -506,6 +544,7 @@ func wrapResponsesOutputShape(body io.ReadCloser, logger *slog.Logger, request p
 		accountID: request.Credential.ID, attempt: request.QualityAttempt,
 		types:   make(map[string]int),
 		started: time.Now(), firstReadMS: -1, firstDataMS: -1, firstToolMS: -1, firstReasoningMS: -1, firstTextMS: -1,
+		firstReasoningItemMS: -1, firstSummaryDeltaMS: -1, firstReasoningDeltaMS: -1,
 	}
 	// Match aliases and schemas on the same side of compatibility conversion.
 	t.tools.groups = request.ToolCallGroups
@@ -548,6 +587,7 @@ func (t *responsesOutputShapeTracker) observe(data []byte) {
 		if len(t.pending)+len(line) > 1<<20 {
 			// Never interpret the suffix of an oversized line as another event.
 			t.skipLine = true
+			t.eventsSkipped = true
 			t.tools.partial = true
 			t.pending = nil
 		}
@@ -566,7 +606,11 @@ func (t *responsesOutputShapeTracker) observe(data []byte) {
 }
 
 func (t *responsesOutputShapeTracker) observeLine(line []byte) {
-	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+	line = bytes.TrimSpace(line)
+	if t.dataEvents == 0 && len(line) > 0 && line[0] == ':' {
+		t.commentsBeforeData++
+	}
+	payload, ok := bytes.CutPrefix(line, []byte("data:"))
 	if !ok {
 		return
 	}
@@ -589,6 +633,7 @@ func (t *responsesOutputShapeTracker) observeLine(line []byte) {
 		Output json.RawMessage `json:"output"`
 	}
 	if json.Unmarshal(payload, &event) != nil {
+		t.eventsSkipped = true
 		t.tools.partial = true
 		return
 	}
@@ -598,11 +643,25 @@ func (t *responsesOutputShapeTracker) observeLine(line []byte) {
 	// reasoning placeholder is not proof that reasoning tokens were used.
 	switch event.Type {
 	case "response.output_item.added", "response.output_item.done":
-		t.markItem(event.Item.Type)
+		t.markItem(event.Item)
 	case "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
 		t.markFirst(&t.firstToolMS)
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 		t.markFirst(&t.firstReasoningMS)
+		// Decode only on these two event types. A placeholder, heartbeat,
+		// whitespace delta or final snapshot is not a streamed text delta.
+		var part struct {
+			Delta diagnosticTextPresent `json:"delta"`
+		}
+		if json.Unmarshal(payload, &part) == nil && part.Delta {
+			if event.Type == "response.reasoning_summary_text.delta" {
+				t.summaryDeltas++
+				t.markFirst(&t.firstSummaryDeltaMS)
+			} else {
+				t.reasoningDeltas++
+				t.markFirst(&t.firstReasoningDeltaMS)
+			}
+		}
 	case "response.output_text.delta":
 		t.markFirst(&t.firstTextMS)
 	}
@@ -634,6 +693,7 @@ func (t *responsesOutputShapeTracker) observeLine(line []byte) {
 		}
 		output, ok := diagnosticArray[diagnosticOutputItem](raw, 256)
 		if !ok {
+			t.eventsSkipped = true
 			t.tools.partial = true
 		} else if len(output) > 0 {
 			t.types = make(map[string]int)
@@ -643,7 +703,7 @@ func (t *responsesOutputShapeTracker) observeLine(line []byte) {
 			t.tools.size = 0
 			t.tools.source = "output"
 			for _, item := range output {
-				t.markItem(item.Type)
+				t.markItem(item)
 				t.note(item.Type)
 				t.tools.add(item, "output")
 			}
@@ -671,10 +731,13 @@ func (t *responsesOutputShapeTracker) markFirst(offset *int64) {
 	}
 }
 
-func (t *responsesOutputShapeTracker) markItem(kind string) {
-	switch kind {
+func (t *responsesOutputShapeTracker) markItem(item diagnosticOutputItem) {
+	switch item.Type {
 	case "reasoning":
 		t.markFirst(&t.firstReasoningMS)
+		t.markFirst(&t.firstReasoningItemMS)
+		t.encryptedSeen = t.encryptedSeen || bool(item.EncryptedContent)
+		t.summarySeen = t.summarySeen || bool(item.Summary)
 	case "function_call", "custom_tool_call", "local_shell_call", "shell_call", "apply_patch_call", "tool_search_call":
 		t.markFirst(&t.firstToolMS)
 	}
@@ -713,6 +776,15 @@ func (t *responsesOutputShapeTracker) log(err error) {
 		"first_read_ms", t.firstReadMS,
 		"first_data_ms", t.firstDataMS,
 		"first_reasoning_event_ms", t.firstReasoningMS,
+		"sse_comments_before_data", t.commentsBeforeData,
+		"first_reasoning_item_ms", t.firstReasoningItemMS,
+		"first_reasoning_summary_delta_ms", t.firstSummaryDeltaMS,
+		"first_reasoning_text_delta_ms", t.firstReasoningDeltaMS,
+		"reasoning_summary_deltas", t.summaryDeltas,
+		"reasoning_text_deltas", t.reasoningDeltas,
+		"reasoning_item_has_encrypted_content", t.encryptedSeen,
+		"reasoning_item_has_summary", t.summarySeen,
+		"diagnostic_events_skipped", t.eventsSkipped,
 		"first_tool_event_ms", t.firstToolMS,
 		"first_text_delta_ms", t.firstTextMS,
 		"output_terminal", t.sawTerminal,
