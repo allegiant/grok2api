@@ -294,7 +294,7 @@ func startupCandidateUsable(candidate accountdomain.RoutingCandidate, now time.T
 	if candidate.ModelCapabilityKnown && !candidate.SupportsModel {
 		return false
 	}
-	if candidate.ModelQuotaBlock != nil && now.Before(candidate.ModelQuotaBlock.CooldownUntil) {
+	if !candidate.ContinuationProbeAt.IsZero() || candidate.ModelQuotaBlock != nil && now.Before(candidate.ModelQuotaBlock.CooldownUntil) {
 		return false
 	}
 	if candidate.QuotaRecovery != nil && candidate.QuotaRecovery.Status != accountdomain.QuotaRecoveryStatusActive {

@@ -709,8 +709,8 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 			if event.Usage != nil {
 				u = event.Usage
 			}
-			if u != nil && u.OutputTokensDetails.ReasoningTokens != nil && *u.OutputTokensDetails.ReasoningTokens >= 0 &&
-				u.InputTokens >= 25000 && u.OutputTokens > 0 && event.Response.Model == thinkingRecoveryModel {
+			sample.eligible = u != nil && u.InputTokens >= 25000 && u.OutputTokens > 0 && event.Response.Model == thinkingRecoveryModel
+			if sample.eligible && u.OutputTokensDetails.ReasoningTokens != nil && *u.OutputTokensDetails.ReasoningTokens >= 0 {
 				for _, item := range event.Response.Output {
 					if item.Type == "function_call" && item.CallID != "" && item.Name != "" &&
 						item.Arguments != nil && (item.Status == "" || item.Status == "completed") {

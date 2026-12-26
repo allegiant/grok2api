@@ -75,21 +75,21 @@ func TestContinuationSignals(t *testing.T) {
 	now := time.Now()
 	a := continuationTarget{id: 1, provider: account.ProviderBuild}
 	b := continuationTarget{id: 2, provider: account.ProviderBuild}
-	if m.observe(now, a, "one", false, false) || m.observe(now, b, "two", false, true) || m.observe(now, a, "one", false, true) {
+	if m.observe(now, a, "one", withoutSummary) || m.observe(now, b, "two", zeroTool) || m.observe(now, a, "one", zeroTool) {
 		t.Fatal("first, duplicate or unrelated observation triggered probe")
 	}
-	if !m.observe(now, a, "three", false, true) {
+	if !m.observe(now, a, "three", zeroTool) {
 		t.Fatal("probe not queued")
 	}
 	j := <-m.queue
-	if !m.current(j, false) || m.observe(now, a, "four", false, true) {
+	if !m.current(j, false) || m.observe(now, a, "four", zeroTool) {
 		t.Fatal("lost or duplicate probe")
 	}
-	m.observe(now, a, "five", true, false)
+	m.observe(now, a, "five", withSummary)
 	if m.current(j, true) {
 		t.Fatal("summary did not invalidate result")
 	}
-	if m.observe(now.Add(continuationWindow+time.Second), b, "later", false, true) {
+	if m.observe(now.Add(continuationWindow+time.Second), b, "later", zeroTool) {
 		t.Fatal("stale evidence reused")
 	}
 	if !continuationAccount(account.Credential{Provider: account.ProviderConsole, ConsoleAPIKeyID: "key"}) || continuationAccount(account.Credential{Provider: account.ProviderBuild, BuildRouteMode: account.BuildRouteXAI}) {
@@ -104,14 +104,14 @@ func TestContinuationConsoleRotation(t *testing.T) {
 	now := time.Now()
 	a := continuationTarget{id: 10, provider: account.ProviderConsole}
 	b := continuationTarget{id: 11, provider: account.ProviderConsole}
-	if m.observe(now, a, "previous", false, false) || !m.observe(now, b, "zero", false, true) {
+	if m.observe(now, a, "previous", withoutSummary) || !m.observe(now, b, "zero", zeroTool) {
 		t.Fatal("expected only the Console account with zero reasoning to trigger")
 	}
 	j := <-m.queue
-	if j.target.id != b.id || !m.current(j, true) || m.observe(now.Add(time.Minute), b, "repeat", false, true) {
+	if j.target.id != b.id || !m.current(j, true) || m.observe(now.Add(time.Minute), b, "repeat", zeroTool) {
 		t.Fatal("wrong target or deduplication window")
 	}
-	if !m.observe(now.Add(continuationWindow+time.Second), b, "fresh", false, true) {
+	if !m.observe(now.Add(continuationWindow+time.Second), b, "fresh", zeroTool) {
 		t.Fatal("expired check suppressed fresh observation")
 	}
 }
@@ -196,11 +196,11 @@ func TestContinuationRetry(t *testing.T) {
 			if tc.summaryDuring > 0 {
 				r := &f.adapter.responses[id][tc.summaryDuring-1]
 				r.stream = continuationProbeBody{strings.NewReader(r.body), func() {
-					m.observe(time.Now(), target, "summary", true, false)
+					m.observe(time.Now(), target, "summary", withSummary)
 				}}
 			}
-			m.observe(time.Now(), target, "first", false, false)
-			if !m.observe(time.Now(), target, "second", false, true) {
+			m.observe(time.Now(), target, "first", withoutSummary)
+			if !m.observe(time.Now(), target, "second", zeroTool) {
 				t.Fatal("not queued")
 			}
 			f.service.runContinuationJob(t.Context(), <-m.queue)
@@ -272,15 +272,15 @@ func TestContinuationBackground(t *testing.T) {
 				}
 			} else {
 				var e *SelectionUnavailableError
-				if !errors.As(err, &e) || e.Reason != SelectionModelCooling || e.RetryAfter < 14*time.Minute || e.RetryAfter > 16*time.Minute {
+				if !errors.As(err, &e) || e.Reason != SelectionModelCooling || e.RetryAfter < 59*time.Minute || e.RetryAfter > time.Hour {
 					t.Fatalf("model cooldown: %#v", err)
 				}
-				if _, err := f.accounts.PruneExpiredModelQuotaBlocks(t.Context(), time.Now().Add(16*time.Minute), 20); err != nil {
+				if _, err := f.accounts.PruneExpiredModelQuotaBlocks(t.Context(), time.Now().Add(48*time.Hour), 20); err != nil {
 					t.Fatal(err)
 				}
 				f.service.selector.ApplyInvalidation(repository.InvalidationEvent{Kind: repository.InvalidationAccountModelQuotaChanged, Provider: j.target.provider, AccountID: id, UpstreamModel: thinkingRecoveryModel})
-				if err := pinned(thinkingRecoveryModel); err != nil {
-					t.Fatalf("expiry: %v", err)
+				if err := pinned(thinkingRecoveryModel); !errors.As(err, &e) || e.Reason != SelectionModelCooling {
+					t.Fatalf("pruning released unverified account: %v", err)
 				}
 			}
 			if a := f.adapter.Attempts(); len(a) != 3 || a[2] != id || strings.Contains(string(f.adapter.requestBodies[2]), "PRIVATE_FIXTURE") {

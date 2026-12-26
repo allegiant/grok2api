@@ -5,6 +5,29 @@ import (
 	"strings"
 )
 
+// A natural-language instruction or an auto choice alone can legally end
+// the turn in text. Only recognize explicit choices of declared functions.
+func requiresDeclaredFunction(payload map[string]any) bool {
+	choice := payload["tool_choice"]
+	var name string
+	if choice != "required" {
+		named, _ := choice.(map[string]any)
+		name, _ = named["name"].(string)
+		if named["type"] != "function" || strings.TrimSpace(name) == "" {
+			return false
+		}
+	}
+	tools, _ := payload["tools"].([]any)
+	for _, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		declared, _ := tool["name"].(string)
+		if tool["type"] == "function" && strings.TrimSpace(declared) != "" && (name == "" || name == declared) {
+			return true
+		}
+	}
+	return false
+}
+
 // The caller knows whether work is outstanding. A tool result or a sentence
 // resembling a command is not enough to authorize another model turn.
 func requestedToolRetryChoice(payload map[string]any, items []any) string {

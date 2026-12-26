@@ -173,6 +173,10 @@ type AccountRepository interface {
 	MarkWebBirthDateSet(ctx context.Context, id uint64, setAt time.Time) error
 	UpsertModelQuotaBlock(ctx context.Context, value account.ModelQuotaBlock) error
 	PruneExpiredModelQuotaBlocks(ctx context.Context, now time.Time, limit int) (int64, error)
+	SetContinuationRecoveryEnabled(enabled bool)
+	StartContinuationRecovery(ctx context.Context, hold account.ContinuationRecovery) (bool, error)
+	ClaimContinuationRecovery(ctx context.Context, model string, now, leaseUntil time.Time) (account.ContinuationRecovery, bool, error)
+	FinishContinuationRecovery(ctx context.Context, hold account.ContinuationRecovery, failures int, next time.Time) (bool, error)
 	SaveBilling(ctx context.Context, value account.Billing) error
 	GetBilling(ctx context.Context, accountID uint64) (account.Billing, error)
 	GetQuotaRecovery(ctx context.Context, accountID uint64) (account.QuotaRecovery, error)

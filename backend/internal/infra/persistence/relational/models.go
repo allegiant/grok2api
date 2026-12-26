@@ -246,6 +246,19 @@ type accountModelQuotaBlockModel struct {
 
 func (accountModelQuotaBlockModel) TableName() string { return "account_model_quota_blocks" }
 
+// Separate from quota blocks so quota refreshes and expiry cleanup cannot
+// re-enable a model that has not passed its recovery check.
+type continuationRecoveryModel struct {
+	AccountID     uint64        `gorm:"primaryKey;autoIncrement:false"`
+	UpstreamModel string        `gorm:"size:255;primaryKey;not null"`
+	Failures      int           `gorm:"not null"`
+	NextProbeAt   time.Time     `gorm:"not null"`
+	ClaimID       string        `gorm:"size:64;not null;default:''"`
+	Account       *accountModel `gorm:"foreignKey:AccountID;references:ID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE"`
+}
+
+func (continuationRecoveryModel) TableName() string { return "account_continuation_recoveries" }
+
 type accountEgressLeaseBlockModel struct {
 	AccountID     uint64           `gorm:"primaryKey"`
 	NodeID        uint64           `gorm:"primaryKey"`

@@ -568,9 +568,9 @@ func (s *Selector) acquire(ctx context.Context, provider account.Provider, model
 			continue
 		}
 		supportedCandidates++
-		if candidate.ModelQuotaBlock != nil && now.Before(candidate.ModelQuotaBlock.CooldownUntil) {
+		if until := modelBlockedUntil(candidate, now, false); !until.IsZero() {
 			modelCoolingCandidates++
-			earliestRetry = earlierFuture(earliestRetry, candidate.ModelQuotaBlock.CooldownUntil, now)
+			earliestRetry = earlierFuture(earliestRetry, until, now)
 			continue
 		}
 		if candidateEgressLeaseCooling(candidate, value, now) {
@@ -873,7 +873,23 @@ const (
 	pinnedEgressProbe
 	pinnedThinkingRecovery
 	pinnedContinuationCheck
+	pinnedContinuationRecovery
 )
+
+// A due check still blocks clients. Only a recovery worker with a database
+// claim may ignore this hold. Real quota and permission blocks always apply.
+func modelBlockedUntil(candidate account.RoutingCandidate, now time.Time, recovery bool) time.Time {
+	if b := candidate.ModelQuotaBlock; b != nil && now.Before(b.CooldownUntil) {
+		return b.CooldownUntil
+	}
+	if due := candidate.ContinuationProbeAt; !recovery && !due.IsZero() {
+		if now.Before(due) {
+			return due
+		}
+		return now.Add(time.Minute)
+	}
+	return time.Time{}
+}
 
 func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, inference bool, mode pinnedMode, requestedScope clientkeydomain.AccountScope) (lease *accountLease, err error) {
 	allowThinkingRecovery := mode == pinnedThinkingRecovery
@@ -910,8 +926,8 @@ func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider,
 			if !s.candidateSupportsModel(provider, upstreamModel, quotaMode, candidate) {
 				return nil, &SelectionUnavailableError{Reason: SelectionUnsupportedModel}
 			}
-			if candidate.ModelQuotaBlock != nil && now.Before(candidate.ModelQuotaBlock.CooldownUntil) {
-				return nil, &SelectionUnavailableError{Reason: SelectionModelCooling, RetryAfter: retryDelay(now, candidate.ModelQuotaBlock.CooldownUntil)}
+			if until := modelBlockedUntil(candidate, now, mode == pinnedContinuationRecovery); !until.IsZero() {
+				return nil, &SelectionUnavailableError{Reason: SelectionModelCooling, RetryAfter: retryDelay(now, until)}
 			}
 			if mode != pinnedEgressProbe && candidateEgressLeaseCooling(candidate, value, now) {
 				return nil, &SelectionUnavailableError{Reason: SelectionCooling, RetryAfter: retryDelay(now, candidate.EgressLeaseBlock.CooldownUntil)}
@@ -921,7 +937,7 @@ func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider,
 			}
 			if recovery := candidate.QuotaRecovery; recovery != nil && recovery.Status != account.QuotaRecoveryStatusActive {
 				// A diagnostic request must never claim a quota recovery lease.
-				if mode == pinnedContinuationCheck || recovery.NextProbeAt == nil || now.Before(*recovery.NextProbeAt) {
+				if mode == pinnedContinuationCheck || mode == pinnedContinuationRecovery || recovery.NextProbeAt == nil || now.Before(*recovery.NextProbeAt) {
 					var retryAfter time.Duration
 					if recovery.NextProbeAt != nil {
 						retryAfter = retryDelay(now, *recovery.NextProbeAt)
@@ -2147,7 +2163,8 @@ func assembleRoutingCandidates(provider account.Provider, quotaMode string, base
 		}
 		result = append(result, account.RoutingCandidate{
 			Credential: base.Credential, Billing: base.Billing, QuotaWindow: base.QuotaWindow, QuotaRecovery: base.QuotaRecovery,
-			EgressLeaseBlock: base.EgressLeaseBlock, ModelQuotaBlock: overlayValue.ModelQuotaBlock, ModelCapabilityKnown: known, SupportsModel: supports,
+			ContinuationProbeAt: overlayValue.ContinuationProbeAt,
+			EgressLeaseBlock:    base.EgressLeaseBlock, ModelQuotaBlock: overlayValue.ModelQuotaBlock, ModelCapabilityKnown: known, SupportsModel: supports,
 		})
 	}
 	return result

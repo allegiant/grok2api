@@ -13,12 +13,21 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/domain/clientkey"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
-	"github.com/chenyme/grok2api/backend/internal/repository"
 )
 
 const continuationWindow = 15 * time.Minute
 
-type continuationSample struct{ invalid, tool, incomplete bool }
+type continuationSample struct{ invalid, tool, incomplete, eligible, firstTurn bool }
+
+type continuationSignal string
+
+const (
+	withSummary     continuationSignal = "summary"
+	withoutSummary  continuationSignal = "no_summary"
+	zeroTool        continuationSignal = "zero_reasoning_tool"
+	missingFunction continuationSignal = "missing_required_function"
+)
+
 type continuationTarget struct {
 	provider  account.Provider
 	id, route uint64
@@ -45,7 +54,11 @@ type continuationMonitor struct {
 // ConfigureContinuationCheck is startup-only. It never enables stream holding,
 // an internal client key, or the legacy retry/disable policy.
 func (s *Service) ConfigureContinuationCheck(mode string) {
+	if s.selector != nil && s.selector.accounts != nil {
+		s.selector.accounts.SetContinuationRecoveryEnabled(mode == "cooldown")
+	}
 	if mode != "verify" && mode != "cooldown" {
+		s.continuationCheck = nil
 		return
 	}
 	s.continuationCheck = &continuationMonitor{history: make(map[uint64]continuationHistory), queue: make(chan *continuationJob, 8), cooldown: mode == "cooldown"}
@@ -68,23 +81,34 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 	if !st.completed || st.continuation.invalid || st.responseID == "" || len(st.responseID) > 256 {
 		return
 	}
-	plain := st.hasReasoningDelta || st.hasReasoningSnapshot
-	if !plain && !st.continuation.tool {
+	signal := withoutSummary
+	switch {
+	case st.continuation.eligible && st.awaitToolChoice && st.completedTextOnly &&
+		!st.toolCall && !st.clientToolOutput && !st.nonTextOutput:
+		// An explicit function requirement is independent of reasoning evidence.
+		signal = missingFunction
+	case st.continuation.firstTurn:
 		return
+	case st.hasReasoningDelta || st.hasReasoningSnapshot:
+		signal = withSummary
+	case !st.continuation.tool:
+		return
+	case st.finalZeroReasoningOutput != nil && st.reasoningTokens == 0 && st.encryptedBytes == 0:
+		signal = zeroTool
 	}
 	target := continuationTarget{c.Provider, c.ID, route, quota, scope}
-	if s.continuationCheck.observe(time.Now(), target, st.responseID, plain, st.finalZeroReasoningOutput != nil && st.reasoningTokens == 0 && st.encryptedBytes == 0) {
-		s.logger.Info("continuation_check_queued", "account_id", c.ID, "provider", c.Provider)
+	if s.continuationCheck.observe(time.Now(), target, st.responseID, signal) {
+		s.logger.Info("continuation_check_queued", "account_id", c.ID, "provider", c.Provider, "signal", signal)
 	}
 }
 
 // Keep identifiers and timestamps only. A subsequent summary invalidates
 // queued and in-flight checks. Never block a stream on a full queue.
-func (m *continuationMonitor) observe(now time.Time, t continuationTarget, responseID string, plain, zero bool) bool {
+func (m *continuationMonitor) observe(now time.Time, t continuationTarget, responseID string, signal continuationSignal) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	h, exists := m.history[t.id]
-	if plain {
+	if signal == withSummary {
 		if exists {
 			m.history[t.id] = continuationHistory{retryAt: h.retryAt}
 		}
@@ -101,7 +125,7 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 	h.responseID = responseID
 	// Console is stateless and consecutive turns can land on different accounts.
 	// Never borrow a previous turn's evidence from another account.
-	if zero && (t.provider == account.ProviderConsole || repeat) && h.pending == nil {
+	if (signal == missingFunction || signal == zeroTool && (t.provider == account.ProviderConsole || repeat)) && h.pending == nil {
 		j := &continuationJob{target: t, at: now}
 		select {
 		case m.queue <- j:
@@ -160,18 +184,7 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 	if !m.current(j, false) || ctx.Err() != nil {
 		return
 	}
-	// Share the worker's original time budget. Each probe acquires a fresh
-	// lease on this account and generates a new independent inventory task.
-	probeCtx, cancel := context.WithTimeout(ctx, thinkingRecoveryTimeout)
-	defer cancel()
-	attempts := 1
-	result, usage, retry := s.probeContinuation(probeCtx, j.target)
-	if retry && probeCtx.Err() == nil && m.current(j, false) {
-		s.logger.Info("continuation_check_retry", "account_id", j.target.id, "provider", j.target.provider,
-			"outcome", result, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
-		attempts++
-		result, usage, _ = s.probeContinuation(probeCtx, j.target)
-	}
+	result, usage, attempts := s.verifyContinuation(ctx, j.target, j)
 	current := m.current(j, true)
 	s.logger.Info("continuation_check_result", "account_id", j.target.id, "provider", j.target.provider,
 		"outcome", result, "attempts", attempts, "current", current, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
@@ -180,33 +193,34 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 	}
 }
 
-func (s *Service) coolContinuation(ctx context.Context, t continuationTarget) {
-	now := time.Now().UTC()
-	until := now.Add(continuationWindow)
-	ctx, cancel := context.WithTimeout(ctx, finalizationTimeout)
-	defer cancel()
-	err := s.selector.accounts.UpsertModelQuotaBlock(ctx, account.ModelQuotaBlock{
-		AccountID: t.id, UpstreamModel: thinkingRecoveryModel, Reason: "continuation_tool_failed", CooldownUntil: until, UpdatedAt: now,
-	})
-	if err != nil {
-		s.logger.Warn("continuation_cooldown_failed", "account_id", t.id, "error", err)
-		return
+// A nil job denotes a claimed, persisted recovery. Both checks share a
+// single time budget and use a fresh question and lease for each attempt.
+func (s *Service) verifyContinuation(ctx context.Context, t continuationTarget, job *continuationJob) (probeOutcome, Usage, int) {
+	mode := pinnedContinuationCheck
+	if job == nil {
+		mode = pinnedContinuationRecovery
 	}
-	s.selector.ApplyInvalidation(repository.InvalidationEvent{
-		Kind: repository.InvalidationAccountModelQuotaChanged, Provider: t.provider, AccountID: t.id, UpstreamModel: thinkingRecoveryModel,
-	})
-	s.logger.Warn("continuation_cooldown", "account_id", t.id, "model", thinkingRecoveryModel, "until", until)
+	ctx, cancel := context.WithTimeout(ctx, thinkingRecoveryTimeout)
+	defer cancel()
+	result, usage, retry := s.probeContinuation(ctx, t, mode)
+	if !retry || ctx.Err() != nil || job != nil && !s.continuationCheck.current(job, false) {
+		return result, usage, 1
+	}
+	s.logger.Info("continuation_check_retry", "account_id", t.id, "provider", t.provider, "recovery", job == nil,
+		"outcome", result, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
+	result, usage, _ = s.probeContinuation(ctx, t, mode)
+	return result, usage, 2
 }
 
 // Dedicated selector lease, no client data, no fallback account or replay.
 // The probe consumes upstream quota, never the triggering client's balance.
-func (s *Service) probeContinuation(ctx context.Context, t continuationTarget) (probeOutcome, Usage, bool) {
+func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, mode pinnedMode) (probeOutcome, Usage, bool) {
 	fail := probeInconclusive
 	adapter, ok := s.providers.Responses(t.provider)
 	if !ok {
 		return fail, Usage{}, false
 	}
-	lease, err := s.selector.acquirePinned(ctx, t.provider, t.id, t.route, thinkingRecoveryModel, t.quota, true, pinnedContinuationCheck, t.scope)
+	lease, err := s.selector.acquirePinned(ctx, t.provider, t.id, t.route, thinkingRecoveryModel, t.quota, true, mode, t.scope)
 	if err != nil {
 		return fail, Usage{}, false
 	}

@@ -617,6 +617,7 @@ func (a *Application) Run(ctx context.Context) error {
 	})
 	startBackground("thinking_recovery", a.gateway.RunThinkingRecovery)
 	startBackground("continuation_check", a.gateway.RunContinuationCheck)
+	startBackground("continuation_recovery", a.gateway.RunContinuationRecovery)
 	startBackground("billing_reservation_cleanup", func(taskCtx context.Context) error {
 		a.runPeriodicTask(taskCtx, 10*time.Minute, "billing_reservation_cleanup", func(runCtx context.Context) error {
 			_, err := a.clientKeys.CleanupExpiredBilling(runCtx, 1000)

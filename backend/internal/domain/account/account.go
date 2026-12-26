@@ -461,6 +461,7 @@ type RoutingCandidate struct {
 	QuotaRecovery        *QuotaRecovery
 	EgressLeaseBlock     *EgressLeaseBlock
 	ModelQuotaBlock      *ModelQuotaBlock
+	ContinuationProbeAt  time.Time
 	ModelCapabilityKnown bool
 	SupportsModel        bool
 }
@@ -482,6 +483,17 @@ type RoutingAccountOverlay struct {
 	ModelCapabilityKnown bool
 	SupportsModel        bool
 	ModelQuotaBlock      *ModelQuotaBlock
+	ContinuationProbeAt  time.Time
+}
+
+// A nonzero NextProbeAt schedules a check, never an automatic release.
+type ContinuationRecovery struct {
+	AccountID     uint64
+	Provider      Provider
+	UpstreamModel string
+	Failures      int
+	NextProbeAt   time.Time
+	ClaimID       string
 }
 
 type RoutingOverlaySnapshot struct {

@@ -81,9 +81,9 @@ func (s *Selector) beginSelectionSessionForKey(ctx context.Context, provider acc
 			continue
 		}
 		supportedCandidates++
-		if candidate.ModelQuotaBlock != nil && now.Before(candidate.ModelQuotaBlock.CooldownUntil) {
+		if until := modelBlockedUntil(candidate, now, false); !until.IsZero() {
 			modelCoolingCandidates++
-			earliestRetry = earlierFuture(earliestRetry, candidate.ModelQuotaBlock.CooldownUntil, now)
+			earliestRetry = earlierFuture(earliestRetry, until, now)
 			continue
 		}
 		if candidateEgressLeaseCooling(candidate, value, now) {

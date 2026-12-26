@@ -1169,10 +1169,13 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		if s.continuationCheck != nil && operation == audit.OperationResponses && path == "/responses" &&
 			!qualityHoldEnabled && input.Streaming && !input.skipQualityHold && input.ForcedAccountID == 0 &&
 			input.ForcedEgressNodeID == 0 && !input.ThinkingRecovery &&
-			qualityInput.checkSummary && qualityInput.afterToolResult && !qualityInput.hosted &&
+			qualityInput.checkSummary && (qualityInput.afterToolResult || qualityInput.requireFunction) && !qualityInput.hosted &&
 			route.UpstreamModel == thinkingRecoveryModel && continuationAccount(credential) &&
 			response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
-			monitor = &qualityTail{ReadCloser: response.Body, state: &qualityScanState{protocol: qualityProtocolResponses, continuation: &continuationSample{}}}
+			monitor = &qualityTail{ReadCloser: response.Body, state: &qualityScanState{
+				protocol: qualityProtocolResponses, awaitToolChoice: qualityInput.requireFunction,
+				continuation: &continuationSample{firstTurn: !qualityInput.afterToolResult},
+			}}
 			body.ReadCloser = monitor
 		}
 		// A reasoned reply can deliver all visible text in a single chunk.

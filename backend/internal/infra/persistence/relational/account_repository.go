@@ -17,8 +17,9 @@ import (
 )
 
 type AccountRepository struct {
-	db       *Database
-	observer repository.InvalidationObserver
+	continuationRecoveryEnabled bool
+	db                          *Database
+	observer                    repository.InvalidationObserver
 }
 
 func NewAccountRepository(db *Database) *AccountRepository { return &AccountRepository{db: db} }
@@ -397,6 +398,10 @@ func (r *AccountRepository) ListRoutingCandidates(ctx context.Context, provider 
 	known := make(map[uint64]bool, len(values))
 	supported := make(map[uint64]bool, len(values))
 	modelQuotaBlocks := make(map[uint64]account.ModelQuotaBlock, len(values))
+	continuations, err := r.continuationProbeTimes(ctx, provider, upstreamModel)
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(upstreamModel) != "" && len(values) > 0 {
 		var states []accountModelSyncStateModel
 		if err := r.db.db.WithContext(ctx).
@@ -475,6 +480,7 @@ func (r *AccountRepository) ListRoutingCandidates(ctx context.Context, provider 
 			}
 		}
 		candidate := account.RoutingCandidate{Credential: value, ModelCapabilityKnown: capabilityKnown, SupportsModel: supportsModel}
+		candidate.ContinuationProbeAt = continuations[value.ID]
 		if billing, ok := billings[value.ID]; ok {
 			candidate.Billing = &billing
 		}
@@ -831,6 +837,16 @@ func (r *AccountRepository) ListRoutingAccountOverlays(ctx context.Context, prov
 		overlay.AccountID = row.AccountID
 		overlay.ModelQuotaBlock = &account.ModelQuotaBlock{AccountID: row.AccountID, UpstreamModel: row.UpstreamModel, Reason: row.Reason, CooldownUntil: row.CooldownUntil.UTC(), UpdatedAt: row.UpdatedAt.UTC()}
 		values[row.AccountID] = overlay
+	}
+	continuations, err := r.continuationProbeTimes(ctx, provider, upstreamModel)
+	if err != nil {
+		return account.RoutingOverlaySnapshot{}, err
+	}
+	for id, due := range continuations {
+		overlay := values[id]
+		overlay.AccountID = id
+		overlay.ContinuationProbeAt = due
+		values[id] = overlay
 	}
 	result := account.RoutingOverlaySnapshot{HasBindings: len(boundIDs) > 0, Values: make([]account.RoutingAccountOverlay, 0, len(values))}
 	for _, value := range values {
