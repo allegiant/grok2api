@@ -13,6 +13,24 @@ type inventoryAnswer struct {
 	Units int `json:"units"`
 }
 
+// Calibrated only for this exact generated Responses request. Build and
+// Console reported 32200 on the failing route vs 33237/33251 on passing
+// routes. Unknown counts are inconclusive, never apply this to client input.
+const (
+	inventoryReferenceSeed     = 601243
+	inventoryReferenceLowInput = 32200
+)
+
+func referenceOutcome(grade probeOutcome, usage Usage, streamedSummary bool) probeOutcome {
+	if grade == probePassed {
+		return probePassed
+	}
+	if grade == probeWrongTool && !streamedSummary && usage.InputTokens == inventoryReferenceLowInput {
+		return probeWrongTool
+	}
+	return probeInconclusive
+}
+
 // Use generated data only. The two prior exchanges contain the correct answers
 // for their own tickets, never for the tickets being checked.
 func inventoryProbe(seed uint64) ([]byte, map[string]inventoryAnswer) {

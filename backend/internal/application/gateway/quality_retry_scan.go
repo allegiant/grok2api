@@ -699,6 +699,9 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		if state.terminal {
 			sample.invalid = true
 		}
+		if event.Type == "response.reasoning_summary_text.delta" && strings.TrimSpace(event.Delta) != "" {
+			sample.streamedSummary = true
+		}
 		if event.Type == "response.incomplete" && event.Response != nil && event.Response.Status == "incomplete" &&
 			(len(event.Response.Error) == 0 || string(event.Response.Error) == "null") {
 			sample.incomplete = true
@@ -709,7 +712,17 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 			if event.Usage != nil {
 				u = event.Usage
 			}
-			sample.eligible = u != nil && u.InputTokens >= 25000 && u.OutputTokens > 0 && event.Response.Model == thinkingRecoveryModel
+			sample.metered = u != nil && u.InputTokens > 0 && u.OutputTokens > 0 && event.Response.Model == thinkingRecoveryModel
+			sample.eligible = sample.metered && u.InputTokens >= 25000
+			if sample.metered && completedAssistantText(event.Response.Output) {
+				for _, item := range event.Response.Output {
+					if item.Type == "message" {
+						for _, part := range item.Content {
+							sample.textRunes += utf8.RuneCountInString(strings.TrimSpace(part.Text))
+						}
+					}
+				}
+			}
 			if sample.eligible && u.OutputTokensDetails.ReasoningTokens != nil && *u.OutputTokensDetails.ReasoningTokens >= 0 {
 				for _, item := range event.Response.Output {
 					if item.Type == "function_call" && item.CallID != "" && item.Name != "" &&

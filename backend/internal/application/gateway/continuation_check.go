@@ -17,15 +17,22 @@ import (
 
 const continuationWindow = 15 * time.Minute
 
-type continuationSample struct{ invalid, tool, incomplete, eligible, firstTurn bool }
+type continuationSample struct {
+	invalid, tool, incomplete, eligible, firstTurn bool
+	metered, streamedSummary                       bool
+	textRunes                                      int
+}
 
 type continuationSignal string
 
 const (
-	withSummary     continuationSignal = "summary"
-	withoutSummary  continuationSignal = "no_summary"
-	zeroTool        continuationSignal = "zero_reasoning_tool"
-	missingFunction continuationSignal = "missing_required_function"
+	withSummary            continuationSignal = "summary"
+	withoutSummary         continuationSignal = "no_summary"
+	zeroTool               continuationSignal = "zero_reasoning_tool"
+	missingFunction        continuationSignal = "missing_required_function"
+	textWithoutSummary     continuationSignal = "text_no_summary"
+	textWithSummary        continuationSignal = "text_summary"
+	repeatedMissingSummary continuationSignal = "repeated_missing_summary"
 )
 
 type continuationTarget struct {
@@ -37,12 +44,16 @@ type continuationTarget struct {
 type continuationHistory struct {
 	last       time.Time
 	responseID string
+	textAt     time.Time
+	textID     string
 	retryAt    time.Time
 	pending    *continuationJob
 }
 type continuationJob struct {
-	target continuationTarget
-	at     time.Time
+	target  continuationTarget
+	at      time.Time
+	signal  continuationSignal
+	started bool // Protected by continuationMonitor.mu. The trigger is immutable after claim.
 }
 type continuationMonitor struct {
 	mu       sync.Mutex
@@ -78,7 +89,7 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	st := t.state
-	if !st.completed || st.continuation.invalid || st.responseID == "" || len(st.responseID) > 256 {
+	if !st.completed || st.continuation.invalid || !st.continuation.metered || st.responseID == "" || len(st.responseID) > 256 {
 		return
 	}
 	signal := withoutSummary
@@ -87,17 +98,28 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		!st.toolCall && !st.clientToolOutput && !st.nonTextOutput:
 		// An explicit function requirement is independent of reasoning evidence.
 		signal = missingFunction
+	case st.continuation.streamedSummary && st.continuation.firstTurn:
+		signal = textWithSummary
+	case !st.awaitToolChoice && st.continuation.textRunes >= 256 && !st.nonTextOutput &&
+		!st.toolCall && !st.clientToolOutput && !st.continuation.streamedSummary:
+		// Short answers, refusals and mixed output are not weak evidence.
+		// Only count the completed message once, regardless of delta boundaries.
+		signal = textWithoutSummary
 	case st.continuation.firstTurn:
 		return
-	case st.hasReasoningDelta || st.hasReasoningSnapshot:
+	case st.continuation.streamedSummary:
 		signal = withSummary
-	case !st.continuation.tool:
+	case !st.continuation.tool || st.nonTextOutput:
 		return
-	case st.finalZeroReasoningOutput != nil && st.reasoningTokens == 0 && st.encryptedBytes == 0:
+	case st.finalZeroReasoningOutput != nil && st.reasoningTokens == 0 && st.encryptedBytes == 0 &&
+		!st.hasReasoningDelta && !st.hasReasoningSnapshot:
 		signal = zeroTool
 	}
 	target := continuationTarget{c.Provider, c.ID, route, quota, scope}
 	if s.continuationCheck.observe(time.Now(), target, st.responseID, signal) {
+		if signal == textWithoutSummary || signal == withoutSummary {
+			signal = repeatedMissingSummary
+		}
 		s.logger.Info("continuation_check_queued", "account_id", c.ID, "provider", c.Provider, "signal", signal)
 	}
 }
@@ -108,8 +130,13 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	h, exists := m.history[t.id]
-	if signal == withSummary {
+	if signal == withSummary || signal == textWithSummary {
 		if exists {
+			// A first-turn answer can invalidate weak evidence, never a
+			// missing required call or a confirmed zero-reasoning trigger.
+			if signal == textWithSummary && h.pending != nil && h.pending.signal != repeatedMissingSummary {
+				return false
+			}
 			m.history[t.id] = continuationHistory{retryAt: h.retryAt}
 		}
 		return false
@@ -117,16 +144,32 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 	if !exists && len(m.history) >= 4096 {
 		return false
 	}
-	if h.responseID == responseID || now.Before(h.retryAt) {
+	if h.responseID == responseID || h.textID == responseID {
 		return false
 	}
 	repeat := !h.last.IsZero() && now.Sub(h.last) <= continuationWindow
-	h.last = now
-	h.responseID = responseID
+	strong := signal == missingFunction || signal == zeroTool && (t.provider == account.ProviderConsole || repeat)
+	if now.Before(h.retryAt) {
+		// Upgrade a waiting job in place without consuming a second probe.
+		if j := h.pending; strong && j != nil && !j.started && j.signal == repeatedMissingSummary {
+			j.signal, j.target = signal, t
+		}
+		return false
+	}
+	if signal == textWithoutSummary {
+		repeat = !h.textAt.IsZero() && now.Sub(h.textAt) <= continuationWindow
+		h.textAt, h.textID = now, responseID
+	} else {
+		h.last, h.responseID = now, responseID
+	}
+	if repeat && (signal == textWithoutSummary || signal == withoutSummary) {
+		signal = repeatedMissingSummary
+	}
 	// Console is stateless and consecutive turns can land on different accounts.
 	// Never borrow a previous turn's evidence from another account.
-	if (signal == missingFunction || signal == zeroTool && (t.provider == account.ProviderConsole || repeat)) && h.pending == nil {
-		j := &continuationJob{target: t, at: now}
+	// Reserve half of the bounded queue for explicit failures.
+	if (strong || signal == repeatedMissingSummary && len(m.queue) < cap(m.queue)/2) && h.pending == nil {
+		j := &continuationJob{target: t, at: now, signal: signal}
 		select {
 		case m.queue <- j:
 			h.pending = j
@@ -149,6 +192,8 @@ func (m *continuationMonitor) current(j *continuationJob, finish bool) bool {
 	}
 	if finish {
 		m.history[j.target.id] = continuationHistory{retryAt: h.retryAt}
+	} else {
+		j.started = true
 	}
 	return time.Since(j.at) < continuationWindow
 }
@@ -168,7 +213,7 @@ func (s *Service) RunContinuationCheck(ctx context.Context) error {
 		case now := <-ticker.C:
 			m.mu.Lock()
 			for id, h := range m.history {
-				if !now.Before(h.retryAt) && now.Sub(h.last) > continuationWindow {
+				if !now.Before(h.retryAt) && now.Sub(h.last) > continuationWindow && now.Sub(h.textAt) > continuationWindow {
 					delete(m.history, id)
 				}
 			}
@@ -187,7 +232,7 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 	result, usage, attempts := s.verifyContinuation(ctx, j.target, j)
 	current := m.current(j, true)
 	s.logger.Info("continuation_check_result", "account_id", j.target.id, "provider", j.target.provider,
-		"outcome", result, "attempts", attempts, "current", current, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
+		"signal", j.signal, "outcome", result, "attempts", attempts, "current", current, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
 	if current && ctx.Err() == nil && m.cooldown && result == probeWrongTool {
 		s.coolContinuation(ctx, j.target)
 	}
@@ -201,20 +246,21 @@ func (s *Service) verifyContinuation(ctx context.Context, t continuationTarget, 
 		mode = pinnedContinuationRecovery
 	}
 	started := time.Now()
-	result, usage, retry := s.probeContinuation(ctx, t, mode)
+	fixed := job != nil && job.signal == repeatedMissingSummary
+	result, usage, retry := s.probeContinuation(ctx, t, mode, fixed)
 	if !retry || ctx.Err() != nil || job != nil && !s.continuationCheck.current(job, false) {
 		return result, usage, 1
 	}
 	s.logger.Info("continuation_check_retry", "account_id", t.id, "provider", t.provider, "recovery", job == nil,
 		"first_attempt_ms", time.Since(started).Milliseconds(), "retry_timeout_ms", thinkingRecoveryTimeout.Milliseconds(),
 		"outcome", result, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
-	result, usage, _ = s.probeContinuation(ctx, t, mode)
+	result, usage, _ = s.probeContinuation(ctx, t, mode, false)
 	return result, usage, 2
 }
 
 // Dedicated selector lease, no client data, no fallback account or replay.
 // The probe consumes upstream quota, never the triggering client's balance.
-func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, mode pinnedMode) (probeOutcome, Usage, bool) {
+func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, mode pinnedMode, fixed bool) (probeOutcome, Usage, bool) {
 	ctx, cancel := context.WithTimeout(ctx, thinkingRecoveryTimeout)
 	defer cancel()
 	fail := probeInconclusive
@@ -237,7 +283,11 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 		}
 		c.BuildRouteMode = account.BuildRouteBuild
 	}
-	body, want := inventoryProbe(rand.Uint64())
+	seed := rand.Uint64()
+	if fixed {
+		seed = inventoryReferenceSeed
+	}
+	body, want := inventoryProbe(seed)
 	id := newAuditEventID()
 	resp, err := adapter.ForwardResponse(ctx, provider.ResponseResourceRequest{
 		RequestID: id, IdempotencyID: id, Method: http.MethodPost, Path: "/responses", Model: thinkingRecoveryModel, Credential: c,
@@ -253,13 +303,27 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
 		return fail, Usage{}, false
 	}
-	return checkInventory(raw, want)
+	if !fixed {
+		return checkInventory(raw, want)
+	}
+	sample := &continuationSample{}
+	grade, usage, _ := scanInventory(raw, want, sample)
+	outcome := referenceOutcome(grade, usage, sample.streamedSummary)
+	s.logger.Info("continuation_reference_result", "account_id", t.id, "provider", t.provider,
+		"streamed_summary", sample.streamedSummary, "input_tokens", usage.InputTokens,
+		"reference_low_input", usage.InputTokens == inventoryReferenceLowInput, "task_grade", grade, "outcome", outcome)
+	// Never apply a reference token count to a randomized second question.
+	return outcome, usage, false
 }
 
 // Only a metered task with a clean terminal event can request a second
 // opinion. A broken stream or an upstream error must never trigger a retry.
 func checkInventory(raw []byte, want map[string]inventoryAnswer) (probeOutcome, Usage, bool) {
-	state := qualityScanState{protocol: qualityProtocolResponses, continuation: &continuationSample{}}
+	return scanInventory(raw, want, &continuationSample{})
+}
+
+func scanInventory(raw []byte, want map[string]inventoryAnswer, sample *continuationSample) (probeOutcome, Usage, bool) {
+	state := qualityScanState{protocol: qualityProtocolResponses, continuation: sample}
 	ObserveQualityChunk(&state, raw)
 	ObserveQualityChunk(&state, []byte{'\n'})
 	usage := state.usage
@@ -268,6 +332,10 @@ func checkInventory(raw []byte, want map[string]inventoryAnswer) (probeOutcome, 
 	}
 	if !state.completed {
 		return probeInconclusive, usage, state.continuation.incomplete
+	}
+	if !sample.eligible {
+		// Metadata in earlier events cannot substitute for final metering.
+		return probeInconclusive, usage, false
 	}
 	items, _, ok := verificationOutput(raw)
 	if !ok {
