@@ -18,7 +18,7 @@ import (
 
 const continuationWindow = 15 * time.Minute
 
-type continuationSample struct{ invalid, tool bool }
+type continuationSample struct{ invalid, tool, incomplete bool }
 type continuationTarget struct {
 	provider  account.Provider
 	id, route uint64
@@ -99,7 +99,9 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 	repeat := !h.last.IsZero() && now.Sub(h.last) <= continuationWindow
 	h.last = now
 	h.responseID = responseID
-	if repeat && zero && h.pending == nil {
+	// Console is stateless and consecutive turns can land on different accounts.
+	// Never borrow a previous turn's evidence from another account.
+	if zero && (t.provider == account.ProviderConsole || repeat) && h.pending == nil {
 		j := &continuationJob{target: t, at: now}
 		select {
 		case m.queue <- j:
@@ -158,10 +160,21 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 	if !m.current(j, false) || ctx.Err() != nil {
 		return
 	}
-	result, usage := s.probeContinuation(ctx, j.target)
+	// Share the worker's original time budget. Each probe acquires a fresh
+	// lease on this account and generates a new independent inventory task.
+	probeCtx, cancel := context.WithTimeout(ctx, thinkingRecoveryTimeout)
+	defer cancel()
+	attempts := 1
+	result, usage, retry := s.probeContinuation(probeCtx, j.target)
+	if retry && probeCtx.Err() == nil && m.current(j, false) {
+		s.logger.Info("continuation_check_retry", "account_id", j.target.id, "provider", j.target.provider,
+			"outcome", result, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
+		attempts++
+		result, usage, _ = s.probeContinuation(probeCtx, j.target)
+	}
 	current := m.current(j, true)
 	s.logger.Info("continuation_check_result", "account_id", j.target.id, "provider", j.target.provider,
-		"outcome", result, "current", current, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
+		"outcome", result, "attempts", attempts, "current", current, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
 	if current && ctx.Err() == nil && m.cooldown && result == probeWrongTool {
 		s.coolContinuation(ctx, j.target)
 	}
@@ -187,26 +200,24 @@ func (s *Service) coolContinuation(ctx context.Context, t continuationTarget) {
 
 // Dedicated selector lease, no client data, no fallback account or replay.
 // The probe consumes upstream quota, never the triggering client's balance.
-func (s *Service) probeContinuation(parent context.Context, t continuationTarget) (probeOutcome, Usage) {
-	ctx, cancel := context.WithTimeout(parent, thinkingRecoveryTimeout)
-	defer cancel()
+func (s *Service) probeContinuation(ctx context.Context, t continuationTarget) (probeOutcome, Usage, bool) {
 	fail := probeInconclusive
 	adapter, ok := s.providers.Responses(t.provider)
 	if !ok {
-		return fail, Usage{}
+		return fail, Usage{}, false
 	}
 	lease, err := s.selector.acquirePinned(ctx, t.provider, t.id, t.route, thinkingRecoveryModel, t.quota, true, pinnedContinuationCheck, t.scope)
 	if err != nil {
-		return fail, Usage{}
+		return fail, Usage{}, false
 	}
 	defer lease.Release()
 	c := lease.Credential
 	if lease.QuotaProbe || c.ID != t.id || c.Provider != t.provider || !continuationAccount(c) {
-		return fail, Usage{}
+		return fail, Usage{}, false
 	}
 	if c.Provider == account.ProviderBuild {
 		if !c.ExpiresAt.After(time.Now().Add(thinkingRecoveryTimeout)) {
-			return fail, Usage{}
+			return fail, Usage{}, false
 		}
 		c.BuildRouteMode = account.BuildRouteBuild
 	}
@@ -220,47 +231,55 @@ func (s *Service) probeContinuation(parent context.Context, t continuationTarget
 		defer resp.Body.Close()
 	}
 	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode != http.StatusOK || resp.RecoveredPrimaryFailure != nil || len(resp.RecoveredAttempts) > 0 {
-		return fail, Usage{}
+		return fail, Usage{}, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, qualityProbeMaxStreamBytes+1))
 	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
-		return fail, Usage{}
+		return fail, Usage{}, false
 	}
 	return checkInventory(raw, want)
 }
 
-// Accept correct arguments even if usage reports no reasoning. A refusal,
-// an unfinished stream, unknown output or one arithmetic slip is inconclusive.
-func checkInventory(raw []byte, want map[string]inventoryAnswer) (probeOutcome, Usage) {
-	var state qualityScanState
-	state.protocol = qualityProtocolResponses
+// Only a metered task with a clean terminal event can request a second
+// opinion. A broken stream or an upstream error must never trigger a retry.
+func checkInventory(raw []byte, want map[string]inventoryAnswer) (probeOutcome, Usage, bool) {
+	state := qualityScanState{protocol: qualityProtocolResponses, continuation: &continuationSample{}}
 	ObserveQualityChunk(&state, raw)
 	ObserveQualityChunk(&state, []byte{'\n'})
 	usage := state.usage
-	if !state.completed || usage.InputTokens < 25000 || usage.OutputTokens <= 0 || usage.ResponseModel != thinkingRecoveryModel {
-		return probeInconclusive, usage
+	if state.continuation.invalid || usage.InputTokens < 25000 || usage.OutputTokens <= 0 || usage.ResponseModel != thinkingRecoveryModel {
+		return probeInconclusive, usage, false
+	}
+	if !state.completed {
+		return probeInconclusive, usage, state.continuation.incomplete
 	}
 	items, _, ok := verificationOutput(raw)
 	if !ok {
-		return probeInconclusive, usage
+		return probeInconclusive, usage, false
 	}
+	result := gradeInventory(items, want, state.toolCall)
+	return result, usage, result == probeInconclusive
+}
+
+// Accept correct arguments even if usage reports no reasoning.
+func gradeInventory(items []qualityResponsesOutputItem, want map[string]inventoryAnswer, toolCall bool) probeOutcome {
 	names := map[string]bool{}
 	ids := map[string]bool{}
 	hits := 0
 	text := false
 	for _, v := range items {
 		if v.Status != "" && v.Status != "completed" {
-			return probeInconclusive, usage
+			return probeInconclusive
 		}
 		switch v.Type {
 		case "reasoning":
 		case "message":
 			if v.Role != "assistant" {
-				return probeInconclusive, usage
+				return probeInconclusive
 			}
 			for _, p := range v.Content {
 				if p.Type != "output_text" {
-					return probeInconclusive, usage
+					return probeInconclusive
 				}
 				if p.Text != "" {
 					text = true
@@ -269,32 +288,32 @@ func checkInventory(raw []byte, want map[string]inventoryAnswer) (probeOutcome, 
 		case "function_call":
 			w, found := want[v.Name]
 			if !found || v.CallID == "" || ids[v.CallID] || names[v.Name] || v.Arguments == nil {
-				return probeInconclusive, usage
+				return probeInconclusive
 			}
 			names[v.Name] = true
 			ids[v.CallID] = true
 			var args string
 			var got inventoryAnswer
 			if json.Unmarshal(*v.Arguments, &args) != nil || json.Unmarshal([]byte(args), &got) != nil || got.Batch != w.Batch || got.Row != w.Row || got.Units <= 0 {
-				return probeInconclusive, usage
+				return probeInconclusive
 			}
 			if got == w {
 				hits++
 			}
 		default:
-			return probeInconclusive, usage
+			return probeInconclusive
 		}
 	}
 	if len(names) == 3 {
 		if hits == 3 {
-			return probePassed, usage
+			return probePassed
 		}
 		if hits <= 1 {
-			return probeWrongTool, usage
+			return probeWrongTool
 		}
 	}
-	if len(names) == 0 && text && !state.toolCall {
-		return probeWrongTool, usage
+	if len(names) == 0 && text && !toolCall {
+		return probeWrongTool
 	}
-	return probeInconclusive, usage
+	return probeInconclusive
 }

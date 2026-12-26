@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,14 +51,14 @@ func TestContinuationInventoryCheck(t *testing.T) {
 			output = append(output, fmt.Sprintf(`{"type":"function_call","call_id":%q,"name":%q,"arguments":%q}`, name, name, string(args)))
 		}
 		// Correct calls with neither summary nor reasoning tokens must pass.
-		got, _ := checkInventory([]byte(continuationSSE("id", strings.Join(output, ","), 0)), want)
-		if got != tc.result {
-			t.Errorf("wrong=%d got %s", tc.wrong, got)
+		got, _, retry := checkInventory([]byte(continuationSSE("id", strings.Join(output, ","), 0)), want)
+		if got != tc.result || retry != (tc.wrong == 1) {
+			t.Errorf("wrong=%d got %s retry=%t", tc.wrong, got, retry)
 		}
 	}
 	text := continuationSSE("resp", continuationText, 100)
 	for _, stream := range []string{text + text, strings.Replace(text, "response.completed", "response.incomplete", 1), strings.Replace(text, "32200", "120", 1), text + "data: bad\n", continuationSSE("resp", continuationCall, 0), strings.Replace(text, "output_text", "refusal", 1)} {
-		if got, _ := checkInventory([]byte(stream), want); got != probeInconclusive {
+		if got, _, _ := checkInventory([]byte(stream), want); got != probeInconclusive {
 			t.Errorf("unsafe outcome %s", got)
 		}
 	}
@@ -73,7 +74,7 @@ func TestContinuationSignals(t *testing.T) {
 	m := s.continuationCheck
 	now := time.Now()
 	a := continuationTarget{id: 1, provider: account.ProviderBuild}
-	b := continuationTarget{id: 2, provider: account.ProviderConsole}
+	b := continuationTarget{id: 2, provider: account.ProviderBuild}
 	if m.observe(now, a, "one", false, false) || m.observe(now, b, "two", false, true) || m.observe(now, a, "one", false, true) {
 		t.Fatal("first, duplicate or unrelated observation triggered probe")
 	}
@@ -96,6 +97,25 @@ func TestContinuationSignals(t *testing.T) {
 	}
 }
 
+func TestContinuationConsoleRotation(t *testing.T) {
+	var s Service
+	s.ConfigureContinuationCheck("verify")
+	m := s.continuationCheck
+	now := time.Now()
+	a := continuationTarget{id: 10, provider: account.ProviderConsole}
+	b := continuationTarget{id: 11, provider: account.ProviderConsole}
+	if m.observe(now, a, "previous", false, false) || !m.observe(now, b, "zero", false, true) {
+		t.Fatal("expected only the Console account with zero reasoning to trigger")
+	}
+	j := <-m.queue
+	if j.target.id != b.id || !m.current(j, true) || m.observe(now.Add(time.Minute), b, "repeat", false, true) {
+		t.Fatal("wrong target or deduplication window")
+	}
+	if !m.observe(now.Add(continuationWindow+time.Second), b, "fresh", false, true) {
+		t.Fatal("expired check suppressed fresh observation")
+	}
+}
+
 func TestContinuationStreamBoundaries(t *testing.T) {
 	zero := continuationSSE("second", continuationCall, 0)
 	for _, tc := range []struct {
@@ -103,6 +123,7 @@ func TestContinuationStreamBoundaries(t *testing.T) {
 		queued     bool
 	}{
 		{"zero", zero, true},
+		{"positive", continuationSSE("positive", continuationCall, 1), false},
 		{"summary", "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"yes\"}\n\n" + zero, false},
 		{"snapshot", continuationSSE("second", `{"type":"reasoning","summary":[{"type":"summary_text","text":"yes"}]},`+continuationCall, 0), false},
 		{"encrypted", continuationSSE("second", `{"type":"reasoning","encrypted_content":"cipher"},`+continuationCall, 0), false},
@@ -118,22 +139,85 @@ func TestContinuationStreamBoundaries(t *testing.T) {
 			s := NewService(nil, nil, nil, nil, nil, nil, nil, 1)
 			s.ConfigureContinuationCheck("verify")
 			c := account.Credential{ID: 4, Provider: account.ProviderConsole, ConsoleAPIKeyID: "test"}
-			for _, stream := range []string{continuationSSE("first", continuationCall, 50), tc.data} {
-				reader := &qualityTail{ReadCloser: io.NopCloser(strings.NewReader(stream)), state: &qualityScanState{protocol: qualityProtocolResponses, continuation: &continuationSample{}}}
-				var b [3]byte
-				for {
-					_, err := reader.Read(b[:])
-					if err == io.EOF {
-						break
-					}
-					if err != nil {
-						t.Fatal(err)
-					}
+			reader := &qualityTail{ReadCloser: io.NopCloser(strings.NewReader(tc.data)), state: &qualityScanState{protocol: qualityProtocolResponses, continuation: &continuationSample{}}}
+			var b [3]byte
+			for {
+				_, err := reader.Read(b[:])
+				if err == io.EOF {
+					break
 				}
-				s.observeContinuation(reader, c, 1, "", clientkey.AccountScope{})
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
+			s.observeContinuation(reader, c, 1, "", clientkey.AccountScope{})
 			if (len(s.continuationCheck.queue) > 0) != tc.queued {
 				t.Fatal("unexpected probe decision")
+			}
+		})
+	}
+}
+
+type continuationProbeBody struct {
+	io.Reader
+	onClose func()
+}
+
+func (b continuationProbeBody) Close() error { b.onClose(); return nil }
+
+func TestContinuationRetry(t *testing.T) {
+	incomplete := strings.ReplaceAll(continuationSSE("p", continuationText, 0), "completed", "incomplete")
+	unclear := scriptedBuildResponse{status: 200, body: incomplete}
+	wrong := scriptedBuildResponse{status: 200, body: continuationSSE("q", continuationText, 100)}
+	for _, tc := range []struct {
+		name          string
+		first, second scriptedBuildResponse
+		summaryDuring int
+		attempts      int
+		cool          bool
+	}{
+		{"wrong after incomplete", unclear, wrong, 0, 2, true},
+		{"twice inconclusive", unclear, unclear, 0, 2, false},
+		{"summary cancels retry", unclear, wrong, 1, 1, false},
+		{"summary cancels cooldown", unclear, wrong, 2, 2, false},
+		{"stop on 402", scriptedBuildResponse{status: 402}, wrong, 0, 1, false},
+		{"stop on 429", scriptedBuildResponse{status: 429}, wrong, 0, 1, false},
+		{"stop on transport failure", scriptedBuildResponse{err: io.ErrUnexpectedEOF}, wrong, 0, 1, false},
+		{"failed stream", scriptedBuildResponse{status: 200, body: strings.ReplaceAll(incomplete, "incomplete", "failed")}, wrong, 0, 1, false},
+		{"broken stream", scriptedBuildResponse{status: 200, body: incomplete + "data: bad\n"}, wrong, 0, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQualityAttemptFixture(t, tc.first)
+			f.service.ConfigureContinuationCheck("cooldown")
+			m := f.service.continuationCheck
+			id := f.credentials[0].ID
+			target := continuationTarget{provider: account.ProviderBuild, id: id}
+			f.adapter.responses[id] = append(f.adapter.responses[id], tc.second)
+			if tc.summaryDuring > 0 {
+				r := &f.adapter.responses[id][tc.summaryDuring-1]
+				r.stream = continuationProbeBody{strings.NewReader(r.body), func() {
+					m.observe(time.Now(), target, "summary", true, false)
+				}}
+			}
+			m.observe(time.Now(), target, "first", false, false)
+			if !m.observe(time.Now(), target, "second", false, true) {
+				t.Fatal("not queued")
+			}
+			f.service.runContinuationJob(t.Context(), <-m.queue)
+			attempts := f.adapter.Attempts()
+			if len(attempts) != tc.attempts || attempts[0] != id {
+				t.Fatalf("unexpected attempts %v", attempts)
+			}
+			if len(attempts) == 2 && (attempts[1] != id || bytes.Equal(f.adapter.requestBodies[0], f.adapter.requestBodies[1]) || f.adapter.idempotencyIDs[0] == f.adapter.idempotencyIDs[1]) {
+				t.Fatal("expected new task on the same account")
+			}
+			lease, err := f.service.selector.AcquirePinned(t.Context(), target.provider, id, 0, thinkingRecoveryModel, "", true)
+			if lease != nil {
+				lease.Release()
+			}
+			var blocked *SelectionUnavailableError
+			if tc.cool && (!errors.As(err, &blocked) || blocked.Reason != SelectionModelCooling) || !tc.cool && err != nil {
+				t.Fatalf("cool=%t selection=%v", tc.cool, err)
 			}
 		})
 	}

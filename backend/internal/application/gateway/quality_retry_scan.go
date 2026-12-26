@@ -699,6 +699,10 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		if state.terminal {
 			sample.invalid = true
 		}
+		if event.Type == "response.incomplete" && event.Response != nil && event.Response.Status == "incomplete" &&
+			(len(event.Response.Error) == 0 || string(event.Response.Error) == "null") {
+			sample.incomplete = true
+		}
 		if event.Type == "response.completed" && event.Response != nil &&
 			event.Response.Status == "completed" && (len(event.Response.Error) == 0 || string(event.Response.Error) == "null") {
 			u := event.Response.Usage
