@@ -480,6 +480,8 @@ type qualityRequest struct {
 	defaultSummary  bool
 	requireFunction bool
 	hosted          bool
+	hasClientTools  bool
+	hasBufferedTool bool
 	toolRetryChoice string
 	revision        *toolRevision
 	localShell      bool
@@ -525,15 +527,17 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 		request.requireFunction = request.toolRetryChoice == "required" || requiresDeclaredFunction(payload)
 	}
 	request.previousReply = previousShortReply(items, minOutput)
-	// Responses Tool Search can load declarations later in the request. Only
-	// inspect additional_tools items; arbitrary user/schema objects may also
-	// contain a field named "tools" and must not affect the retry policy.
+	// Build promotes both of these input item types into live declarations.
+	// Ignore unrelated "tools" properties in user messages and schemas.
 	for _, rawItem := range items {
 		item, _ := rawItem.(map[string]any)
 		kind := jsonNodeString(item["type"])
-		if kind == "additional_tools" {
+		switch kind {
+		case "additional_tools":
 			request.observeTools(item["tools"])
 			continue
+		case "tool_search_output":
+			request.observeTools(item["tools"])
 		}
 		// A later user message starts a new turn, even with tools in the history.
 		request.afterToolResult = isQualityToolResult(kind)
@@ -642,10 +646,15 @@ func (tools *qualityRequest) observeTools(value any) {
 		case "", "function", "custom", "local_shell", "apply_patch", "tool_search":
 			// These declarations only ask the model to return a call. Execution
 			// happens in the client after the held response is committed.
-			continue
+			tools.hasClientTools = true
+			if kind == "apply_patch" {
+				// Build withholds even the added event until the patch is complete.
+				tools.hasBufferedTool = true
+			}
 		case "shell":
 			environment, _ := tool["environment"].(map[string]any)
 			if jsonNodeString(environment["type"]) == "local" {
+				tools.hasClientTools = true
 				tools.localShell = true
 			} else {
 				tools.hostedShell = true

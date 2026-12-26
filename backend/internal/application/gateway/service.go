@@ -1044,6 +1044,9 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		!qualityHoldEnabled && input.Streaming && !input.skipQualityHold && input.ForcedAccountID == 0 &&
 		input.ForcedEgressNodeID == 0 && !input.ThinkingRecovery && !qualityInput.hosted && route.UpstreamModel == thinkingRecoveryModel
 	qualityCrossAccountReplay := qualityInput.canReplay(ownership)
+	watchFirstOutput := observeSummaries && s.continuationCheck.cooldown && qualityCrossAccountReplay &&
+		(route.Provider != accountdomain.ProviderBuild || !qualityInput.hasBufferedTool) &&
+		(qualityInput.checkSummary || qualityInput.defaultSummary)
 	attemptPolicy := newRequestRoutingAttemptPolicy(int(s.maxAttempts.Load()), ownership != nil || input.ForcedAccountID != 0)
 	idempotencyID, _ := security.NewOpaqueToken(18)
 	pricingModel := s.providers.PricingModel(route.Provider, route.UpstreamModel)
@@ -1122,7 +1125,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		started := time.Now()
 		responseStartedAt = started
 		lease.markSelectorUpstreamStarted()
-		response, err := adapter.ForwardResponse(physicalCallCtx, provider.ResponseResourceRequest{
+		request := provider.ResponseResourceRequest{
 			RequestID: input.RequestID, QualityAttempt: qualityAccountAttempts, ToolCallGroups: toolCallGroups,
 			Credential: credential, ForcedEgressNodeID: input.ForcedEgressNodeID, Billing: billing,
 			Method: http.MethodPost, Path: path, Model: route.UpstreamModel,
@@ -1134,7 +1137,16 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			GrokDoomLoopCheck: input.GrokDoomLoopCheck, GrokExactRepetitionCheck: input.GrokExactRepetitionCheck,
 			IdempotencyID: requestKey, Body: body, Streaming: input.Streaming, NormalizeBody: true,
 			Operation: string(operation), NormalizedMetadata: normalizedMetadata,
-		})
+		}
+		var response *provider.Response
+		var err error
+		if watchFirstOutput && !lease.QuotaProbe && continuationAccount(credential) {
+			// Do not introduce an executable hosted search on a replayable request.
+			request.ClientFunctionsOnly = request.ClientFunctionsOnly || qualityInput.hasClientTools
+			response, err = s.forwardUntilFirstOutput(physicalCallCtx, request, adapter.ForwardResponse)
+		} else {
+			response, err = adapter.ForwardResponse(physicalCallCtx, request)
+		}
 		auditBase.ReasoningEffort = normalizedMetadata.ReasoningEffort
 		statusCode := 0
 		if response != nil {
@@ -1155,7 +1167,11 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			"default_reasoning_effort", normalizedMetadata.DefaultReasoningEffort,
 			"adapter_error", err != nil,
 		)
-		err = failureAttempts.captureResponse(credential, started, response, err)
+		if err == errFirstOutputTimeout && response != nil {
+			failureAttempts.ensureStreamFailureAttempt(credential, started, response, firstOutputTimeoutCode)
+		} else {
+			err = failureAttempts.captureResponse(credential, started, response, err)
+		}
 		timing.markUpstream(time.Since(started))
 		return response, err
 	}
@@ -1393,6 +1409,26 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	}
 	isMultiTurnContinuation := qualityHoldEnabled && ownership == nil && qualityRequestIsMultiTurnContinuation(input.Body)
 	toolRetryAvailable := pendingToolTurn
+	retryFirstOutput := func(lease *accountLease, credential accountdomain.Credential, attempt int) bool {
+		lease.completeSelectorObservation(false)
+		lease.Release()
+		if ctx.Err() != nil {
+			lastFailure = &UpstreamFailure{HTTPStatus: 499, Code: "request_canceled", PublicMessage: "请求已取消", AccountID: credential.ID, AccountName: credential.Name, Cause: ctx.Err()}
+			return false
+		}
+		s.observeFirstOutputTimeout(credential, route.ID, quotaMode, accountScope)
+		lastFailure = &UpstreamFailure{HTTPStatus: http.StatusGatewayTimeout, Code: firstOutputTimeoutCode,
+			PublicMessage: "上游等待首个有效输出超时", AccountID: credential.ID, AccountName: credential.Name, Cause: errFirstOutputTimeout}
+		retry := attemptPolicy.hasNext(attempt) && selection.hasAvailableCandidate(excluded, !quotaProbeAttempted)
+		s.logger.Warn("first_output_timeout", "request_id", input.RequestID, "provider", credential.Provider,
+			"account_id", credential.ID, "elapsed_ms", time.Since(responseStartedAt).Milliseconds(), "retry", retry)
+		if retry {
+			// Even an unlimited policy gets only one replacement after silence.
+			attemptPolicy = newRoutingAttemptPolicy(attempt + 2)
+			_ = selection.clearSticky(ctx)
+		}
+		return retry && ctx.Err() == nil
+	}
 attemptLoop:
 	for attempt := 0; attemptPolicy.allows(attempt); attempt++ {
 		// Also cover transport failures and empty streams that skip the hold decision.
@@ -1492,6 +1528,12 @@ attemptLoop:
 			ownershipPromptCacheKey = input.PromptCacheKey
 		}
 		response, err := forwardResponse(lease, credential, lease.Billing, attemptBody, attemptKey)
+		if err == errFirstOutputTimeout {
+			if retryFirstOutput(lease, credential, attempt) {
+				continue attemptLoop
+			}
+			break attemptLoop
+		}
 		if err != nil {
 			lease.Release()
 			lastErr = err
@@ -1559,6 +1601,12 @@ attemptLoop:
 			if refreshErr == nil {
 				response, err = forwardResponse(lease, refreshed, lease.Billing, attemptBody, attemptKey)
 				credential = refreshed
+				if err == errFirstOutputTimeout {
+					if retryFirstOutput(lease, credential, attempt) {
+						continue attemptLoop
+					}
+					break attemptLoop
+				}
 			}
 			if refreshErr != nil || err != nil {
 				if errors.Is(refreshErr, accountapp.ErrCredentialRefreshPermanent) {
@@ -1692,6 +1740,12 @@ attemptLoop:
 				}
 				response, err = forwardResponse(lease, refreshed, lease.Billing, attemptBody, attemptKey)
 				credential = refreshed
+				if err == errFirstOutputTimeout {
+					if retryFirstOutput(lease, credential, attempt) {
+						continue attemptLoop
+					}
+					break attemptLoop
+				}
 				if err != nil {
 					lease.Release()
 					lastErr = err
