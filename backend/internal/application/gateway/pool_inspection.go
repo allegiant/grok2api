@@ -191,11 +191,15 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	}
 
 	skip := make(map[uint64]time.Time)
+	var pendingReviews []uint64
 	m := s.continuationCheck
 	m.mu.Lock()
 	for id, h := range m.history {
 		if h.pending != nil {
 			skip[id] = now.Add(continuationWindow)
+			if now.Before(h.retryAt) {
+				pendingReviews = append(pendingReviews, id)
+			}
 		} else if h.retryAt.After(now) {
 			skip[id] = h.retryAt
 		}
@@ -237,6 +241,7 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 		st.RecoveryDue = &pending
 	}
 	due, ranks := inspectionPlan(c, now, cs, records, skip, &st)
+	ranks.withholdPending(pendingReviews, &st)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cfg != c || ctx.Err() != nil {

@@ -102,6 +102,19 @@ function InspectionStatus({ revision }: { revision: string }) {
           {showCounts && <p className="text-muted-foreground">{t("settingsInspection.breakdown", {
             excellent: status.excellent, suspect: status.suspect, unknown: status.unknown,
           })}</p>}
+          {showCounts && (status.fresh !== undefined || status.reviewing !== undefined) && (
+            <div className="space-y-2 border-t pt-3">
+              <h4 className="font-medium">{t("settingsInspection.healthPriority")}</h4>
+              <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+                {status.fresh !== undefined && <Metric label={t("settingsInspection.fresh")} value={status.fresh} />}
+                {status.reviewing !== undefined && <Metric label={t("settingsInspection.reviewing")} value={status.reviewing} />}
+              </dl>
+              <p className="leading-5 text-muted-foreground">
+                {t(status.mode === "cooldown" ? "settingsInspection.priorityHelp" : "settingsInspection.verifyHelp")}
+                {" "}{t("settingsInspection.earlyCheckHelp")}
+              </p>
+            </div>
+          )}
           {showRecovery && (
             <div className="space-y-2 border-t pt-3">
               <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3">

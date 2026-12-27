@@ -60,6 +60,10 @@ func TestPoolInspectionPlan(t *testing.T) {
 	}
 }
 
+func checkInventory(raw []byte, want map[string]inventoryAnswer) (probeOutcome, Usage, bool) {
+	return scanGeneratedInventory(raw, nil, want, &continuationSample{}, 25000)
+}
+
 func TestPoolInspectionShortInventory(t *testing.T) {
 	body, want := inventoryProbeWithRows(54321, 48)
 	full, _ := inventoryProbe(54321)
@@ -72,14 +76,14 @@ func TestPoolInspectionShortInventory(t *testing.T) {
 		calls = append(calls, fmt.Sprintf(`{"type":"function_call","call_id":%q,"name":%q,"arguments":%q}`, name, name, string(args)))
 	}
 	raw := []byte(strings.Replace(continuationSSE("test", strings.Join(calls, ","), 0), "32200", "3200", 1))
-	if result, _, _ := scanInventoryMinimum(raw, want, &continuationSample{}, 1000); result != probePassed {
+	if result, _, _ := scanGeneratedInventory(raw, body, want, &continuationSample{}, 1000); result != probePassed {
 		t.Fatalf("short correct: %s", result)
 	}
 	if result, _, _ := checkInventory(raw, want); result != probeInconclusive {
 		t.Fatalf("weakened full probe: %s", result)
 	}
 	for _, raw := range []string{strings.Replace(string(raw), "3200", "999", 1), strings.Replace(string(raw), "grok-4.7", "grok-4.6", 1), string(raw) + "data: bad\n", strings.Replace(string(raw), "response.completed", "response.failed", 1)} {
-		if result, _, _ := scanInventoryMinimum([]byte(raw), want, &continuationSample{}, 1000); result != probeInconclusive {
+		if result, _, _ := scanGeneratedInventory([]byte(raw), body, want, &continuationSample{}, 1000); result != probeInconclusive {
 			t.Errorf("unsafe short grade: %s", result)
 		}
 	}

@@ -9,6 +9,7 @@ export type PoolInspectionStatusDTO = {
   enabled: boolean; mode: typeof continuationModes[number]; reason: typeof inspectionReasons[number];
   load: number; concurrency: number; running: number;
   recoveryDue?: number; recoveryRunning?: number;
+  fresh?: number; reviewing?: number;
   eligible: number; healthy: number; excellent: number; suspect: number; unknown: number; target: number; due: number;
   used: number; budget: number; pausedUntil?: string; updatedAt?: string;
 };
@@ -243,6 +244,7 @@ const decodePoolInspectionStatus = createObjectDecoder<PoolInspectionStatusDTO>(
   enabled: isBoolean, mode: isOneOf(...continuationModes), reason: isOneOf(...inspectionReasons),
   load: isNumber, concurrency: isNumber, running: isNumber,
   recoveryDue: isOptional(isNumber), recoveryRunning: isOptional(isNumber),
+  fresh: isOptional(isNumber), reviewing: isOptional(isNumber),
   eligible: isNumber, healthy: isNumber, excellent: isNumber, suspect: isNumber, unknown: isNumber, target: isNumber, due: isNumber,
   used: isNumber, budget: isNumber, pausedUntil: isOptional(isString), updatedAt: isOptional(isString),
 });

@@ -42,8 +42,9 @@ func (r *AccountRepository) StartContinuationRecovery(ctx context.Context, h acc
 	}
 	// A delayed, duplicate diagnostic must not reset an existing failure streak.
 	row := continuationRecoveryModel{AccountID: h.AccountID, UpstreamModel: h.UpstreamModel, Failures: 1, NextProbeAt: h.NextProbeAt.UTC()}
-	result := r.db.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
-	return r.continuationChanged(ctx, h, result)
+	return r.changeContinuation(ctx, h, func(tx *gorm.DB) *gorm.DB {
+		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
+	})
 }
 
 func dueContinuationRecoveries(db *gorm.DB, model string, now time.Time) *gorm.DB {
@@ -124,19 +125,33 @@ func (r *AccountRepository) FinishContinuationRecovery(ctx context.Context, h ac
 	if h.ClaimID == "" || failures < 0 || (failures > 0 && next.IsZero()) {
 		return false, repository.ErrConflict
 	}
-	q := r.db.db.WithContext(ctx).Model(&continuationRecoveryModel{}).
-		Where("account_id = ? AND upstream_model = ? AND claim_id = ?", h.AccountID, h.UpstreamModel, h.ClaimID)
-	if failures == 0 {
-		return r.continuationChanged(ctx, h, q.Delete(&continuationRecoveryModel{}))
-	}
-	return r.continuationChanged(ctx, h, q.Updates(map[string]any{
-		"failures": failures, "next_probe_at": next.UTC(), "claim_id": "",
-	}))
+	return r.changeContinuation(ctx, h, func(tx *gorm.DB) *gorm.DB {
+		q := tx.Model(&continuationRecoveryModel{}).
+			Where("account_id = ? AND upstream_model = ? AND claim_id = ?", h.AccountID, h.UpstreamModel, h.ClaimID)
+		if failures == 0 {
+			return q.Delete(&continuationRecoveryModel{})
+		}
+		return q.Updates(map[string]any{"failures": failures, "next_probe_at": next.UTC(), "claim_id": ""})
+	})
 }
 
-func (r *AccountRepository) continuationChanged(ctx context.Context, h account.ContinuationRecovery, result *gorm.DB) (bool, error) {
-	if result.Error != nil || result.RowsAffected != 1 {
-		return false, result.Error
+func (r *AccountRepository) changeContinuation(ctx context.Context, h account.ContinuationRecovery, apply func(*gorm.DB) *gorm.DB) (bool, error) {
+	changed := false
+	err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := apply(tx)
+		changed = result.RowsAffected == 1
+		if result.Error != nil || !changed || h.UpstreamModel != inspectedModel {
+			return result.Error
+		}
+		// A hold breaks the pass streak and fences outstanding probes. Also
+		// reset pre-upgrade holds before their first recovery pass is recorded.
+		// Keep the daily debit, any earlier failures and the global pause.
+		return tx.Model(&poolInspectionModel{}).
+			Where("account_id = ? AND (passes > 0 OR lease_until <> 0)", h.AccountID).
+			Updates(map[string]any{"passes": 0, "lease_start": 0, "lease_until": 0}).Error
+	})
+	if err != nil || !changed {
+		return false, err
 	}
 	r.notifyInvalidation(ctx, repository.InvalidationEvent{
 		Kind: repository.InvalidationAccountModelQuotaChanged, Provider: h.Provider, AccountID: h.AccountID, UpstreamModel: h.UpstreamModel,

@@ -81,6 +81,12 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 	}
 	body, want := inventoryProbeWithRows(rand.Uint64(), rows)
 	now := time.Now().UTC()
+	previousPasses, previousAge := item.Passes, int64(-1)
+	early := false
+	if previousPasses > 0 && !item.LastPass.IsZero() {
+		previousAge = int64(now.Sub(item.LastPass) / time.Second)
+		early = !long && now.Before(item.LastPass.Add(inspectionLifetime(cfg, item)))
+	}
 	until := now.Add(thinkingRecoveryTimeout + time.Minute)
 	claimed, err := p.store.ClaimPoolInspection(ctx, item, now, until, cfg.DailyBudget, parallel)
 	if err != nil {
@@ -120,6 +126,7 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 		}
 		if sent {
 			s.logger.Info("pool_inspection_result", "account_id", t.id, "provider", t.provider, "long", long, "outcome", outcome,
+				"early", early, "previous_passes", previousPasses, "previous_pass_age_s", previousAge,
 				"current", changed, "passes", item.Passes, "failures", item.Failures, "paused", !pause.IsZero(),
 				"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
 		}
@@ -168,7 +175,7 @@ func sendPoolProbe(ctx context.Context, adapter provider.ResponseAdapter, cred a
 	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
 		return probeInconclusive, Usage{}, pause
 	}
-	outcome, usage, _ := scanInventoryMinimum(raw, want, &continuationSample{}, minimum)
+	outcome, usage, _ := scanGeneratedInventory(raw, body, want, &continuationSample{}, minimum)
 	return outcome, usage, pause
 }
 

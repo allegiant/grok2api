@@ -322,11 +322,11 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
 		return fail, Usage{}, false
 	}
-	if !fixed {
-		return checkInventory(raw, want)
-	}
 	sample := &continuationSample{}
-	grade, usage, _ := scanInventory(raw, want, sample)
+	grade, usage, retry := scanGeneratedInventory(raw, body, want, sample, 25000)
+	if !fixed {
+		return grade, usage, retry
+	}
 	outcome := referenceOutcome(grade, usage, sample.streamedSummary)
 	s.logger.Info("continuation_reference_result", "account_id", t.id, "provider", t.provider,
 		"streamed_summary", sample.streamedSummary, "input_tokens", usage.InputTokens,
@@ -337,15 +337,7 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 
 // Only a metered task with a clean terminal event can request a second
 // opinion. A broken stream or an upstream error must never trigger a retry.
-func checkInventory(raw []byte, want map[string]inventoryAnswer) (probeOutcome, Usage, bool) {
-	return scanInventory(raw, want, &continuationSample{})
-}
-
-func scanInventory(raw []byte, want map[string]inventoryAnswer, sample *continuationSample) (probeOutcome, Usage, bool) {
-	return scanInventoryMinimum(raw, want, sample, 25000)
-}
-
-func scanInventoryMinimum(raw []byte, want map[string]inventoryAnswer, sample *continuationSample, minimum int64) (probeOutcome, Usage, bool) {
+func scanGeneratedInventory(raw, generated []byte, want map[string]inventoryAnswer, sample *continuationSample, minimum int64) (probeOutcome, Usage, bool) {
 	state := qualityScanState{protocol: qualityProtocolResponses, continuation: sample}
 	ObserveQualityChunk(&state, raw)
 	ObserveQualityChunk(&state, []byte{'\n'})
@@ -365,6 +357,9 @@ func scanInventoryMinimum(raw []byte, want map[string]inventoryAnswer, sample *c
 		return probeInconclusive, usage, false
 	}
 	result := gradeInventory(items, want, state.toolCall)
+	if result == probeInconclusive && state.toolCall && len(generated) > 0 && replayedInventory(items, generated) {
+		result = probeWrongTool
+	}
 	return result, usage, result == probeInconclusive
 }
 

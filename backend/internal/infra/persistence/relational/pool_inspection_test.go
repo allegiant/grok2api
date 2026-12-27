@@ -228,7 +228,7 @@ func TestPoolInspectionBackgroundPass(t *testing.T) {
 	}
 	// 首次复核即可建档，且不占用主动巡检预算。
 	record(build, now.Add(-time.Hour))
-	build.LastProbe = now.Add(-time.Hour)
+	build.LastProbe, build.Passes = now.Add(-time.Hour), 1
 	for _, item := range []*account.PoolInspection{&build, &console} {
 		item.LeaseUntil = now.Add(time.Minute)
 		if ok, err := r.ClaimPoolInspection(ctx, *item, now, item.LeaseUntil, 2, 2); !ok || err != nil {
@@ -268,5 +268,83 @@ func TestPoolInspectionBackgroundPass(t *testing.T) {
 		if ok, err := peer.ClaimPoolInspection(ctx, row, pause, pause.Add(time.Minute), 10, 2); ok || err != nil {
 			t.Fatalf("newer pause not respected by peer got %v, %v", ok, err)
 		}
+	}
+}
+
+func TestPoolInspectionRecoveryRestartsPassStreak(t *testing.T) {
+	for _, provider := range []account.Provider{account.ProviderBuild, account.ProviderConsole} {
+		t.Run(string(provider), func(t *testing.T) {
+			ctx := t.Context()
+			r := NewAccountRepository(openTestDatabase(t))
+			r.SetContinuationRecoveryEnabled(true)
+			item := newInspectionItem(t, r, provider)
+			now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+			record := func(at time.Time) {
+				t.Helper()
+				if err := r.RecordPoolInspectionPass(ctx, item.AccountID, provider, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(passes, used int, leased bool, pause time.Time) {
+				t.Helper()
+				rows, n, until, err := r.PoolInspections(ctx, now)
+				if err != nil || n != used || len(rows) != 1 || rows[0].Passes != passes ||
+					!until.Equal(pause) || rows[0].LeaseUntil.IsZero() == leased {
+					t.Fatalf("rows=%+v used=%d pause=%s err=%v", rows, n, until, err)
+				}
+			}
+			record(now.Add(-time.Hour))
+			item.LastProbe, item.Passes = now.Add(-time.Hour), 1
+			item.LeaseUntil = now.Add(time.Minute)
+			if ok, err := r.ClaimPoolInspection(ctx, item, now, item.LeaseUntil, 10, 2); !ok || err != nil {
+				t.Fatalf("claim: %v %v", ok, err)
+			}
+			h := account.ContinuationRecovery{AccountID: item.AccountID, Provider: provider, UpstreamModel: "other-model", NextProbeAt: now}
+			if ok, err := r.StartContinuationRecovery(ctx, h); !ok || err != nil {
+				t.Fatalf("other model: %v %v", ok, err)
+			}
+			check(1, 1, true, time.Time{})
+			h.UpstreamModel = "grok-4.7"
+			if ok, err := r.StartContinuationRecovery(ctx, h); !ok || err != nil {
+				t.Fatalf("cooldown: %v %v", ok, err)
+			}
+			check(0, 1, false, time.Time{})
+			record(now.Add(time.Second))
+			prior := item
+			item.Passes = 0
+			if ok, err := r.ClaimPoolInspection(ctx, item, now, item.LeaseUntil, 10, 2); ok || err != nil {
+				t.Fatalf("claim while held: %v %v", ok, err)
+			}
+			pause := now.Add(15 * time.Minute)
+			item.LastProbe, item.LastPass, item.Passes = now, now, 2
+			if ok, err := r.FinishPoolInspection(ctx, item, pause); ok || err != nil {
+				t.Fatalf("late result: %v %v", ok, err)
+			}
+			check(0, 1, false, pause)
+			h, ok, err := r.ClaimContinuationRecovery(ctx, h.UpstreamModel, now, now.Add(time.Minute))
+			if !ok || err != nil {
+				t.Fatalf("claim recovery: %v %v", ok, err)
+			}
+			// Simulate a hold persisted before streaks were reset on entry.
+			if err := r.db.db.Model(&poolInspectionModel{}).Where("account_id = ?", item.AccountID).Update("passes", 2).Error; err != nil {
+				t.Fatal(err)
+			}
+			stale := h
+			stale.ClaimID = "stale"
+			if ok, err := r.FinishContinuationRecovery(ctx, stale, 0, time.Time{}); ok || err != nil {
+				t.Fatalf("stale recovery: %v %v", ok, err)
+			}
+			check(2, 1, false, pause)
+			if ok, err := r.FinishContinuationRecovery(ctx, h, 0, time.Time{}); !ok || err != nil {
+				t.Fatalf("release: %v %v", ok, err)
+			}
+			if ok, err := r.ClaimPoolInspection(ctx, prior, pause, pause.Add(time.Minute), 10, 2); ok || err != nil {
+				t.Fatalf("stale pre-hold candidate: %v %v", ok, err)
+			}
+			record(pause.Add(time.Second))
+			check(1, 1, false, pause)
+			record(pause.Add(2 * time.Second))
+			check(2, 1, false, pause)
+		})
 	}
 }

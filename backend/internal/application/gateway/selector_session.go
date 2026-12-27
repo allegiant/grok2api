@@ -264,8 +264,12 @@ func (session *selectionSession) acquireNormal(ctx context.Context, excluded map
 			}
 		}
 	}
-	indexes := session.unexcludedNormalIndexes(excluded)
-	activeRequest := session.selector.nextSegmentedActiveRequest(session.provider, session.upstreamModel, session.quotaMode, len(indexes))
+	ranks, _ := ctx.Value(inspectionRanksKey{}).(inspectionRanks)
+	indexes := session.segmentedIndexes(excluded, ranks)
+	var activeRequest *segmentedSelectorActiveRequest
+	if len(indexes) > 0 {
+		activeRequest = session.selector.nextSegmentedActiveRequest(session.provider, session.upstreamModel, session.quotaMode, len(indexes))
+	}
 	if activeRequest != nil {
 		lease, err := session.selector.acquireSegmentedCandidates(ctx, session.values, indexes, session.quotaMode, session.selector.resolveTierOrder(session.provider, session.upstreamModel, session.quotaMode), *activeRequest, &session.materialFailures)
 		if err != nil || lease == nil || session.stickyKey == "" {
@@ -411,13 +415,33 @@ func (session *selectionSession) hasAvailableCandidate(excluded map[uint64]bool,
 	return false
 }
 
-func (session *selectionSession) unexcludedNormalIndexes(excluded map[uint64]bool) []int {
-	if len(excluded) == 0 && len(session.staleCandidates) == 0 {
+// A rotating window may omit every healthy account. Use the full planner
+// when a remaining candidate has a tool rank, preserving its higher-priority
+// rules and leaving the segmented cursor untouched for ordinary requests.
+func (session *selectionSession) segmentedIndexes(excluded map[uint64]bool, ranks inspectionRanks) []int {
+	filter := len(excluded) != 0 || len(session.staleCandidates) != 0
+	if !filter && len(ranks) == 0 {
 		return session.normalCandidates
 	}
-	indexes := make([]int, 0, len(session.normalCandidates))
+	session.selector.configMu.RLock()
+	cfg := session.selector.segmentedConfig
+	session.selector.configMu.RUnlock()
+	if !cfg.enabled || len(session.normalCandidates) < cfg.minCandidates {
+		return nil
+	}
+	indexes := session.normalCandidates
+	if filter {
+		indexes = make([]int, 0, len(session.normalCandidates))
+	}
 	for _, index := range session.normalCandidates {
-		if !session.candidateExcluded(excluded, session.values[index].Credential.ID) {
+		id := session.values[index].Credential.ID
+		if filter && session.candidateExcluded(excluded, id) {
+			continue
+		}
+		if ranks[id] != 0 {
+			return nil
+		}
+		if filter {
 			indexes = append(indexes, index)
 		}
 	}

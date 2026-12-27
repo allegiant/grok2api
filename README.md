@@ -250,7 +250,9 @@ Automatic deletion of old `reauthRequired` accounts is available but disabled by
 
 Set `continuationCheck` to `verify` for observation or `cooldown` for model-specific holds. After restart, enable inspection in runtime settings. Inspection defaults to off. Saved settings take precedence over YAML. Disabling inspection cancels local probes and preserves existing holds.
 
-The scheduler checks eligible Build and Console accounts for `grok-4.7` using generated history and three read-only tool calls. A failed 48-row task triggers a 650-row confirmation after two hours. Only two conclusive failures can trigger a proactive hold in cooldown mode. Missing summaries, timeouts and broken streams do not count as failures. One pass stays fresh for 24 hours and repeated passes for 48 hours. In cooldown mode, recent results break ties for unbound tool continuations.
+The scheduler checks eligible Build and Console accounts for `grok-4.7` using generated history and three read-only tool calls. A failed 48-row task triggers a 650-row confirmation after two hours. Only two conclusive failures can trigger a proactive hold in cooldown mode. Replaying all three calls and arguments from one completed batch counts as a failure on generated tasks. Missing summaries, timeouts and broken streams do not count as failures.
+
+One pass remains valid for 24 hours by default and consecutive passes for 48 hours. A hold resets the streak. In cooldown mode, recent results break ties for unbound tool continuations during the first quarter of the configured interval (6 or 12 hours by default). Older valid passes still rank above unknown accounts. A pending traffic-triggered review suspends the bonus at the next scan. Every eighth inspection slot can sample an older pass once, alternating providers within the existing daily budget.
 
 The default scheduler samples every 15 seconds. At 0, 1–3, 4–9 and 10+ active client requests it allows up to 5, 3, 1 and 0 concurrent probes respectively. It checks more frequently below 10% healthy coverage, halves concurrency at the 30% reserve target and caps it at one at 50% or a higher configured target.
 

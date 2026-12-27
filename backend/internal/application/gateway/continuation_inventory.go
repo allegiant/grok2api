@@ -13,6 +13,38 @@ type inventoryAnswer struct {
 	Units int `json:"units"`
 }
 
+// Only our generated task prohibits replaying a completed batch. Require the
+// same three tools and all nine values from one historical batch. A wrong
+// batch number alone, a partial match or an invalid call remains inconclusive.
+func replayedInventory(items []qualityResponsesOutputItem, generated []byte) bool {
+	var request struct {
+		Input []struct{ Type, Name, Arguments string }
+	}
+	if json.Unmarshal(generated, &request) != nil {
+		return false
+	}
+	history := make(map[int]map[string]inventoryAnswer)
+	for _, call := range request.Input {
+		if call.Type != "function_call" {
+			continue
+		}
+		var answer inventoryAnswer
+		if json.Unmarshal([]byte(call.Arguments), &answer) != nil {
+			return false
+		}
+		if history[answer.Batch] == nil {
+			history[answer.Batch] = make(map[string]inventoryAnswer)
+		}
+		history[answer.Batch][call.Name] = answer
+	}
+	for _, batch := range history {
+		if len(batch) == 3 && gradeInventory(items, batch, true) == probePassed {
+			return true
+		}
+	}
+	return false
+}
+
 // Calibrated only for this exact generated Responses request. Build and
 // Console reported 32200 on the failing route vs 33237/33251 on passing
 // routes. Unknown counts are inconclusive, never apply this to client input.

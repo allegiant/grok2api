@@ -22,6 +22,8 @@ type PoolInspectionStatus struct {
 	Eligible        int        `json:"eligible"`
 	Healthy         int        `json:"healthy"`
 	Excellent       int        `json:"excellent"`
+	Fresh           int        `json:"fresh"`
+	Reviewing       int        `json:"reviewing"`
 	Suspect         int        `json:"suspect"`
 	Unknown         int        `json:"unknown"`
 	Target          int        `json:"target"`
@@ -108,6 +110,36 @@ func inspectionCapacity(c settings.PoolInspectionConfig, load, healthy, total in
 type inspectionRanksKey struct{}
 type inspectionRanks map[uint64]int
 
+// The configured lifetime still bounds eligibility and routine rechecks.
+// Prefer a recent, verified result over an older pass of either grade.
+const (
+	inspectionValid          = 1
+	inspectionFresh          = 2
+	inspectionFreshExcellent = 3
+	inspectionSampleStride   = 8
+)
+
+func inspectionLifetime(c settings.PoolInspectionConfig, r account.PoolInspection) time.Duration {
+	if r.Passes >= 2 {
+		return time.Duration(c.ExcellentHours) * time.Hour
+	}
+	return time.Duration(c.HealthyHours) * time.Hour
+}
+
+// Apply only to a newly built, unpublished snapshot. A pending business
+// check is a reason to withhold a bonus, never a failed inventory answer.
+func (ranks inspectionRanks) withholdPending(pending []uint64, status *PoolInspectionStatus) {
+	for _, id := range pending {
+		if ranks[id] >= inspectionFresh {
+			status.Fresh--
+		}
+		if ranks[id] > 0 {
+			status.Reviewing++
+			delete(ranks, id)
+		}
+	}
+}
+
 // The published map is immutable. Do not use a stale snapshot indefinitely
 // if scanning stops because of a database error or sustained high load.
 func (p *poolInspector) rankTools(ctx context.Context) context.Context {
@@ -132,15 +164,17 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 	status.Eligible = len(candidates)
 	status.Target = (status.Eligible*c.TargetPercent + 99) / 100
 	status.UpdatedAt = &now
-	var queues [2][]account.PoolInspection
+	var queues, samples [2][]account.PoolInspection
 	for _, r := range candidates {
 		if prev, ok := byID[r.AccountID]; ok && prev.Provider == r.Provider {
 			r = prev
 		}
-		hours := c.HealthyHours
-		if r.Passes >= 2 {
-			hours = c.ExcellentHours
+		i := 0
+		if r.Provider == account.ProviderConsole {
+			i = 1
 		}
+		lifetime := inspectionLifetime(c, r)
+		free := !r.LeaseUntil.After(now) && !skip[r.AccountID].After(now)
 		switch {
 		case r.Failures > 0:
 			ranks[r.AccountID] = -1
@@ -148,11 +182,21 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 			if now.Before(r.LastProbe.Add(time.Duration(c.SuspectHours) * time.Hour)) {
 				continue
 			}
-		case r.Passes > 0 && now.Before(r.LastPass.Add(time.Duration(hours)*time.Hour)):
-			ranks[r.AccountID] = 1
+		case r.Passes > 0 && !r.LastPass.IsZero() && now.Before(r.LastPass.Add(lifetime)):
+			ranks[r.AccountID] = inspectionValid
 			status.Healthy++
 			if r.Passes >= 2 {
 				status.Excellent++
+			}
+			if now.Before(r.LastPass.Add(lifetime / 4)) {
+				status.Fresh++
+				ranks[r.AccountID] = inspectionFresh
+				if r.Passes >= 2 {
+					ranks[r.AccountID] = inspectionFreshExcellent
+				}
+			} else if free && r.LastProbe.Equal(r.LastPass) {
+				// One early sample per pass, even if the sample is inconclusive.
+				samples[i] = append(samples[i], r)
 			}
 			continue
 		default:
@@ -161,12 +205,8 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 				continue
 			}
 		}
-		if r.LeaseUntil.After(now) || skip[r.AccountID].After(now) {
+		if !free {
 			continue
-		}
-		i := 0
-		if r.Provider == account.ProviderConsole {
-			i = 1
 		}
 		queues[i] = append(queues[i], r)
 	}
@@ -184,8 +224,7 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 			return a.AccountID < b.AccountID
 		})
 	}
-	status.Due = len(queues[0]) + len(queues[1])
-	due := make([]account.PoolInspection, 0, status.Due)
+	due := make([]account.PoolInspection, 0, len(queues[0])+len(queues[1]))
 	for i := 0; i < max(len(queues[0]), len(queues[1])); i++ {
 		for j := 0; j < 2; j++ {
 			q := queues[(j+status.Used)%2]
@@ -194,5 +233,38 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 			}
 		}
 	}
+	due = interleavePassSamples(due, samples, status.Used, c.IdleConcurrency)
+	status.Due = len(due)
 	return due, ranks
+}
+
+// Reserve occasional positions in the existing budget, not a new worker.
+// Rotate the sample provider independently: the stride itself is even.
+func interleavePassSamples(due []account.PoolInspection, samples [2][]account.PoolInspection, used, capacity int) []account.PoolInspection {
+	slot := inspectionSampleStride - 1 - used%inspectionSampleStride
+	if slot >= capacity || slot > len(due) || len(samples[0])+len(samples[1]) == 0 {
+		return due
+	}
+	for _, q := range samples {
+		sort.Slice(q, func(i, j int) bool {
+			if !q[i].LastPass.Equal(q[j].LastPass) {
+				return q[i].LastPass.Before(q[j].LastPass)
+			}
+			return q[i].AccountID < q[j].AccountID
+		})
+	}
+	// Only the first batch can be dispatched before the next scan.
+	for ; slot <= len(due) && slot < capacity; slot += inspectionSampleStride {
+		i := (used + slot) / inspectionSampleStride % 2
+		if len(samples[i]) == 0 {
+			i = 1 - i
+		}
+		if len(samples[i]) == 0 {
+			break
+		}
+		due = append(due, account.PoolInspection{})
+		copy(due[slot+1:], due[slot:])
+		due[slot], samples[i] = samples[i][0], samples[i][1:]
+	}
+	return due
 }

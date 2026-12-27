@@ -10,6 +10,8 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+const inspectedModel = "grok-4.7"
+
 // 时间戳用 Unix 纳秒，避免 PostgreSQL 时间精度截断后租约标识不再相等。
 type poolInspectionModel struct {
 	AccountID  uint64        `gorm:"primaryKey;autoIncrement:false"`
@@ -136,11 +138,13 @@ func (r *AccountRepository) ClaimPoolInspection(ctx context.Context, item accoun
 		if budget.Used >= limit {
 			return nil
 		}
-		row, err := lockPoolInspection(tx, item.AccountID, item.Provider)
+		row, err := r.lockPoolInspection(tx, item.AccountID, item.Provider)
 		if err != nil || row == nil {
 			return err
 		}
-		if row.LastProbe != inspectionNanos(item.LastProbe) || row.LeaseUntil > now.UnixNano() {
+		// A hold can reset passes without changing the last probe timestamp.
+		// Reject a pre-hold snapshot even just after recovery has released it.
+		if row.LastProbe != inspectionNanos(item.LastProbe) || row.Passes != item.Passes || row.LeaseUntil > now.UnixNano() {
 			return nil
 		}
 		row.LeaseUntil, row.LeaseStart = until.UnixNano(), now.UnixNano()
@@ -205,7 +209,7 @@ func (r *AccountRepository) RecordPoolInspectionPass(ctx context.Context, id uin
 		return repository.ErrConflict
 	}
 	return r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row, err := lockPoolInspection(tx, id, provider)
+		row, err := r.lockPoolInspection(tx, id, provider)
 		if err != nil || row == nil {
 			return err
 		}
@@ -221,7 +225,7 @@ func (r *AccountRepository) RecordPoolInspectionPass(ctx context.Context, id uin
 }
 
 // 先锁账号，再锁巡检行，避免首次建档时与并发录入、账号替换或删除交错。
-func lockPoolInspection(tx *gorm.DB, id uint64, provider account.Provider) (*poolInspectionModel, error) {
+func (r *AccountRepository) lockPoolInspection(tx *gorm.DB, id uint64, provider account.Provider) (*poolInspectionModel, error) {
 	var owner accountModel
 	result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").
 		Where("id = ? AND provider = ? AND enabled = ? AND auth_status = ?", id, provider, true, account.AuthStatusActive).Find(&owner)
@@ -231,6 +235,15 @@ func lockPoolInspection(tx *gorm.DB, id uint64, provider account.Provider) (*poo
 	var row poolInspectionModel
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("account_id = ?", id).Find(&row).Error; err != nil {
 		return nil, err
+	}
+	// A stale candidate or delayed background pass cannot reacquire a
+	// cancelled lease while a recovery is outstanding. Verify mode ignores holds.
+	if r.continuationRecoveryEnabled {
+		var held int64
+		if err := tx.Model(&continuationRecoveryModel{}).
+			Where("account_id = ? AND upstream_model = ?", id, inspectedModel).Count(&held).Error; err != nil || held != 0 {
+			return nil, err
+		}
 	}
 	row.AccountID, row.Provider = id, string(provider)
 	return &row, nil
