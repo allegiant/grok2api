@@ -65,6 +65,7 @@ func TestConversationQualityRouting(t *testing.T) {
 	run("tie", "grok-4.7", plain, c.ID)
 	run("followup", "grok-4.7", followup, c.ID)
 	s.pool.ranks = inspectionRanks{b1: inspectionValid, b2: inspectionFreshExcellent, c.ID: inspectionFresh}
+	run("tie", "grok-4.7", followup, c.ID)
 	run("higher-build", "grok-4.7", plain, b2)
 	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionValid, c.ID: inspectionFreshExcellent}
 	run("higher-build", "grok-4.7", followup, b2)
@@ -76,7 +77,7 @@ func TestConversationQualityRouting(t *testing.T) {
 	const history = `{"model":"grok-4.7","instructions":"draw","input":[{"role":"user","content":"pelican"},{"role":"assistant","content":"one"},{"role":"user","content":"revise"}]}`
 	run("", "Build/grok-4.7", first, b1)
 	run("", "grok-4.7", first, c.ID)
-	run("", "grok-4.7", history, b1)
+	run("", "grok-4.7", history, c.ID)
 	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionFreshExcellent, c.ID: inspectionFresh}
 	run("", "grok-4.7", first, b2)
 	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionValid, c.ID: inspectionFreshExcellent}
@@ -87,6 +88,7 @@ func TestConversationQualityRouting(t *testing.T) {
 	run("other-model", "grok-4.6", `{"model":"grok-4.6","input":"hi"}`, b1)
 	s.pool.status.Mode = "verify"
 	run("observe", "grok-4.7", plain, b1)
+	run("tie", "grok-4.7", followup, c.ID)
 	s.pool.status.Mode = "cooldown"
 	stale := now.Add(-24 * time.Hour)
 	s.pool.status.UpdatedAt = &stale
@@ -106,9 +108,11 @@ func TestConversationQualityRouting(t *testing.T) {
 	release()
 	s.pool.ranks = inspectionRanks{b1: inspectionFreshExcellent, c.ID: -1}
 	run("forced-console", "Console/grok-4.7", plain, c.ID)
+	run("forced-console", "grok-4.7", followup, c.ID)
 	s.pool.ranks = inspectionRanks{b1: inspectionFresh, c.ID: inspectionFreshExcellent}
 	s.selector.MarkFailure(ctx, c, 503, time.Hour)
 	run("cooling", "grok-4.7", plain, b1)
+	run("tie", "grok-4.7", followup, b1)
 }
 
 func TestStandaloneUserPrompt(t *testing.T) {

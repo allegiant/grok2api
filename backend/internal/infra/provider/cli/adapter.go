@@ -80,8 +80,7 @@ type Adapter struct {
 	replay         *reasoningreplay.ReasoningReplay
 	// conversationReasoningCache bridges Chat/Messages tool calls to the
 	// upstream Responses reasoning proof. It is deliberately separate from
-	// the persistent native Responses replay, and its keys never contain an
-	// account ID: encrypted reasoning is portable across Build accounts.
+	// persistent native replay, but uses the same team and plane boundaries.
 	conversationReasoningCache *conversation.ReasoningCache
 	compaction                 *gatewayCompactionCodec
 	logger                     *slog.Logger
@@ -262,8 +261,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	compactionRequested := false
 	// Resolve the physical inference plane before normalization so Chat and
 	// Anthropic conversion can use the same scope for capture and restoration.
-	// The scope contains the trusted session seed, model, and plane only; it is
-	// intentionally independent of the selected account.
+	// Both replay caches must follow the selected team and inference plane.
 	primaryBase := a.primaryBaseURL()
 	base := a.inferenceBaseForOperation(request.Credential, request.Billing, request.Method, request.Path)
 	conversationScope := a.conversationReasoningScope(request, base)
@@ -358,13 +356,11 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		return a.forwardGatewayCompaction(ctx, request, accessToken, body, warnings)
 	}
 	// Explicit mode wins; in auto mode only confirmed Super accounts with bot_flag_source/bfs in {1,2} default to XAI.
-	// Prompt-cache affinity and reasoning replay use separate identities. The
-	// native Responses replay remains account-scoped, while the Chat/Messages
-	// bridge is scoped to the client session, model, and physical plane only;
-	// encrypted reasoning is portable across accounts on that plane.
+	// Rebuild from the original normalized history for each physical plane.
 	replayBaseBody := body
 	prepareOutbound := func(planeBase string) ([]byte, string) {
-		outbound, key, diagnostics := a.applyReasoningReplay(ctx, request, replayBaseBody, planeBase)
+		filtered := request.FilterReasoningHistory(replayBaseBody, a.reasoningOwner(request, planeBase), a.logger)
+		outbound, key, diagnostics := a.applyReasoningReplay(ctx, request, filtered, planeBase)
 		if toolHistoryMessages {
 			var rounds int
 			outbound, rounds = rewriteEarlierToolHistory(outbound, toolCompatibility.toolHistoryFormat)
@@ -490,6 +486,9 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		}
 	}
 	modelCatalogChanged := a.modelCatalogChanged(request.Credential.ID, resp.Header.Get("x-models-etag"))
+	if isHTTPSuccess(resp.StatusCode) && request.Method == http.MethodPost && !isCompactPath(request.Path) {
+		resp.Body = request.ReasoningOrigins.Observe(resp.Body, a.reasoningOwner(request, base), request.Streaming)
+	}
 	// Capture or clear reasoning replay in the upstream Responses shape before protocol conversion.
 	if a.shouldCaptureReplay(request, resp, replayKey) {
 		resp.Body = a.replay.CaptureBody(resp.Body, request.Model, replayKey, request.Streaming, isCompactPath(request.Path))
@@ -589,11 +588,11 @@ func recoveredAttempts(primary *provider.RecoveredAttempt, recovery reasoningRec
 
 // ClearReasoningReplay drops reasoning cached for both inference planes.
 // A withheld degraded completion must not be injected into the next account.
-func (a *Adapter) ClearReasoningReplay(ctx context.Context, model, replaySeed string) {
+func (a *Adapter) ClearReasoningReplay(ctx context.Context, model, replaySeed string, credential account.Credential) {
 	if a == nil || a.replay == nil || strings.TrimSpace(model) == "" || strings.TrimSpace(replaySeed) == "" {
 		return
 	}
-	request := provider.ResponseResourceRequest{ReasoningReplayKey: replaySeed}
+	request := provider.ResponseResourceRequest{ReasoningReplayKey: replaySeed, Credential: credential}
 	seen := make(map[string]struct{}, 2)
 	for _, base := range []string{a.primaryBaseURL(), a.fallbackBaseURL()} {
 		key := a.scopedReasoningReplayKey(request, base)
@@ -642,25 +641,29 @@ func (a *Adapter) scopedReasoningReplayKey(request provider.ResponseResourceRequ
 	if seed == "" {
 		return ""
 	}
-	plane := "build"
-	if fallback := a.fallbackBaseURL(); fallback != "" && strings.EqualFold(strings.TrimRight(base, "/"), fallback) {
-		plane = "xai"
+	scope := a.reasoningOwner(request, base)
+	if scope == "" {
+		return ""
 	}
-	digest := sha256.Sum256([]byte(fmt.Sprintf("grok2api:reasoning-replay:v3:%s:%s", seed, plane)))
+	digest := sha256.Sum256([]byte(fmt.Sprintf("grok2api:reasoning-replay:v4:%s:%s", seed, scope)))
 	return hex.EncodeToString(digest[:])
 }
 
-func (a *Adapter) conversationReasoningScope(request provider.ResponseResourceRequest, base string) string {
-	seed := strings.TrimSpace(request.ReasoningReplayKey)
-	model := strings.ToLower(strings.TrimSpace(request.Model))
-	if seed == "" || model == "" {
-		return ""
-	}
+func (a *Adapter) reasoningOwner(request provider.ResponseResourceRequest, base string) string {
 	plane := "build"
 	if fallback := a.fallbackBaseURL(); fallback != "" && strings.EqualFold(strings.TrimRight(base, "/"), fallback) {
 		plane = "xai"
 	}
-	digest := sha256.Sum256([]byte(fmt.Sprintf("grok2api:conversation-reasoning:v1:%s:%s:%s", seed, model, plane)))
+	return provider.ReasoningOwner(request.Credential, plane)
+}
+
+func (a *Adapter) conversationReasoningScope(request provider.ResponseResourceRequest, base string) string {
+	key := a.scopedReasoningReplayKey(request, base)
+	model := strings.ToLower(strings.TrimSpace(request.Model))
+	if key == "" || model == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(fmt.Sprintf("grok2api:conversation-reasoning:v2:%s:%s", key, model)))
 	return hex.EncodeToString(digest[:])
 }
 

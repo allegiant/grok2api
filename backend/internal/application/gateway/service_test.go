@@ -4572,7 +4572,7 @@ func (a *scriptedBuildAdapter) IdempotencyIDs() []string {
 	defer a.mu.Unlock()
 	return append([]string(nil), a.idempotencyIDs...)
 }
-func (a *scriptedBuildAdapter) ClearReasoningReplay(_ context.Context, model, replaySeed string) {
+func (a *scriptedBuildAdapter) ClearReasoningReplay(_ context.Context, model, replaySeed string, _ account.Credential) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.reasoningReplayClears = append(a.reasoningReplayClears, model+":"+replaySeed)

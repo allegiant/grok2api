@@ -340,6 +340,10 @@ Responses and Messages support streaming, tools, reasoning, multi-turn sessions,
 
 Responses and Chat Completions report OpenAI-style total input. Messages reports Anthropic-style uncached input and cache reads separately. Audits retain total and cached input for billing reconciliation.
 
+**Conversation affinity and reasoning replay.** Build and Console prefer the previous eligible account for the same session. Use a stable, unique `prompt_cache_key` per conversation. For matching first messages without a session ID, a new standalone request can select a different account.
+
+The gateway scopes encrypted reasoning to its upstream endpoint and team, falling back to the individual account when no team ID is available. For client-supplied history, each process remembers only the last 32,768 distinct ownership fingerprints. On failover, restart or eviction, unverified encrypted reasoning is omitted. Ordinary messages, readable summaries, tool calls and tool results are retained. The `reasoning_history_filtered` log records the number omitted.
+
 ## API
 
 Inference endpoints use a client key:

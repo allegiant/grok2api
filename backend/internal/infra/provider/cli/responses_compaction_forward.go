@@ -66,6 +66,10 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 	upstreamRequest.Streaming = true
 	primaryBase := a.primaryBaseURL()
 	base := a.inferenceBaseForOperation(request.Credential, request.Billing, request.Method, request.Path)
+	prepare := func(plane string) []byte {
+		return request.FilterReasoningHistory(body, a.reasoningOwner(request, plane), a.logger)
+	}
+	outbound := prepare(base)
 	var lastErr error
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -74,7 +78,7 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 			stage = "compaction_retry"
 		}
 		attemptCtx := infraegress.WithPhysicalCallStage(ctx, stage)
-		call := a.doResponseRequest(attemptCtx, upstreamRequest, accessToken, body, base)
+		call := a.doResponseRequest(attemptCtx, upstreamRequest, accessToken, outbound, base)
 		if call.err != nil {
 			lastErr = call.err
 			if attempt < maxAttempts && waitGatewayCompactionRetry(ctx, retryDelay) {
@@ -98,11 +102,12 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 				fallbackBase := a.fallbackBaseURL()
 				if fallbackBase != "" && !strings.EqualFold(fallbackBase, base) {
 					fallbackCtx := infraegress.WithPhysicalCallStage(attemptCtx, "plane_fallback")
-					fallbackCall := a.doResponseRequest(fallbackCtx, upstreamRequest, accessToken, body, fallbackBase)
+					fallbackBody := prepare(fallbackBase)
+					fallbackCall := a.doResponseRequest(fallbackCtx, upstreamRequest, accessToken, fallbackBody, fallbackBase)
 					if fallbackCall.err == nil && isHTTPSuccess(fallbackCall.response.StatusCode) {
 						recoveredPrimaryFailure = bufferedFailureDiagnostic(primaryResp, primaryBody, primaryTruncated)
 						a.activateBuildAPIFallback(ctx, &request.Credential)
-						resp, reqURL, base = fallbackCall.response, fallbackCall.upstreamURL, fallbackBase
+						resp, reqURL, base, outbound = fallbackCall.response, fallbackCall.upstreamURL, fallbackBase, fallbackBody
 					} else {
 						if fallbackCall.err == nil && fallbackCall.response != nil {
 							_ = fallbackCall.response.Body.Close()

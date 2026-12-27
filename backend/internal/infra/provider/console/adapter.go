@@ -172,6 +172,8 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			return invalidConversationResponse(request.Operation, err), nil
 		}
 	}
+	owner := provider.ReasoningOwner(request.Credential, "console")
+	body = request.FilterReasoningHistory(body, owner, a.logger())
 	body = request.ApplyDefaultReasoningSummary(body)
 	cfg := a.config()
 	requestCtx, totalCancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds)*time.Second)
@@ -197,6 +199,9 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		lease.Release()
 		cancel()
 		return nil, err
+	}
+	if response.StatusCode >= 200 && response.StatusCode < 300 {
+		response.Body = request.ReasoningOrigins.Observe(response.Body, owner, request.Streaming)
 	}
 	if idleCancel != nil && response.StatusCode >= 200 && response.StatusCode < 300 && response.Body != nil {
 		response.Body = providerstreamidle.New(response.Body, time.Duration(cfg.StreamIdleTimeoutSeconds)*time.Second, idleCancel)

@@ -79,7 +79,8 @@ type conversationChoice struct {
 
 func (s *Service) preselectConversation(ctx context.Context, input Input, routes []model.Route, scope string, request qualityRequest, operation audit.Operation) (model.Route, *selectionSession, *accountLease, error) {
 	var ranks inspectionRanks
-	if comparableRoutes(input, routes, request, operation) {
+	shared := comparableRoutes(input, routes, request, operation)
+	if shared {
 		ctx = s.pool.rankTools(ctx)
 		ranks, _ = ctx.Value(inspectionRanksKey{}).(inspectionRanks)
 	}
@@ -88,9 +89,13 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 	for _, route := range routes {
 		affinityKey := ""
 		var soft bool
-		if route.Provider == account.ProviderBuild {
-			identity := resolveBuildSessionIdentity(input.ClientKey.ID, route.Provider, route.UpstreamModel, input.PromptCacheKey, input.PromptCacheSeed, input.Body)
-			identity = ensureBuildComposerSessionIdentity(identity, input.ClientKey.ID, route.Provider, route.UpstreamModel, scope)
+		// Build and Console must agree on the last selected account for
+		// interchangeable routes. Only Build sends a session ID upstream.
+		if route.Provider == account.ProviderBuild || route.Provider == account.ProviderConsole {
+			identity := resolveBuildSessionIdentity(input.ClientKey.ID, account.ProviderBuild, route.UpstreamModel, input.PromptCacheKey, input.PromptCacheSeed, input.Body)
+			if route.Provider == account.ProviderBuild {
+				identity = ensureBuildComposerSessionIdentity(identity, input.ClientKey.ID, route.Provider, route.UpstreamModel, scope)
+			}
 			affinityKey, soft = identity.affinityKey, identity.soft
 		}
 		session, err := s.selector.beginSelectionSessionForKey(ctx, route.Provider, route.ID, route.UpstreamModel,
@@ -98,15 +103,14 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 		if err != nil {
 			continue
 		}
-		if len(ranks) == 0 {
+		if len(ranks) == 0 && !shared {
+			if route.Provider == account.ProviderConsole && soft && request.standalone {
+				session.renewSoftBinding, session.stickyTried = true, true
+			}
 			return route, session, nil, nil
 		}
 		if fallback.session == nil {
 			fallback = conversationChoice{route, session}
-		}
-		// A probe-only session must never plan over the entire snapshot (nil indexes).
-		if len(session.normalCandidates) == 0 {
-			continue
 		}
 		if soft && request.standalone {
 			// Do not let an earlier identical first prompt override a fresh
@@ -118,11 +122,26 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 			if err != nil {
 				return model.Route{}, nil, nil, fmt.Errorf("读取会话粘滞状态: %w", err)
 			}
+			if !ok && len(ranks) == 0 {
+				return fallback.route, fallback.session, nil, nil
+			}
 			if ok {
 				if _, eligible := routingCandidateByID(session.values, session.normalCandidates, id); eligible {
 					return route, session, nil, nil
 				}
 			}
+		}
+		if len(ranks) == 0 {
+			// Without ranking, keep the original route order except for an
+			// existing eligible binding on a later provider.
+			if session.stickyKey == "" || s.selector.sticky == nil || soft && request.standalone {
+				return fallback.route, fallback.session, nil, nil
+			}
+			continue
+		}
+		// A probe-only session must never plan over the entire snapshot (nil indexes).
+		if len(session.normalCandidates) == 0 {
+			continue
 		}
 		plan, err := s.selector.planCandidateIndexes(ctx, session.values, session.normalCandidates, time.Now().UTC(),
 			s.selector.resolveTierOrder(session.provider, session.upstreamModel, session.quotaMode))

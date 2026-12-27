@@ -472,7 +472,7 @@ func TestClearReasoningReplayDropsCachedPlanes(t *testing.T) {
 		raw[index] = byte(index)
 	}
 	payload := []byte(`{"output":[{"type":"reasoning","encrypted_content":"` + base64.RawStdEncoding.EncodeToString(raw) + `"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}`)
-	request := provider.ResponseResourceRequest{ReasoningReplayKey: "client-session"}
+	request := provider.ResponseResourceRequest{ReasoningReplayKey: "client-session", Credential: account.Credential{ID: 7}}
 	body := []byte(`{"input":[{"type":"message","role":"user","content":"next"}]}`)
 	var keys []string
 	for _, base := range []string{adapter.primaryBaseURL(), adapter.fallbackBaseURL()} {
@@ -483,7 +483,7 @@ func TestClearReasoningReplayDropsCachedPlanes(t *testing.T) {
 			t.Fatalf("plane %s did not store replay: %s", base, updated)
 		}
 	}
-	adapter.ClearReasoningReplay(t.Context(), "grok-4.5", "client-session")
+	adapter.ClearReasoningReplay(t.Context(), "grok-4.5", "client-session", request.Credential)
 	for _, key := range keys {
 		if updated := replay.Apply(t.Context(), "grok-4.5", key, body); bytes.Contains(updated, []byte(`"type":"reasoning"`)) {
 			t.Fatalf("replay survived clear: %s", updated)
@@ -491,7 +491,7 @@ func TestClearReasoningReplayDropsCachedPlanes(t *testing.T) {
 	}
 }
 
-func TestForwardResponseReplaysReasoningAcrossAccountsAndMessagesTurns(t *testing.T) {
+func TestForwardResponseReplaysReasoningAcrossSameTeamMessagesTurns(t *testing.T) {
 	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	if err != nil {
 		t.Fatal(err)
@@ -554,7 +554,7 @@ func TestForwardResponseReplaysReasoningAcrossAccountsAndMessagesTurns(t *testin
 		}, nil
 	})
 
-	credential := account.Credential{ID: 7, Provider: account.ProviderBuild, EncryptedAccessToken: encrypted}
+	credential := account.Credential{ID: 7, TeamID: "team-a", Provider: account.ProviderBuild, EncryptedAccessToken: encrypted}
 	first, err := adapter.ForwardResponse(context.Background(), provider.ResponseResourceRequest{
 		Credential: credential, Method: http.MethodPost, Path: "/responses", Model: "grok-4.5",
 		NormalizeBody: true, Operation: conversation.OperationMessages, PromptCacheKey: "messages-cache-key", ReasoningReplayKey: "messages-replay-key",
@@ -608,7 +608,7 @@ func TestForwardResponseReplaysReasoningAcrossAccountsAndMessagesTurns(t *testin
 	}
 }
 
-func TestReasoningReplayScopeSharesAccountSeparatesPlane(t *testing.T) {
+func TestReasoningReplayScopeFollowsTeamAndPlane(t *testing.T) {
 	adapter := NewAdapter(Config{
 		BaseURL:         "https://build.example/v1",
 		FallbackBaseURL: "https://xai.example/v1",
@@ -623,13 +623,24 @@ func TestReasoningReplayScopeSharesAccountSeparatesPlane(t *testing.T) {
 	}
 	otherAccount := request
 	otherAccount.Credential.ID = 8
-	if got := adapter.scopedReasoningReplayKey(otherAccount, "https://build.example/v1"); got != buildKey {
-		t.Fatal("reasoning replay scope was not shared across accounts")
+	if got := adapter.scopedReasoningReplayKey(otherAccount, "https://build.example/v1"); got == buildKey {
+		t.Fatal("unknown teams must not share across accounts")
+	}
+	team := request
+	team.Credential.TeamID = "team-a"
+	otherAccount.Credential.TeamID = "team-a"
+	teamKey := adapter.scopedReasoningReplayKey(team, adapter.primaryBaseURL())
+	if teamKey == "" || teamKey == buildKey || adapter.scopedReasoningReplayKey(otherAccount, adapter.primaryBaseURL()) != teamKey {
+		t.Fatal("same team should share an isolated scope")
+	}
+	team.Credential.TeamID = "team-b"
+	if adapter.scopedReasoningReplayKey(team, adapter.primaryBaseURL()) == teamKey {
+		t.Fatal("team change kept old key")
 	}
 	zeroAccount := request
 	zeroAccount.Credential.ID = 0
-	if got := adapter.scopedReasoningReplayKey(zeroAccount, "https://build.example/v1"); got != buildKey {
-		t.Fatal("reasoning replay scope still depended on account identity")
+	if got := adapter.scopedReasoningReplayKey(zeroAccount, "https://build.example/v1"); got != "" {
+		t.Fatal("missing owner still enabled replay")
 	}
 	if got := adapter.scopedReasoningReplayKey(request, "https://xai.example/v1"); got == buildKey {
 		t.Fatal("reasoning replay scope was shared across Build and XAI")
@@ -640,7 +651,7 @@ func TestReasoningReplayScopeSharesAccountSeparatesPlane(t *testing.T) {
 	}
 }
 
-func TestConversationReasoningReplaySharesExplicitSessionAcrossAccounts(t *testing.T) {
+func TestConversationReasoningReplaySeparatesExplicitSessionAcrossAccounts(t *testing.T) {
 	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	if err != nil {
 		t.Fatal(err)
@@ -712,11 +723,11 @@ func TestConversationReasoningReplaySharesExplicitSessionAcrossAccounts(t *testi
 			}
 		}
 	}
-	if !found {
-		t.Fatalf("portable reasoning was not restored: %#v", input)
+	if found {
+		t.Fatal("replayed unverified reasoning into a different account")
 	}
-	if firstScope := adapter.conversationReasoningScope(firstRequest, adapter.primaryBaseURL()); firstScope == "" || firstScope != adapter.conversationReasoningScope(secondRequestInput, adapter.primaryBaseURL()) {
-		t.Fatal("conversation reasoning scope unexpectedly depends on account")
+	if firstScope := adapter.conversationReasoningScope(firstRequest, adapter.primaryBaseURL()); firstScope == "" || firstScope == adapter.conversationReasoningScope(secondRequestInput, adapter.primaryBaseURL()) {
+		t.Fatal("conversation reasoning scope ignored account")
 	}
 }
 

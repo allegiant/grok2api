@@ -372,6 +372,8 @@ type ResponseResourceRequest struct {
 	PromptCacheKey string
 	// ReasoningReplayKey comes only from explicit client session identity; soft cache identity must not replay ciphertext.
 	ReasoningReplayKey string
+	// Set on pooled conversation requests, including those without a session key.
+	ReasoningOrigins *ReasoningOrigins
 	// AllowClientToolCacheRoute allows the Build native cache route to supplement existing client tools.
 	// This is a protocol compatibility signal, not a client authentication result.
 	AllowClientToolCacheRoute bool
@@ -787,7 +789,7 @@ type ResponseAdapter interface {
 // ReasoningReplayCleaner drops cached reasoning that a withheld response must
 // not inject into the next account.
 type ReasoningReplayCleaner interface {
-	ClearReasoningReplay(ctx context.Context, model, replaySeed string)
+	ClearReasoningReplay(ctx context.Context, model, replaySeed string, credential account.Credential)
 }
 
 type ModelCatalogAdapter interface {
@@ -1061,7 +1063,7 @@ func (r *Registry) Get(value account.Provider) (Adapter, bool) {
 
 // ClearReasoningReplay removes one session's cached reasoning when the
 // adapter supports it. Adapters without a replay cache are a no-op.
-func (r *Registry) ClearReasoningReplay(ctx context.Context, value account.Provider, model, replaySeed string) {
+func (r *Registry) ClearReasoningReplay(ctx context.Context, value account.Provider, model, replaySeed string, credential account.Credential) {
 	if r == nil {
 		return
 	}
@@ -1073,7 +1075,7 @@ func (r *Registry) ClearReasoningReplay(ctx context.Context, value account.Provi
 	if !ok {
 		return
 	}
-	cleaner.ClearReasoningReplay(ctx, model, replaySeed)
+	cleaner.ClearReasoningReplay(ctx, model, replaySeed, credential)
 }
 
 // ResolveModelAlias returns the canonical internal route for a hidden compatibility model name.

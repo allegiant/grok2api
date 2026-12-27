@@ -662,6 +662,54 @@ func TestRecoverReasoningDecodeFailurePropagatesRetryTransportError(t *testing.T
 	}
 }
 
+func TestNativeHistoryFiltersForeignReasoningBeforeForward(t *testing.T) {
+	adapter, token := newReasoningRecoveryTestAdapter(t)
+	req := provider.ResponseResourceRequest{
+		Credential: account.Credential{ID: 11, TeamID: "team1", Provider: account.ProviderBuild, EncryptedAccessToken: token},
+		Method:     http.MethodPost, Path: "/responses", Model: "grok-4.7", NormalizeBody: true,
+		ReasoningOrigins: &provider.ReasoningOrigins{}, PromptCacheKey: "thread1",
+		Body: []byte(`{"model":"grok-4.7","input":[{"role":"user","content":"check"}]}`),
+	}
+	const output = `{"type":"reasoning","id":"rs_1","encrypted_content":"proof1"},{"type":"function_call","name":"check","arguments":"{}","call_id":"call_1"}`
+	var sent string
+	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		buf, err := io.ReadAll(request.Body)
+		if err != nil {
+			return nil, err
+		}
+		sent = string(buf)
+		if !strings.Contains(sent, "call_1") {
+			return jsonHTTPResponse(request, 200, `{"id":"resp_start","status":"completed","output":[`+output+`]}`), nil
+		}
+		return jsonHTTPResponse(request, 200, `{"id":"resp_end","status":"completed","output":[]}`), nil
+	})
+	run := func() {
+		t.Helper()
+		sent = ""
+		res, err := adapter.ForwardResponse(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if _, err = io.ReadAll(res.Body); err != nil || res.StatusCode != 200 || sent == "" {
+			t.Fatalf("forward: %d %v", res.StatusCode, err)
+		}
+	}
+	run()
+	req.Body = []byte(`{"model":"grok-4.7","input":[{"role":"user","content":"check"},` + output + `,{"type":"function_call_output","call_id":"call_1","output":"received"}]}`)
+	for _, tc := range []struct {
+		id   uint64
+		team string
+		keep bool
+	}{{11, "team1", true}, {12, "team2", false}, {13, "", false}, {14, "team1", true}} {
+		req.Credential.ID, req.Credential.TeamID = tc.id, tc.team
+		run()
+		if strings.Contains(sent, "proof1") != tc.keep || strings.Count(sent, "call_1") != 2 || !strings.Contains(sent, "received") {
+			t.Fatalf("wrong history for %d: %s", tc.id, sent)
+		}
+	}
+}
+
 func newReasoningRecoveryTestAdapter(t *testing.T) (*Adapter, string) {
 	t.Helper()
 	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))

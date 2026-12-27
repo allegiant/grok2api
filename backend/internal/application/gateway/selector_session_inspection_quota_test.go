@@ -42,11 +42,14 @@ func TestSelectionSessionInspectionQuotaProbe(t *testing.T) {
 			}
 			live, probe := create("live"), create("probe")
 			for _, tc := range []struct {
-				name                                string
-				ranks                               inspectionRanks
-				paid, excluded, saturated, wantLive bool
+				name                                       string
+				ranks                                      inspectionRanks
+				paid, excluded, saturated, wantLive, bound bool
 			}{
 				{name: "ordinary request"},
+				{name: "bound session", bound: true, wantLive: true},
+				{name: "bound session paid probe", bound: true, paid: true, wantLive: true},
+				{name: "bound session excluded", bound: true, excluded: true},
 				{name: "unrated normal candidate", ranks: inspectionRanks{probe: inspectionFresh}},
 				{name: "suspect normal candidate", ranks: inspectionRanks{live: -1}},
 				{name: "valid normal candidate", ranks: inspectionRanks{live: inspectionValid}, wantLive: true},
@@ -84,6 +87,12 @@ func TestSelectionSessionInspectionQuotaProbe(t *testing.T) {
 					}
 					if len(session.normalCandidates) != 1 || len(session.probeCandidates) != 1 {
 						t.Fatalf("expected one normal and one probe, got %v and %v", session.normalCandidates, session.probeCandidates)
+					}
+					if tc.bound {
+						session.stickyKey = stickySessionKey("thread-1")
+						if err := selector.sticky.Set(ctx, session.stickyKey, live, now.Add(time.Hour)); err != nil {
+							t.Fatal(err)
+						}
 					}
 					if tc.ranks != nil {
 						ctx = context.WithValue(ctx, inspectionRanksKey{}, tc.ranks)

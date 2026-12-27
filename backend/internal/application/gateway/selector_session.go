@@ -163,14 +163,7 @@ func (session *selectionSession) Acquire(ctx context.Context, excluded map[uint6
 			}
 		}
 	}
-	probeFallback := allowQuotaProbe && session.preferInspectedPool(ctx, excluded)
-	if allowQuotaProbe && !probeFallback {
-		lease, err := session.acquireQuotaProbe(ctx, excluded)
-		if err != nil || lease != nil {
-			return lease, err
-		}
-	}
-	return session.acquireNormal(ctx, excluded, probeFallback)
+	return session.acquireNormal(ctx, excluded, allowQuotaProbe)
 }
 
 // A due free-quota probe uses the real request. On ranked continuations,
@@ -257,12 +250,11 @@ func (session *selectionSession) acquireQuotaProbe(ctx context.Context, excluded
 	return nil, nil
 }
 
-func (session *selectionSession) acquireNormal(ctx context.Context, excluded map[uint64]bool, probeFallback bool) (*accountLease, error) {
-	if len(session.normalCandidates) == 0 {
-		return nil, &SelectionUnavailableError{Reason: SelectionNoAccounts}
-	}
+func (session *selectionSession) acquireNormal(ctx context.Context, excluded map[uint64]bool, allowQuotaProbe bool) (*accountLease, error) {
 	_, _, _, capacityWait := session.selector.routingConfig()
-	if !session.stickyTried && session.stickyKey != "" && session.selector.sticky != nil {
+	// Do not spend a bound conversation's next turn on a different
+	// account's quota probe while the original account is available.
+	if len(session.normalCandidates) > 0 && !session.stickyTried && session.stickyKey != "" && session.selector.sticky != nil {
 		session.stickyTried = true
 		stickyID, ok, err := session.selector.sticky.Get(ctx, session.stickyKey, time.Now().UTC())
 		if err != nil {
@@ -292,6 +284,16 @@ func (session *selectionSession) acquireNormal(ctx context.Context, excluded map
 				return session.completeNormalLease(ctx, lease, candidate, excluded)
 			}
 		}
+	}
+	probeFallback := allowQuotaProbe && session.preferInspectedPool(ctx, excluded)
+	if allowQuotaProbe && !probeFallback {
+		lease, err := session.acquireQuotaProbe(ctx, excluded)
+		if err != nil || lease != nil {
+			return lease, err
+		}
+	}
+	if len(session.normalCandidates) == 0 {
+		return nil, &SelectionUnavailableError{Reason: SelectionNoAccounts}
 	}
 	ranks, _ := ctx.Value(inspectionRanksKey{}).(inspectionRanks)
 	indexes := session.segmentedIndexes(excluded, ranks)

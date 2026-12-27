@@ -213,6 +213,7 @@ type accountModelSyncer interface {
 
 // Service handles model routing, account selection, failover, and audit finalization.
 type Service struct {
+	reasoningOrigins            provider.ReasoningOrigins
 	models                      routeResolver
 	audits                      auditRecorder
 	accounts                    *accountapp.Service
@@ -1104,6 +1105,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			Credential: credential, ForcedEgressNodeID: input.ForcedEgressNodeID, Billing: billing,
 			Method: http.MethodPost, Path: path, Model: route.UpstreamModel,
 			PromptCacheKey: input.PromptCacheKey, ReasoningReplayKey: reasoningReplayKey,
+			ReasoningOrigins:          &s.reasoningOrigins,
 			AllowClientToolCacheRoute: input.AllowClientToolCacheRoute,
 			ClientFunctionsOnly:       pendingToolTurn,
 			DefaultReasoningSummary:   observeSummaries && qualityInput.defaultSummary && continuationAccount(credential),
@@ -1955,7 +1957,7 @@ attemptLoop:
 					preserveLogicalIdentity := toolReasoningFailure || isMultiTurnContinuation
 					if !preserveLogicalIdentity {
 						if s.providers != nil {
-							s.providers.ClearReasoningReplay(ctx, route.Provider, route.UpstreamModel, reasoningReplayKey)
+							s.providers.ClearReasoningReplay(ctx, route.Provider, route.UpstreamModel, reasoningReplayKey, credential)
 						}
 						if selection != nil {
 							_ = selection.clearSticky(ctx)
