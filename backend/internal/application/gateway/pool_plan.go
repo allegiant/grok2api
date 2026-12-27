@@ -116,6 +116,7 @@ const (
 	inspectionValid          = 1
 	inspectionFresh          = 2
 	inspectionFreshExcellent = 3
+	inspectionConfirmed      = 4
 	inspectionSampleStride   = 8
 )
 
@@ -124,6 +125,34 @@ func inspectionLifetime(c settings.PoolInspectionConfig, r account.PoolInspectio
 		return time.Duration(c.ExcellentHours) * time.Hour
 	}
 	return time.Duration(c.HealthyHours) * time.Hour
+}
+
+// The signal only narrows the extra priority window. A low passing
+// result retains its full healthy lifetime and may be sampled sooner.
+func inspectionReviewAfter(r account.PoolInspection, lifetime time.Duration) time.Duration {
+	window := lifetime / 4
+	switch r.Signal {
+	case account.InspectionDrop:
+		return min(window, continuationWindow)
+	case account.InspectionHigh:
+		return min(window, time.Hour)
+	case account.InspectionRepeatedHigh, account.InspectionLow:
+		return min(window, 2*time.Hour)
+	}
+	return window
+}
+
+func inspectionPassRank(r account.PoolInspection, reviewDue bool) int {
+	switch {
+	case reviewDue || r.Signal == account.InspectionLow || r.Signal == account.InspectionDrop:
+		return inspectionValid
+	case r.Signal == account.InspectionRepeatedHigh && r.Passes >= 2:
+		return inspectionConfirmed
+	case r.Passes >= 2:
+		return inspectionFreshExcellent
+	default:
+		return inspectionFresh
+	}
 }
 
 // Apply only to a newly built, unpublished snapshot. A pending business
@@ -179,26 +208,32 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 		case r.Failures > 0:
 			ranks[r.AccountID] = -1
 			status.Suspect++
-			if now.Before(r.LastProbe.Add(time.Duration(c.SuspectHours) * time.Hour)) {
+			wait := time.Duration(c.SuspectHours) * time.Hour
+			if r.Signal == account.InspectionDrop {
+				wait = min(wait, continuationWindow)
+			}
+			if now.Before(r.LastProbe.Add(wait)) {
 				continue
 			}
 		case r.Passes > 0 && !r.LastPass.IsZero() && now.Before(r.LastPass.Add(lifetime)):
-			ranks[r.AccountID] = inspectionValid
 			status.Healthy++
 			if r.Passes >= 2 {
 				status.Excellent++
 			}
-			if now.Before(r.LastPass.Add(lifetime / 4)) {
+			reviewDue := !now.Before(r.LastPass.Add(inspectionReviewAfter(r, lifetime)))
+			ranks[r.AccountID] = inspectionPassRank(r, reviewDue)
+			if ranks[r.AccountID] >= inspectionFresh {
 				status.Fresh++
-				ranks[r.AccountID] = inspectionFresh
-				if r.Passes >= 2 {
-					ranks[r.AccountID] = inspectionFreshExcellent
-				}
-			} else if free && r.LastProbe.Equal(r.LastPass) {
-				// One early sample per pass, even if the sample is inconclusive.
-				samples[i] = append(samples[i], r)
 			}
-			continue
+			// At most one early sample per pass. A drop enters the priority
+			// queue even if there is no sample slot in the next batch.
+			if !reviewDue || !free || !r.LastProbe.Equal(r.LastPass) {
+				continue
+			}
+			if r.Signal != account.InspectionDrop {
+				samples[i] = append(samples[i], r)
+				continue
+			}
 		default:
 			status.Unknown++
 			if now.Before(r.LastProbe.Add(continuationWindow)) {
@@ -211,10 +246,13 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 		queues[i] = append(queues[i], r)
 	}
 	// Interleave providers even when their IDs were imported in large blocks.
-	// Recheck due suspects, then unseen accounts, then oldest results.
+	// Recheck drops and due suspects, then unseen accounts and oldest results.
 	for _, q := range queues {
 		sort.Slice(q, func(i, j int) bool {
 			a, b := q[i], q[j]
+			if (a.Signal == account.InspectionDrop) != (b.Signal == account.InspectionDrop) {
+				return a.Signal == account.InspectionDrop
+			}
 			if (a.Failures > 0) != (b.Failures > 0) {
 				return a.Failures > 0
 			}
@@ -233,15 +271,20 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 			}
 		}
 	}
-	due = interleavePassSamples(due, samples, status.Used, c.IdleConcurrency)
+	due = interleavePassSamples(due, samples, status.Used, c.IdleConcurrency, now)
 	status.Due = len(due)
 	return due, ranks
 }
 
 // Reserve occasional positions in the existing budget, not a new worker.
 // Rotate the sample provider independently: the stride itself is even.
-func interleavePassSamples(due []account.PoolInspection, samples [2][]account.PoolInspection, used, capacity int) []account.PoolInspection {
+func interleavePassSamples(due []account.PoolInspection, samples [2][]account.PoolInspection, used, capacity int, now time.Time) []account.PoolInspection {
 	slot := inspectionSampleStride - 1 - used%inspectionSampleStride
+	// An idle queue cannot advance the stride. Allow one due sample
+	// when there is no regular work to displace.
+	if len(due) == 0 {
+		slot = 0
+	}
 	if slot >= capacity || slot > len(due) || len(samples[0])+len(samples[1]) == 0 {
 		return due
 	}
@@ -262,9 +305,23 @@ func interleavePassSamples(due []account.PoolInspection, samples [2][]account.Po
 		if len(samples[i]) == 0 {
 			break
 		}
+		// Reserve alternate pairs of sample slots for a first high that
+		// can still be corroborated. Keep oldest-first slots for every
+		// provider even with a steady backlog of high results.
+		q := samples[i]
+		pick := 0
+		if (used+slot)/inspectionSampleStride%4 < 2 {
+			for j, r := range q {
+				if r.Signal == account.InspectionHigh && r.Signal.CanConfirm(now.Sub(r.LastPass)) {
+					pick = j
+					break
+				}
+			}
+		}
 		due = append(due, account.PoolInspection{})
 		copy(due[slot+1:], due[slot:])
-		due[slot], samples[i] = samples[i][0], samples[i][1:]
+		due[slot] = q[pick]
+		samples[i] = append(q[:pick], q[pick+1:]...)
 	}
 	return due
 }

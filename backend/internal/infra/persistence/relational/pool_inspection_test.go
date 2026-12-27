@@ -66,6 +66,7 @@ func TestPoolInspectionRestartAndFencing(t *testing.T) {
 	finish(old, time.Time{}, false)
 	second := claim(console, old.LeaseUntil, true)
 	current.LastProbe, current.LastPass, current.Passes = old.LeaseUntil, old.LeaseUntil, 2
+	current.Signal = account.InspectionRepeatedHigh
 	pause := now.Add(time.Hour)
 	finish(current, pause, true)
 	finish(current, time.Time{}, false)
@@ -222,7 +223,7 @@ func TestPoolInspectionBackgroundPass(t *testing.T) {
 	console := newInspectionItem(t, r, account.ProviderConsole)
 	record := func(item account.PoolInspection, at time.Time) {
 		t.Helper()
-		if err := r.RecordPoolInspectionPass(ctx, item.AccountID, item.Provider, at); err != nil {
+		if err := r.RecordPoolInspectionPass(ctx, item.AccountID, item.Provider, at, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -281,7 +282,7 @@ func TestPoolInspectionRecoveryRestartsPassStreak(t *testing.T) {
 			now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 			record := func(at time.Time) {
 				t.Helper()
-				if err := r.RecordPoolInspectionPass(ctx, item.AccountID, provider, at); err != nil {
+				if err := r.RecordPoolInspectionPass(ctx, item.AccountID, provider, at, account.InspectionHigh); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -289,7 +290,8 @@ func TestPoolInspectionRecoveryRestartsPassStreak(t *testing.T) {
 				t.Helper()
 				rows, n, until, err := r.PoolInspections(ctx, now)
 				if err != nil || n != used || len(rows) != 1 || rows[0].Passes != passes ||
-					!until.Equal(pause) || rows[0].LeaseUntil.IsZero() == leased {
+					!until.Equal(pause) || rows[0].LeaseUntil.IsZero() == leased ||
+					passes == 0 && rows[0].Signal != "" || passes == 1 && rows[0].Signal != account.InspectionHigh {
 					t.Fatalf("rows=%+v used=%d pause=%s err=%v", rows, n, until, err)
 				}
 			}
@@ -346,5 +348,41 @@ func TestPoolInspectionRecoveryRestartsPassStreak(t *testing.T) {
 			record(pause.Add(2 * time.Second))
 			check(2, 1, false, pause)
 		})
+	}
+}
+
+func TestPoolInspectionSignalUpgrade(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "upgrade.db")
+	r := openInspectionRepository(t, path)
+	item := newInspectionItem(t, r, account.ProviderConsole)
+	now := time.Now().UTC()
+	if err := r.RecordPoolInspectionPass(ctx, item.AccountID, item.Provider, now, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.db.db.Exec("ALTER TABLE account_pool_inspections DROP COLUMN signal").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := r.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r = openInspectionRepository(t, path)
+	check := func(n int, want account.InspectionSignal) {
+		t.Helper()
+		rows, used, _, err := r.PoolInspections(ctx, now)
+		if err != nil || used != 0 || len(rows) != 1 || rows[0].Passes != n || rows[0].Signal != want {
+			t.Fatalf("passes=%d signal=%q rows=%v used=%d err=%v", n, want, rows, used, err)
+		}
+	}
+	check(1, "")
+	for i, want := range []account.InspectionSignal{account.InspectionHigh, account.InspectionRepeatedHigh, account.InspectionDrop, account.InspectionLow} {
+		measured := account.InspectionHigh
+		if i >= 2 {
+			measured = account.InspectionLow
+		}
+		if err := r.RecordPoolInspectionPass(ctx, item.AccountID, item.Provider, now.Add(time.Duration(i+1)*time.Minute), measured); err != nil {
+			t.Fatal(err)
+		}
+		check(i+2, want)
 	}
 }

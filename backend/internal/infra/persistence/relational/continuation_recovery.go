@@ -147,8 +147,8 @@ func (r *AccountRepository) changeContinuation(ctx context.Context, h account.Co
 		// reset pre-upgrade holds before their first recovery pass is recorded.
 		// Keep the daily debit, any earlier failures and the global pause.
 		return tx.Model(&poolInspectionModel{}).
-			Where("account_id = ? AND (passes > 0 OR lease_until <> 0)", h.AccountID).
-			Updates(map[string]any{"passes": 0, "lease_start": 0, "lease_until": 0}).Error
+			Where("account_id = ? AND (passes > 0 OR lease_until <> 0 OR signal <> '')", h.AccountID).
+			Updates(map[string]any{"passes": 0, "signal": "", "lease_start": 0, "lease_until": 0}).Error
 	})
 	if err != nil || !changed {
 		return false, err

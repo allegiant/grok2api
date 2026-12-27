@@ -81,6 +81,7 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 	}
 	body, want := inventoryProbeWithRows(rand.Uint64(), rows)
 	now := time.Now().UTC()
+	previousSignal := item.Signal
 	previousPasses, previousAge := item.Passes, int64(-1)
 	early := false
 	if previousPasses > 0 && !item.LastPass.IsZero() {
@@ -126,6 +127,7 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 		}
 		if sent {
 			s.logger.Info("pool_inspection_result", "account_id", t.id, "provider", t.provider, "long", long, "outcome", outcome,
+				"previous_signal", previousSignal, "signal", item.Signal,
 				"early", early, "previous_passes", previousPasses, "previous_pass_age_s", previousAge,
 				"current", changed, "passes", item.Passes, "failures", item.Failures, "paused", !pause.IsZero(),
 				"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
@@ -143,12 +145,51 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 	if ctx.Err() != nil {
 		outcome = probeInconclusive
 	}
+	applyInspectionResult(&item, long, outcome, usage.InputTokens)
+}
+
+// Calibrated only for inventoryProbeWithRows (48 or 650 rows per table).
+// Six past ticket answers can each contribute one extra token. A changed
+// template or tokenizer must be recalibrated. Never apply to client traffic.
+func inventorySignal(provider account.Provider, long bool, tokens int64) account.InspectionSignal {
+	var high int64
+	switch provider {
+	case account.ProviderBuild:
+		high = 4340
+	case account.ProviderConsole:
+		high = 4354
+	default:
+		return ""
+	}
+	if long {
+		tokens -= 28896 // 602 additional rows per warehouse
+	}
+	switch {
+	case tokens >= 3303 && tokens <= 3309:
+		return account.InspectionLow
+	case tokens >= high && tokens <= high+6:
+		return account.InspectionHigh
+	default:
+		return ""
+	}
+}
+
+// Only a graded result may change the signal. A detected drop can hasten
+// confirmation of a wrong answer, but never establishes a failure itself.
+func applyInspectionResult(item *account.PoolInspection, long bool, outcome probeOutcome, tokens int64) {
+	measured := inventorySignal(item.Provider, long, tokens)
+	next := item.Signal.Next(measured, item.LastProbe.Sub(item.LastPass))
 	switch outcome {
 	case probePassed:
-		item.LastPass = now
+		item.Signal = next
+		item.LastPass = item.LastProbe
 		item.Passes++
 		item.Failures = 0
 	case probeWrongTool:
+		item.Signal = ""
+		if next == account.InspectionDrop {
+			item.Signal = next
+		}
 		item.Passes = 0
 		item.Failures++
 	}

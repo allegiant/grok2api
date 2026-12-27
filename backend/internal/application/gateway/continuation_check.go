@@ -236,7 +236,7 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 	result, usage, attempts := s.verifyContinuation(ctx, j.target, j)
 	current := m.current(j, true)
 	if current && result == probePassed {
-		s.pool.recordPass(ctx, j.target)
+		s.pool.recordPass(ctx, j.target, usage)
 	}
 	s.logger.Info("continuation_check_result", "account_id", j.target.id, "provider", j.target.provider,
 		"signal", j.signal, "outcome", result, "attempts", attempts, "current", current, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)

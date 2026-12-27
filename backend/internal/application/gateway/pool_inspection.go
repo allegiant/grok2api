@@ -14,7 +14,7 @@ type poolInspectionStore interface {
 	PoolInspections(context.Context, time.Time) ([]account.PoolInspection, int, time.Time, error)
 	ClaimPoolInspection(context.Context, account.PoolInspection, time.Time, time.Time, int, int) (bool, error)
 	FinishPoolInspection(context.Context, account.PoolInspection, time.Time) (bool, error)
-	RecordPoolInspectionPass(context.Context, uint64, account.Provider, time.Time) error
+	RecordPoolInspectionPass(context.Context, uint64, account.Provider, time.Time, account.InspectionSignal) error
 	PendingContinuationRecoveries(context.Context, string, time.Time) (int, error)
 	ClaimSharedContinuationRecovery(context.Context, string, time.Time, time.Time, int) (account.ContinuationRecovery, bool, error)
 	PausePoolInspections(context.Context, time.Time) error
@@ -107,7 +107,7 @@ func (p *poolInspector) deferRoutine(id uint64, now time.Time) {
 	}
 }
 
-func (p *poolInspector) recordPass(ctx context.Context, t continuationTarget) {
+func (p *poolInspector) recordPass(ctx context.Context, t continuationTarget, usage Usage) {
 	if p == nil || p.store == nil {
 		return
 	}
@@ -117,7 +117,7 @@ func (p *poolInspector) recordPass(ctx context.Context, t continuationTarget) {
 	if enabled {
 		ctx, cancel := context.WithTimeout(ctx, finalizationTimeout)
 		defer cancel()
-		if err := p.store.RecordPoolInspectionPass(ctx, t.id, t.provider, time.Now().UTC()); err != nil {
+		if err := p.store.RecordPoolInspectionPass(ctx, t.id, t.provider, time.Now().UTC(), inventorySignal(t.provider, true, usage.InputTokens)); err != nil {
 			p.fail()
 		}
 	}
@@ -207,7 +207,8 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	m.mu.Unlock()
 	p.mu.Lock()
 	for _, r := range records {
-		if r.Failures > 0 {
+		// Live calls cannot confirm a metering change on the fixed probe.
+		if r.Failures > 0 || r.Signal != "" {
 			delete(p.recent, r.AccountID)
 		}
 	}
