@@ -27,13 +27,17 @@ type candidateScore struct {
 
 // candidatePlan 使用线性建堆保留完整路由优先级，并允许 claim 失败后按顺序取下一账号。
 type candidatePlan struct {
-	values []account.RoutingCandidate
-	scores []candidateScore
+	qualityFirst bool
+	values       []account.RoutingCandidate
+	scores       []candidateScore
 }
 
 func (p *candidatePlan) Len() int { return len(p.scores) }
 
 func (p *candidatePlan) Less(left, right int) bool {
+	if p.qualityFirst && p.scores[left].toolReliability != p.scores[right].toolReliability {
+		return p.scores[left].toolReliability > p.scores[right].toolReliability
+	}
 	return candidateScoreBetter(p.values, p.scores[left], p.scores[right])
 }
 

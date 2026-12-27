@@ -907,42 +907,19 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		route = orderedRoutes[0]
 	}
 	accountScope := input.ClientKey.AccountScope()
+	holdCfg := s.qualityRetryConfig()
+	qualityInput := inspectQualityRequest(input.Body, holdCfg.MinOutputTokens)
 	var preselectedSession *selectionSession
-	// Skip targets whose account pool is already known to be unavailable. This
-	// gives same-name targets failover before any physical upstream request while
-	// preserving pinned Responses and forced administrator probes.
+	var reserved *accountLease
+	// Pick the route before creating provider-specific audit, replay and billing state.
 	if routeErr == nil && ownership == nil && input.ForcedEgressNodeID == 0 {
-		for _, candidate := range orderedRoutes {
-			affinityKey := ""
-			if candidate.Provider == accountdomain.ProviderBuild {
-				identity := resolveBuildSessionIdentity(
-					input.ClientKey.ID,
-					candidate.Provider,
-					candidate.UpstreamModel,
-					input.PromptCacheKey,
-					input.PromptCacheSeed,
-					input.Body,
-				)
-				identity = ensureBuildComposerSessionIdentity(identity, input.ClientKey.ID, candidate.Provider, candidate.UpstreamModel, requestSessionScope)
-				affinityKey = identity.affinityKey
-			}
-			candidateSession, selectionErr := s.selector.beginSelectionSessionForKey(
-				ctx,
-				candidate.Provider,
-				candidate.ID,
-				candidate.UpstreamModel,
-				s.providers.QuotaMode(candidate.Provider, candidate.UpstreamModel),
-				affinityKey,
-				nil,
-				true,
-				accountScope,
-			)
-			if selectionErr != nil {
-				continue
-			}
-			route = candidate
-			preselectedSession = candidateSession
-			break
+		route, preselectedSession, reserved, err = s.preselectConversation(ctx, input, orderedRoutes, requestSessionScope, qualityInput, auditOperation)
+		if err != nil {
+			return nil, err
+		}
+		if reserved != nil {
+			// Validation or billing can still fail before the first attempt.
+			defer func() { reserved.Release() }()
 		}
 	}
 	publicModel := modeldomain.ExternalPublicID(route.Provider, route.PublicID)
@@ -952,6 +929,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		if err != nil {
 			return nil, err
 		}
+		qualityInput = inspectQualityRequest(input.Body, holdCfg.MinOutputTokens)
 	}
 	if routeErr != nil && !errors.Is(routeErr, clientkeyapp.ErrModelNotAllowed) {
 		return nil, routeErr
@@ -1038,9 +1016,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	// A lease recovery probe stays on exactly one account and one rendered proxy
 	// identity. Retrying the same pinned account would provide neither failover
 	// nor new evidence and can multiply a slow/failing probe.
-	holdCfg := s.qualityRetryConfig()
 	qualityHoldEnabled := shouldHoldQualityStream(input, ownership, route, operation, holdCfg)
-	qualityInput := inspectQualityRequest(input.Body, holdCfg.MinOutputTokens)
 	observeSummaries := s.continuationCheck != nil && operation == audit.OperationResponses && path == "/responses" &&
 		!qualityHoldEnabled && input.Streaming && !input.skipQualityHold && input.ForcedAccountID == 0 &&
 		input.ForcedEgressNodeID == 0 && !input.ThinkingRecovery && !qualityInput.hosted && route.UpstreamModel == thinkingRecoveryModel
@@ -1427,7 +1403,10 @@ attemptLoop:
 			if selection == nil {
 				selection, err = s.selector.beginSelectionSessionForKey(ctx, route.Provider, route.ID, route.UpstreamModel, quotaMode, affinityKey, excluded, !quotaProbeAttempted, accountScope)
 			}
-			if err == nil {
+			if reserved != nil {
+				lease, err = selection.completeNormalLease(ctx, reserved, *reserved.routingCandidate, excluded)
+				reserved = nil
+			} else if err == nil {
 				selectionCtx := ctx
 				if qualityInput.afterToolResult && !qualityInput.hosted && route.UpstreamModel == thinkingRecoveryModel {
 					selectionCtx = s.pool.rankTools(ctx)
