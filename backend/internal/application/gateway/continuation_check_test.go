@@ -24,6 +24,25 @@ func continuationSSE(id, output string, n int) string {
 const continuationCall = `{"type":"function_call","name":"lookup","call_id":"c","arguments":"{}"}`
 const continuationText = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}`
 
+func TestInventoryRequiresExactFields(t *testing.T) {
+	if a, ok := parseInventoryAnswer(` { "units": 550, "batch": 20, "row": 7 } `); !ok || a != (inventoryAnswer{20, 7, 550}) {
+		t.Fatalf("valid arguments rejected: %+v", a)
+	}
+	for _, s := range []string{
+		`{"row":7,"units":550,"batch":20,"other":1}`,
+		`{"row":7,"units":550,"Batch":20}`,
+		`{"batch":19,"row":7,"units":550,"batch":20}`,
+		`{"row":7,"units":550,"batch":"20"}`,
+		`{"row":7,"units":550,"batch":null}`,
+		`{"row":7,"units":550,"batch":20}` + `{}`,
+		`{"row":7,"units":550}`,
+	} {
+		if _, ok := parseInventoryAnswer(s); ok {
+			t.Fatalf("invalid arguments accepted: %s", s)
+		}
+	}
+}
+
 func TestContinuationInventoryCheck(t *testing.T) {
 	raw, want := inventoryProbe(601243)
 	var req struct {

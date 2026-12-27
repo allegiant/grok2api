@@ -680,12 +680,15 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		Item      qualityResponsesOutputItem `json:"item"`
 		Usage     *qualityResponsesUsage     `json:"usage"`
 		Response  *struct {
-			ID     string                       `json:"id"`
-			Model  string                       `json:"model"`
-			Status string                       `json:"status"`
-			Error  json.RawMessage              `json:"error"`
-			Output []qualityResponsesOutputItem `json:"output"`
-			Usage  *qualityResponsesUsage       `json:"usage"`
+			ID                string                       `json:"id"`
+			Model             string                       `json:"model"`
+			Status            string                       `json:"status"`
+			Error             json.RawMessage              `json:"error"`
+			Output            []qualityResponsesOutputItem `json:"output"`
+			Usage             *qualityResponsesUsage       `json:"usage"`
+			IncompleteDetails struct {
+				Reason string `json:"reason"`
+			} `json:"incomplete_details"`
 		} `json:"response"`
 	}
 	if json.Unmarshal(payload, &event) != nil {
@@ -705,6 +708,14 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		if event.Type == "response.incomplete" && event.Response != nil && event.Response.Status == "incomplete" &&
 			(len(event.Response.Error) == 0 || string(event.Response.Error) == "null") {
 			sample.incomplete = true
+			if sample.buildRequired && event.Response.IncompleteDetails.Reason == "max_output_tokens" &&
+				event.Response.Model == thinkingRecoveryModel && event.Response.ID != "" {
+				u := event.Response.Usage
+				if event.Usage != nil {
+					u = event.Usage
+				}
+				sample.outputLimit = u != nil && u.InputTokens > 0 && u.OutputTokens > 0
+			}
 		}
 		if event.Type == "response.completed" && event.Response != nil &&
 			event.Response.Status == "completed" && (len(event.Response.Error) == 0 || string(event.Response.Error) == "null") {

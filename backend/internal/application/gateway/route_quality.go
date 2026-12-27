@@ -166,7 +166,7 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 			return fallback.route, fallback.session, nil, nil
 		}
 		session := best.session
-		if len(session.probeCandidates) > 0 && !session.preferInspectedPool(ctx, nil) {
+		if !best.freshConsole() && len(session.probeCandidates) > 0 && !session.preferInspectedPool(ctx, nil) {
 			return best.route, session, nil, nil
 		}
 		candidate, _ := session.normalPlan.Next()
@@ -188,6 +188,13 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 	}
 }
 
+// Only a recent verified Console pass wins across grades. Pending reviews,
+// old or low-band passes and failed checks get no cross-grade preference.
+func (choice *conversationChoice) freshConsole() bool {
+	return choice.route.Provider == account.ProviderConsole &&
+		choice.session.normalPlan.scores[0].toolReliability >= inspectionFresh
+}
+
 // Preserve rendezvous order between equal targets of the same provider.
 func bestConversationChoice(choices []conversationChoice) *conversationChoice {
 	var best *conversationChoice
@@ -199,6 +206,12 @@ func bestConversationChoice(choices []conversationChoice) *conversationChoice {
 			continue
 		}
 		score := plan.scores[0].toolReliability
+		if best != nil && choice.freshConsole() != best.freshConsole() {
+			if choice.freshConsole() {
+				best, rank = choice, score
+			}
+			continue
+		}
 		if best == nil || score > rank || (score == rank && choice.route.Provider == account.ProviderConsole && best.route.Provider != account.ProviderConsole) {
 			best, rank = choice, score
 		}

@@ -20,6 +20,7 @@ const continuationWindow = 15 * time.Minute
 type continuationSample struct {
 	invalid, tool, incomplete, eligible, firstTurn bool
 	metered, streamedSummary                       bool
+	buildRequired, requiredOnly, outputLimit       bool
 	textRunes                                      int
 	finalInputTokens                               int64
 }
@@ -31,6 +32,7 @@ const (
 	withoutSummary         continuationSignal = "no_summary"
 	zeroTool               continuationSignal = "zero_reasoning_tool"
 	missingFunction        continuationSignal = "missing_required_function"
+	cappedFunction         continuationSignal = "required_function_output_limit"
 	textWithoutSummary     continuationSignal = "text_no_summary"
 	textWithSummary        continuationSignal = "text_summary"
 	repeatedMissingSummary continuationSignal = "repeated_missing_summary"
@@ -86,6 +88,22 @@ func continuationAccount(c account.Credential) bool {
 	return false
 }
 
+// An incomplete answer cannot be graded. Only recheck when Build spent
+// substantial output on text despite an explicit client function choice.
+// Never count partial arguments, refusals or transport errors as tool misses.
+func (s *Service) observeCappedFunction(t *qualityTail, c account.Credential, route uint64, quota string, scope clientkey.AccountScope) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st := t.state
+	if c.Provider != account.ProviderBuild || !st.continuation.outputLimit || st.continuation.invalid ||
+		st.completed || !st.terminal || st.responseID == "" || len(st.responseID) > 256 ||
+		!st.hasVisibleText || max(st.visibleRunes, st.aggregateRunes) < 256 ||
+		st.toolCall || st.clientToolOutput || st.nonTextOutput {
+		return
+	}
+	s.noteContinuation(continuationTarget{c.Provider, c.ID, route, quota, scope}, st.responseID, cappedFunction)
+}
+
 func (s *Service) observeContinuation(t *qualityTail, c account.Credential, route uint64, quota string, scope clientkey.AccountScope) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -95,10 +113,12 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 	}
 	signal := withoutSummary
 	switch {
-	case st.continuation.eligible && st.awaitToolChoice && st.completedTextOnly &&
+	case (st.continuation.eligible || st.continuation.buildRequired) && st.awaitToolChoice && st.completedTextOnly &&
 		!st.toolCall && !st.clientToolOutput && !st.nonTextOutput:
 		// An explicit function requirement is independent of reasoning evidence.
 		signal = missingFunction
+	case st.continuation.requiredOnly:
+		return
 	case st.continuation.streamedSummary && st.continuation.firstTurn:
 		signal = textWithSummary
 	case !st.awaitToolChoice && st.continuation.textRunes >= 256 && !st.nonTextOutput &&
@@ -120,11 +140,15 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 	if signal == withSummary && st.continuation.eligible && st.continuation.tool {
 		s.pool.deferRoutine(c.ID, time.Now())
 	}
-	if s.continuationCheck.observe(time.Now(), target, st.responseID, signal) {
+	s.noteContinuation(target, st.responseID, signal)
+}
+
+func (s *Service) noteContinuation(target continuationTarget, responseID string, signal continuationSignal) {
+	if s.continuationCheck.observe(time.Now(), target, responseID, signal) {
 		if signal == textWithoutSummary || signal == withoutSummary {
 			signal = repeatedMissingSummary
 		}
-		s.logger.Info("continuation_check_queued", "account_id", c.ID, "provider", c.Provider, "signal", signal)
+		s.logger.Info("continuation_check_queued", "account_id", target.id, "provider", target.provider, "signal", signal)
 	}
 }
 
@@ -152,7 +176,7 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 		return false
 	}
 	repeat := !h.last.IsZero() && now.Sub(h.last) <= continuationWindow
-	strong := signal == missingFunction || signal == zeroTool && (t.provider == account.ProviderConsole || repeat)
+	strong := signal == missingFunction || signal == cappedFunction || signal == zeroTool && (t.provider == account.ProviderConsole || repeat)
 	if now.Before(h.retryAt) {
 		// Upgrade a waiting job in place without consuming a second probe.
 		if j := h.pending; strong && j != nil && !j.started && j.signal == repeatedMissingSummary {
@@ -395,8 +419,11 @@ func gradeInventory(items []qualityResponsesOutputItem, want map[string]inventor
 			names[v.Name] = true
 			ids[v.CallID] = true
 			var args string
-			var got inventoryAnswer
-			if json.Unmarshal(*v.Arguments, &args) != nil || json.Unmarshal([]byte(args), &got) != nil || got.Batch != w.Batch || got.Row != w.Row || got.Units <= 0 {
+			if json.Unmarshal(*v.Arguments, &args) != nil {
+				return probeInconclusive
+			}
+			got, valid := parseInventoryAnswer(args)
+			if !valid || got.Batch != w.Batch || got.Row != w.Row {
 				return probeInconclusive
 			}
 			if got == w {

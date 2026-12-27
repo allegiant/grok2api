@@ -129,7 +129,7 @@ func TestContinuationRequiredText(t *testing.T) {
 		{"undeclared", `{"type":"function","name":"other"}`, data, false},
 		{"auto", `"auto"`, data, false},
 		{"none", `"none"`, data, false},
-		{"short", `"required"`, strings.Replace(data, "32200", "24999", 1), false},
+		{"short", `"required"`, strings.Replace(data, "32200", "512", 1), true},
 		{"refusal", `"required"`, strings.Replace(data, "output_text", "refusal", 1), false},
 		{"mixed", `"required"`, continuationSSE("test", output+","+continuationCall, 0), false},
 		{"zero successful first tool", `"required"`, continuationSSE("test", continuationCall, 0), false},
@@ -164,5 +164,62 @@ func TestContinuationRequiredText(t *testing.T) {
 	s.observeContinuation(&qualityTail{state: st}, account.Credential{ID: 2, Provider: account.ProviderConsole}, 0, "", clientkey.AccountScope{})
 	if len(s.continuationCheck.queue) != 1 {
 		t.Fatal("missing Console text diagnostic")
+	}
+}
+
+func TestBuildRequiredToolReviewAtLimit(t *testing.T) {
+	const streamError = "upstream_stream_error"
+	text := strings.Replace(continuationText, "done", strings.Repeat("a", 256), 1)
+	complete := strings.Replace(continuationSSE("test", text, 123), "32200", "1024", 1)
+	limited := strings.Replace(strings.ReplaceAll(complete, "completed", "incomplete"), `"status":"incomplete"`, `"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}`, 1)
+	partial := "data: " + `{"type":"response.function_call_arguments.delta","delta":"{"}` + "\n\n" + limited
+	for _, tc := range []struct {
+		name, choice, data, code string
+		want                     continuationSignal
+	}{
+		{"short prompt no summary", "required", complete, "", missingFunction},
+		{"limit", "required", limited, streamError, cappedFunction},
+		{"incomplete message", "required", strings.Replace(limited, `"role":"assistant"`, `"role":"assistant","status":"incomplete"`, 1), streamError, cappedFunction},
+		{"auto", "auto", limited, streamError, ""},
+		{"no text", "required", strings.Replace(limited, text, `{"type":"reasoning"}`, 1), streamError, ""},
+		{"small cap", "required", strings.Replace(limited, text, continuationText, 1), streamError, ""},
+		{"no billing", "required", strings.Replace(limited, "1024", "0", 1), streamError, ""},
+		{"filter", "required", strings.Replace(limited, "max_output_tokens", "content_filter", 1), streamError, ""},
+		{"refusal", "required", strings.Replace(limited, `"type":"output_text"`, `"type":"refusal"`, 1), streamError, ""},
+		{"partial arguments", "required", partial, streamError, ""},
+		{"bad json", "required", "data: invalid\n\n" + limited, streamError, ""},
+		{"cancelled", "required", limited, "request_canceled", ""},
+		{"failed", "required", strings.ReplaceAll(limited, "incomplete", "failed"), streamError, ""},
+		{"duplicate", "required", limited + limited, streamError, ""},
+		{"timeout", "required", limited, "upstream_stream_idle_timeout", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQualityAttemptFixture(t, scriptedBuildResponse{status: 200, body: tc.data})
+			s := f.service
+			s.ConfigureContinuationCheck("cooldown")
+			body := `{"model":"grok-4.7","stream":true,"tools":[{"type":"function","name":"lookup"}],"input":"Call lookup","tool_choice":"` + tc.choice + `"}`
+			res, err := s.CreateResponse(t.Context(), Input{RequestID: "test", ClientKey: f.key, PublicModel: thinkingRecoveryModel, Streaming: true, Body: []byte(body)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(res.Body)
+			res.Finalize(Usage{Reported: true, InputTokens: 1024, OutputTokens: 350}, "test", tc.code)
+			res.Body.Close()
+			if err != nil || string(data) != tc.data || len(f.adapter.Attempts()) != 1 {
+				t.Fatal("changed stream or performed inline retry")
+			}
+			var got continuationSignal
+			select {
+			case j := <-s.continuationCheck.queue:
+				got = j.signal
+				if j.target.id != f.adapter.Attempts()[0] {
+					t.Fatal("queued wrong account")
+				}
+			default:
+			}
+			if got != tc.want {
+				t.Fatalf("review %q want %q", got, tc.want)
+			}
+		})
 	}
 }

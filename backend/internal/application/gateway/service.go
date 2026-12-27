@@ -1149,12 +1149,15 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		accountID := credential.ID
 		body := &finalizingBody{ReadCloser: response.Body}
 		var monitor *qualityTail
-		if observeSummaries && (qualityInput.checkSummary || normalizedMetadata.DefaultedReasoningSummary) &&
+		checkSummary := qualityInput.checkSummary || normalizedMetadata.DefaultedReasoningSummary
+		buildRequired := credential.Provider == accountdomain.ProviderBuild && qualityInput.explicitFunction
+		if observeSummaries && (checkSummary || buildRequired) &&
 			continuationAccount(credential) &&
 			response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
 			monitor = &qualityTail{ReadCloser: response.Body, state: &qualityScanState{
 				protocol: qualityProtocolResponses, awaitToolChoice: qualityInput.requireFunction,
-				continuation: &continuationSample{firstTurn: !qualityInput.afterToolResult},
+				continuation: &continuationSample{firstTurn: !qualityInput.afterToolResult,
+					buildRequired: buildRequired, requiredOnly: !checkSummary},
 			}}
 			body.ReadCloser = monitor
 		}
@@ -1205,8 +1208,14 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					s.scheduleQualityVerification(ctx, input.RequestID, credential, observation)
 				}
 				lease.Release()
-				if monitor != nil && successful {
-					s.observeContinuation(monitor, credential, route.ID, quotaMode, accountScope)
+				if monitor != nil {
+					if successful {
+						s.observeContinuation(monitor, credential, route.ID, quotaMode, accountScope)
+					} else if buildRequired && errorCode == "upstream_stream_error" {
+						// Only an explicit, metered output limit can trigger a
+						// review on the failed stream path.
+						s.observeCappedFunction(monitor, credential, route.ID, quotaMode, accountScope)
+					}
 				}
 				now := time.Now().UTC()
 				record := auditBase
@@ -1410,7 +1419,10 @@ attemptLoop:
 				reserved = nil
 			} else if err == nil {
 				selectionCtx := ctx
-				if qualityInput.afterToolResult && !qualityInput.hosted && route.UpstreamModel == thinkingRecoveryModel {
+				rankNew := (route.Provider == accountdomain.ProviderConsole ||
+					route.Provider == accountdomain.ProviderBuild && qualityInput.declaresFunction) &&
+					!qualityInput.store && ownership == nil && !input.ThinkingRecovery && operation != audit.OperationCompaction
+				if (qualityInput.afterToolResult || rankNew) && !qualityInput.hosted && route.UpstreamModel == thinkingRecoveryModel {
 					selectionCtx = s.pool.rankTools(ctx)
 				}
 				lease, err = selection.Acquire(selectionCtx, excluded, !quotaProbeAttempted)

@@ -476,19 +476,21 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 }
 
 type qualityRequest struct {
-	standalone      bool
-	store           bool
-	checkSummary    bool
-	defaultSummary  bool
-	requireFunction bool
-	hosted          bool
-	toolRetryChoice string
-	revision        *toolRevision
-	localShell      bool
-	hostedShell     bool
-	hasToolResult   bool
-	afterToolResult bool
-	previousReply   string
+	standalone       bool
+	store            bool
+	checkSummary     bool
+	defaultSummary   bool
+	requireFunction  bool
+	declaresFunction bool
+	explicitFunction bool
+	hosted           bool
+	toolRetryChoice  string
+	revision         *toolRevision
+	localShell       bool
+	hostedShell      bool
+	hasToolResult    bool
+	afterToolResult  bool
+	previousReply    string
 }
 
 func (tools qualityRequest) canReplay(ownership *inferencedomain.ResponseOwnership) bool {
@@ -513,6 +515,9 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 		}
 	}
 	request.observeTools(payload["tools"])
+	if payload["tool_choice"] == "none" {
+		request.declaresFunction = false
+	}
 	if reasoning, ok := payload["reasoning"].(map[string]any); ok {
 		if reasoning["effort"] == "xhigh" || reasoning["effort"] == "high" {
 			summary, explicit := reasoning["summary"]
@@ -526,7 +531,8 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	items, _ := payload["input"].([]any)
 	if !request.hosted {
 		request.toolRetryChoice = requestedToolRetryChoice(payload, items)
-		request.requireFunction = request.toolRetryChoice == "required" || requiresDeclaredFunction(payload)
+		request.explicitFunction = requiresDeclaredFunction(payload)
+		request.requireFunction = request.toolRetryChoice == "required" || request.explicitFunction
 	}
 	request.previousReply = previousShortReply(items, minOutput)
 	// Responses Tool Search can load declarations later in the request. Only
@@ -643,7 +649,9 @@ func (tools *qualityRequest) observeTools(value any) {
 		}
 		kind := jsonNodeString(tool["type"])
 		switch kind {
-		case "", "function", "custom", "local_shell", "apply_patch", "tool_search":
+		case "function":
+			tools.declaresFunction = true
+		case "", "custom", "local_shell", "apply_patch", "tool_search":
 			// These declarations only ask the model to return a call. Execution
 			// happens in the client after the held response is committed.
 			continue

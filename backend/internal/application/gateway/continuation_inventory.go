@@ -13,6 +13,28 @@ type inventoryAnswer struct {
 	Units int `json:"units"`
 }
 
+// The probe declares three exact, unique integer fields. Decoding straight
+// into a struct accepts extra fields, case variants and duplicate keys.
+func parseInventoryAnswer(raw string) (inventoryAnswer, bool) {
+	var a inventoryAnswer
+	d := json.NewDecoder(strings.NewReader(raw))
+	first, err := d.Token()
+	if err != nil || first != json.Delim('{') {
+		return a, false
+	}
+	fields := map[string]*int{"batch": &a.Batch, "row": &a.Row, "units": &a.Units}
+	for d.More() {
+		key, err := d.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || fields[name] == nil || d.Decode(fields[name]) != nil || *fields[name] <= 0 {
+			return a, false
+		}
+		delete(fields, name)
+	}
+	last, err := d.Token()
+	return a, err == nil && last == json.Delim('}') && len(fields) == 0 && strings.TrimSpace(raw[d.InputOffset():]) == ""
+}
+
 // Only our generated task prohibits replaying a completed batch. Require the
 // same three tools and all nine values from one historical batch. A wrong
 // batch number alone, a partial match or an invalid call remains inconclusive.

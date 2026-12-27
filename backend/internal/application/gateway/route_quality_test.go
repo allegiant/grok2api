@@ -66,6 +66,12 @@ func TestConversationQualityRouting(t *testing.T) {
 	run("followup", "grok-4.7", followup, c.ID)
 	s.pool.ranks = inspectionRanks{b1: inspectionValid, b2: inspectionFreshExcellent, c.ID: inspectionFresh}
 	run("tie", "grok-4.7", followup, c.ID)
+	run("new-console", "grok-4.7", plain, c.ID)
+	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionConfirmed, c.ID: inspectionFresh}
+	run("confirmed-vs-console", "grok-4.7", plain, c.ID)
+	// Explicit Build uses the configured account priority before quality.
+	run("client-tool", "Build/grok-4.7", `{"input":"call lookup","tools":[{"type":"function","name":"lookup"}]}`, b1)
+	s.pool.ranks = inspectionRanks{b1: inspectionValid, b2: inspectionFreshExcellent, c.ID: inspectionValid}
 	run("higher-build", "grok-4.7", plain, b2)
 	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionValid, c.ID: inspectionFreshExcellent}
 	run("higher-build", "grok-4.7", followup, b2)
@@ -79,6 +85,8 @@ func TestConversationQualityRouting(t *testing.T) {
 	run("", "grok-4.7", first, c.ID)
 	run("", "grok-4.7", history, c.ID)
 	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionFreshExcellent, c.ID: inspectionFresh}
+	run("", "grok-4.7", first, c.ID)
+	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionFreshExcellent}
 	run("", "grok-4.7", first, b2)
 	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionValid, c.ID: inspectionFreshExcellent}
 	run("", "grok-4.7", history, b2)
@@ -113,6 +121,35 @@ func TestConversationQualityRouting(t *testing.T) {
 	s.selector.MarkFailure(ctx, c, 503, time.Hour)
 	run("cooling", "grok-4.7", plain, b1)
 	run("tie", "grok-4.7", followup, b1)
+}
+
+func TestExplicitBuildFirstToolRanksEqualPriority(t *testing.T) {
+	ctx := t.Context()
+	ok := scriptedBuildResponse{status: 200, body: `{"id":"ok"}`}
+	f := newQualityAttemptFixture(t, ok, ok)
+	s := f.service
+	second := f.credentials[1]
+	second.Priority = f.credentials[0].Priority
+	if _, err := f.accounts.Update(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	s.ConfigureContinuationCheck("cooldown")
+	cfg := config.DefaultPoolInspectionConfig()
+	cfg.Enabled = true
+	s.ConfigurePoolInspection(cfg, func() int { return 0 })
+	now := time.Now().UTC()
+	s.pool.status.UpdatedAt = &now
+	s.pool.ranks = inspectionRanks{f.credentials[0].ID: -1, second.ID: inspectionFresh}
+	res, err := s.CreateResponse(ctx, Input{ClientKey: f.key, PublicModel: "Build/grok-4.7", Body: []byte(`{"input":"call lookup","tools":[{"type":"function","name":"lookup"}]}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(res.Body)
+	res.Finalize(Usage{}, "", "")
+	res.Body.Close()
+	if got := f.adapter.Attempts(); len(got) != 1 || got[0] != second.ID {
+		t.Fatalf("wanted verified account %d, got %v", second.ID, got)
+	}
 }
 
 func TestStandaloneUserPrompt(t *testing.T) {
