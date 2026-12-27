@@ -13,6 +13,41 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/domain/model"
 )
 
+// A content hash can match two independent first turns. Be conservative
+// about unknown history items, including tool results and reasoning replay.
+func standaloneUserPrompt(payload map[string]any) bool {
+	raw := payload["input"]
+	if messages, ok := payload["messages"]; ok {
+		if raw != nil {
+			return false
+		}
+		raw = messages
+	}
+	if text, ok := raw.(string); ok {
+		return strings.TrimSpace(text) != ""
+	}
+	items, _ := raw.([]any)
+	seen := false
+	for _, item := range items {
+		msg, _ := item.(map[string]any)
+		if kind := jsonNodeString(msg["type"]); kind != "" && kind != "message" {
+			return false
+		}
+		switch jsonNodeString(msg["role"]) {
+		case "system", "developer":
+			continue
+		case "user":
+			if seen {
+				return false
+			}
+			seen = true
+		default:
+			return false
+		}
+	}
+	return seen
+}
+
 // Only compare interchangeable targets covered by the same inspection task.
 // Explicit, stateful and provider-hosted requests retain the usual route order.
 func comparableRoutes(input Input, routes []model.Route, request qualityRequest, operation audit.Operation) bool {
@@ -52,10 +87,11 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 	var choices []conversationChoice
 	for _, route := range routes {
 		affinityKey := ""
+		var soft bool
 		if route.Provider == account.ProviderBuild {
 			identity := resolveBuildSessionIdentity(input.ClientKey.ID, route.Provider, route.UpstreamModel, input.PromptCacheKey, input.PromptCacheSeed, input.Body)
 			identity = ensureBuildComposerSessionIdentity(identity, input.ClientKey.ID, route.Provider, route.UpstreamModel, scope)
-			affinityKey = identity.affinityKey
+			affinityKey, soft = identity.affinityKey, identity.soft
 		}
 		session, err := s.selector.beginSelectionSessionForKey(ctx, route.Provider, route.ID, route.UpstreamModel,
 			s.providers.QuotaMode(route.Provider, route.UpstreamModel), affinityKey, nil, true, input.ClientKey.AccountScope())
@@ -72,7 +108,12 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 		if len(session.normalCandidates) == 0 {
 			continue
 		}
-		if session.stickyKey != "" && s.selector.sticky != nil {
+		if soft && request.standalone {
+			// Do not let an earlier identical first prompt override a fresh
+			// selection, either here or during the later atomic Bind.
+			session.renewSoftBinding = true
+			session.stickyTried = true
+		} else if session.stickyKey != "" && s.selector.sticky != nil {
 			id, ok, err := s.selector.sticky.Get(ctx, session.stickyKey, time.Now().UTC())
 			if err != nil {
 				return model.Route{}, nil, nil, fmt.Errorf("读取会话粘滞状态: %w", err)

@@ -476,6 +476,7 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 }
 
 type qualityRequest struct {
+	standalone      bool
 	store           bool
 	checkSummary    bool
 	defaultSummary  bool
@@ -501,6 +502,7 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 		return request
 	}
 	request.store, _ = payload["store"].(bool)
+	request.standalone = standaloneUserPrompt(payload)
 	if raw, exists := payload["web_search_options"]; exists && raw != nil {
 		request.hosted = true
 	}

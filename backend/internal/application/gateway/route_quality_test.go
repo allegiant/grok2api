@@ -50,7 +50,7 @@ func TestConversationQualityRouting(t *testing.T) {
 	run := func(key, model, body string, want uint64) {
 		t.Helper()
 		n := len(f.adapter.Attempts())
-		result, err := s.CreateResponse(ctx, Input{ClientKey: f.key, PublicModel: model, RequestID: key, PromptCacheSeed: key, Body: []byte(body)})
+		result, err := s.CreateResponse(ctx, Input{ClientKey: f.key, PublicModel: model, RequestID: "test-" + key, PromptCacheSeed: key, Body: []byte(body)})
 		if err != nil {
 			t.Fatalf("%s: %v", key, err)
 		}
@@ -70,6 +70,18 @@ func TestConversationQualityRouting(t *testing.T) {
 	run("higher-build", "grok-4.7", followup, b2)
 	run("fresh", "grok-4.7", plain, c.ID)
 	run("explicit", "Build/grok-4.7", plain, b1)
+	// A repeated standalone prompt may match an old first-message hash.
+	// A real conversation (even with no client key for the session) keeps affinity.
+	const first = `{"model":"grok-4.7","store":false,"instructions":"draw","input":[{"role":"user","type":"message","content":"pelican"}],"tools":[{"type":"function","name":"write"}]}`
+	const history = `{"model":"grok-4.7","instructions":"draw","input":[{"role":"user","content":"pelican"},{"role":"assistant","content":"one"},{"role":"user","content":"revise"}]}`
+	run("", "Build/grok-4.7", first, b1)
+	run("", "grok-4.7", first, c.ID)
+	run("", "grok-4.7", history, b1)
+	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionFreshExcellent, c.ID: inspectionFresh}
+	run("", "grok-4.7", first, b2)
+	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionValid, c.ID: inspectionFreshExcellent}
+	run("", "grok-4.7", history, b2)
+	run("explicit", "grok-4.7", plain, b1)
 	run("stored", "grok-4.7", `{"model":"grok-4.7","store":true,"input":"hi"}`, b1)
 	run("hosted", "grok-4.7", `{"model":"grok-4.7","tools":[{"type":"web_search"}],"input":"hi"}`, b1)
 	run("other-model", "grok-4.6", `{"model":"grok-4.6","input":"hi"}`, b1)
@@ -97,4 +109,23 @@ func TestConversationQualityRouting(t *testing.T) {
 	s.pool.ranks = inspectionRanks{b1: inspectionFresh, c.ID: inspectionFreshExcellent}
 	s.selector.MarkFailure(ctx, c, 503, time.Hour)
 	run("cooling", "grok-4.7", plain, b1)
+}
+
+func TestStandaloneUserPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{`{"input":"draw"}`, true},
+		{`{"messages":[{"role":"system","content":"art"},{"role":"user","content":"draw"}]}`, true},
+		{`{"input":[{"role":"user","content":"draw"},{"type":"function_call_output","output":"ok"}]}`, false},
+		{`{"input":[{"type":"reasoning"},{"role":"user","content":"draw"}]}`, false},
+		{`{"messages":[{"role":"user"},{"role":"assistant"},{"role":"user"}]}`, false},
+		{`{"input":[{"role":"user"},{"role":"user"}]}`, false},
+		{`{"input":[{"role":"user"},{"type":"unknown"}]}`, false},
+	} {
+		if got := inspectQualityRequest([]byte(tc.body), 0).standalone; got != tc.want {
+			t.Errorf("standalone = %v for %s, want %v", got, tc.body, tc.want)
+		}
+	}
 }

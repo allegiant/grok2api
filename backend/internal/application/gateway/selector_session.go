@@ -28,6 +28,7 @@ type selectionSession struct {
 	retryAccountID   uint64
 	stickyTried      bool
 	deferStickyBind  bool
+	renewSoftBinding bool
 	staleCandidates  map[uint64]bool
 	materialFailures credentialMaterialFailureTracker
 }
@@ -368,7 +369,12 @@ func (session *selectionSession) completeNormalLease(ctx context.Context, lease 
 		lease.QuotaMode = effectiveQuotaMode(candidate, session.quotaMode)
 		return lease, nil
 	}
-	if session.stickyKey != "" && session.selector.sticky != nil {
+	if session.renewSoftBinding {
+		if err := session.bindDeliveredAccount(ctx, candidate.Credential.ID); err != nil {
+			lease.Release()
+			return nil, fmt.Errorf("更新首轮账号绑定: %w", err)
+		}
+	} else if session.stickyKey != "" && session.selector.sticky != nil {
 		stickyTTL, _, _, _ := session.selector.routingConfig()
 		now := time.Now().UTC()
 		boundID, err := session.selector.sticky.Bind(ctx, session.stickyKey, candidate.Credential.ID, now, now.Add(stickyTTL))
