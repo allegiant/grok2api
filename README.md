@@ -254,6 +254,8 @@ The scheduler checks eligible Build and Console accounts for `grok-4.7` using ge
 
 One pass remains valid for 24 hours by default and consecutive passes for 48 hours. A hold resets the streak. In cooldown mode, recent results break ties for unbound tool continuations during the first quarter of the configured interval (6 or 12 hours by default). Older valid passes still rank above unknown accounts. A pending traffic-triggered review suspends the bonus at the next scan. Every eighth inspection slot can sample an older pass once, alternating providers within the existing daily budget.
 
+When the normal candidate pool includes a healthy account and only free-quota probes are due, ranked tool continuations try the normal pool first. Free-quota probes remain available if the normal pool has no capacity. Other requests and paid quota checks retain their existing order.
+
 The default scheduler samples every 15 seconds. At 0, 1–3, 4–9 and 10+ active client requests it allows up to 5, 3, 1 and 0 concurrent probes respectively. It checks more frequently below 10% healthy coverage, halves concurrency at the 30% reserve target and caps it at one at 50% or a higher configured target.
 
 Active probes consume upstream quota. Instances share a default budget of 1,200 calls per UTC day and pause for at least 15 minutes on 402 or 429, respecting longer Retry-After values. Request-triggered checks and cooldown recovery have independent schedules. Administrators can read the latest snapshot at `GET /api/admin/v1/settings/pool-inspection`.

@@ -162,13 +162,41 @@ func (session *selectionSession) Acquire(ctx context.Context, excluded map[uint6
 			}
 		}
 	}
-	if allowQuotaProbe {
+	probeFallback := allowQuotaProbe && session.preferInspectedPool(ctx, excluded)
+	if allowQuotaProbe && !probeFallback {
 		lease, err := session.acquireQuotaProbe(ctx, excluded)
 		if err != nil || lease != nil {
 			return lease, err
 		}
 	}
-	return session.acquireNormal(ctx, excluded)
+	return session.acquireNormal(ctx, excluded, probeFallback)
+}
+
+// A due free-quota probe uses the real request. On ranked continuations,
+// give a pool with a verified candidate the first chance to serve it.
+// Paid quota checks take a separate path and keep their existing precedence.
+func (session *selectionSession) preferInspectedPool(ctx context.Context, excluded map[uint64]bool) bool {
+	if len(session.probeCandidates) == 0 {
+		return false
+	}
+	ranks, _ := ctx.Value(inspectionRanksKey{}).(inspectionRanks)
+	if len(ranks) == 0 {
+		return false
+	}
+	for _, idx := range session.probeCandidates {
+		v := session.values[idx]
+		if !session.candidateExcluded(excluded, v.Credential.ID) &&
+			(v.QuotaRecovery == nil || v.QuotaRecovery.Kind != account.QuotaRecoveryKindFree) {
+			return false
+		}
+	}
+	for _, idx := range session.normalCandidates {
+		id := session.values[idx].Credential.ID
+		if ranks[id] > 0 && !session.candidateExcluded(excluded, id) {
+			return true
+		}
+	}
+	return false
 }
 
 // RetryAccount 将一个已被本请求取出的普通账号放回下一次选号的最前面。
@@ -228,7 +256,7 @@ func (session *selectionSession) acquireQuotaProbe(ctx context.Context, excluded
 	return nil, nil
 }
 
-func (session *selectionSession) acquireNormal(ctx context.Context, excluded map[uint64]bool) (*accountLease, error) {
+func (session *selectionSession) acquireNormal(ctx context.Context, excluded map[uint64]bool, probeFallback bool) (*accountLease, error) {
 	if len(session.normalCandidates) == 0 {
 		return nil, &SelectionUnavailableError{Reason: SelectionNoAccounts}
 	}
@@ -305,6 +333,15 @@ func (session *selectionSession) acquireNormal(ctx context.Context, excluded map
 			}
 			if lease != nil {
 				return session.completeNormalLease(ctx, lease, candidate, excluded)
+			}
+		}
+		// Exhausted or saturated normal pool: try the deferred probe before
+		// waiting for capacity. A failed claim must not consume a retry.
+		if probeFallback {
+			probeFallback = false
+			lease, err := session.acquireQuotaProbe(ctx, excluded)
+			if err != nil || lease != nil {
+				return lease, err
 			}
 		}
 		if !session.hasUnexcludedNormal(excluded) {
