@@ -8,6 +8,7 @@ const inspectionReasons = ["disabled", "starting", "paused", "budget", "busy", "
 export type PoolInspectionStatusDTO = {
   enabled: boolean; mode: typeof continuationModes[number]; reason: typeof inspectionReasons[number];
   load: number; concurrency: number; running: number;
+  recoveryDue?: number; recoveryRunning?: number;
   eligible: number; healthy: number; excellent: number; suspect: number; unknown: number; target: number; due: number;
   used: number; budget: number; pausedUntil?: string; updatedAt?: string;
 };
@@ -241,6 +242,7 @@ const decodeSettingsSnapshot = (value: unknown) => withSettingsDefaults(decodeSe
 const decodePoolInspectionStatus = createObjectDecoder<PoolInspectionStatusDTO>("pool inspection", {
   enabled: isBoolean, mode: isOneOf(...continuationModes), reason: isOneOf(...inspectionReasons),
   load: isNumber, concurrency: isNumber, running: isNumber,
+  recoveryDue: isOptional(isNumber), recoveryRunning: isOptional(isNumber),
   eligible: isNumber, healthy: isNumber, excellent: isNumber, suspect: isNumber, unknown: isNumber, target: isNumber, due: isNumber,
   used: isNumber, budget: isNumber, pausedUntil: isOptional(isString), updatedAt: isOptional(isString),
 });

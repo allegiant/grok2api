@@ -256,6 +256,8 @@ The default scheduler samples every 15 seconds. At 0, 1–3, 4–9 and 10+ activ
 
 Active probes consume upstream quota. Instances share a default budget of 1,200 calls per UTC day and pause for at least 15 minutes on 402 or 429, respecting longer Retry-After values. Request-triggered checks and cooldown recovery have independent schedules. Administrators can read the latest snapshot at `GET /api/admin/v1/settings/pool-inspection`.
 
+Cooldown recovery keeps a dedicated worker. While inspection is enabled, overdue checks can borrow up to four available inspection slots, leaving at least one for routine sampling. Borrowing stops during high load or rate-limit pauses. The inspection page shows the number of unclaimed checks due at the last scan and live local recovery workers.
+
 ## Models and routing
 
 Build models are discovered from each account's actual capabilities. Web and Console use built-in catalogs. The **Model Routes** page shows Provider-qualified routes, endpoint capabilities, and supporting-account counts; clients should treat the currently serviceable results from `GET /v1/models` as authoritative.

@@ -296,17 +296,29 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 	}
 	body, want := inventoryProbe(seed)
 	id := newAuditEventID()
+	monitorLimits := mode == pinnedContinuationRecovery && s.pool.inspectionEnabled()
 	resp, err := adapter.ForwardResponse(ctx, provider.ResponseResourceRequest{
 		RequestID: id, IdempotencyID: id, Method: http.MethodPost, Path: "/responses", Model: thinkingRecoveryModel, Credential: c,
 		Operation: string(audit.OperationResponses), Body: body, Streaming: true, NormalizeBody: true, ClientFunctionsOnly: true,
+		SingleAttempt: monitorLimits,
 	})
 	if resp != nil && resp.Body != nil {
 		defer resp.Body.Close()
+	}
+	if monitorLimits {
+		if until := inspectionRetryTime(resp); !until.IsZero() {
+			s.pauseInspectionOnRecoveryLimit(ctx, until)
+			return fail, Usage{}, false
+		}
 	}
 	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode != http.StatusOK || resp.RecoveredPrimaryFailure != nil || len(resp.RecoveredAttempts) > 0 {
 		return fail, Usage{}, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, qualityProbeMaxStreamBytes+1))
+	if monitorLimits && inspectionStreamLimited(raw) {
+		s.pauseInspectionOnRecoveryLimit(ctx, time.Now().UTC().Add(continuationWindow))
+		return fail, Usage{}, false
+	}
 	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
 		return fail, Usage{}, false
 	}

@@ -32,8 +32,7 @@ func (s *Service) invalidateContinuation(h account.ContinuationRecovery) {
 	})
 }
 
-// Poll independently of the request-triggered queue so a batch of expired
-// holds cannot delay the initial checks. Each worker probes serially.
+// Keep a dedicated worker even when inspection is off or its budget is spent.
 func (s *Service) RunContinuationRecovery(ctx context.Context) error {
 	if s.continuationCheck == nil || !s.continuationCheck.cooldown {
 		<-ctx.Done()
@@ -56,10 +55,59 @@ func (s *Service) RunContinuationRecovery(ctx context.Context) error {
 }
 
 func (s *Service) recoverContinuation(ctx context.Context, now time.Time) bool {
+	return s.recoverContinuationSlot(ctx, now, 0)
+}
+
+// Called by the inspection scheduler under p.mu. The independent worker
+// keeps its own slot. Leave at least one of the inspection slots available
+// to sample other accounts, even if the recovery queue never empties.
+func (s *Service) lendInspectionSlots(ctx context.Context, limit, pending int) {
+	p := s.pool
+	free := min(thinkingRecoveryBatch, limit-1, limit-len(p.running)) - p.borrowed
+	for range min(free, pending) {
+		p.borrowed++
+		p.workers.Go(func() {
+			claimed := false
+			defer func() {
+				p.mu.Lock()
+				p.borrowed--
+				p.mu.Unlock()
+				if recover() != nil {
+					s.logger.Error("pool_inspection_recovery_worker_failed")
+					p.fail()
+					return
+				}
+				if claimed && ctx.Err() == nil {
+					select {
+					case p.wake <- struct{}{}:
+					default:
+					}
+				}
+			}()
+			p.mu.Lock()
+			current := inspectionLoadLimit(p.cfg, p.load())
+			allowed := p.status.Enabled && p.status.PausedUntil == nil &&
+				p.borrowed < current && p.borrowed+len(p.running) <= current
+			p.mu.Unlock()
+			if allowed && ctx.Err() == nil {
+				claimed = s.recoverContinuationSlot(ctx, time.Now().UTC(), min(current, limit))
+			}
+		})
+	}
+}
+
+func (s *Service) recoverContinuationSlot(ctx context.Context, now time.Time, parallel int) bool {
 	claimCtx, cancel := context.WithTimeout(ctx, finalizationTimeout)
 	// Keep the claim through both full probe windows and the final database write.
 	leaseUntil := now.Add(2*thinkingRecoveryTimeout + time.Minute)
-	h, claimed, err := s.selector.accounts.ClaimContinuationRecovery(claimCtx, thinkingRecoveryModel, now, leaseUntil)
+	var h account.ContinuationRecovery
+	var claimed bool
+	var err error
+	if parallel > 0 {
+		h, claimed, err = s.pool.store.ClaimSharedContinuationRecovery(claimCtx, thinkingRecoveryModel, now, leaseUntil, parallel)
+	} else {
+		h, claimed, err = s.selector.accounts.ClaimContinuationRecovery(claimCtx, thinkingRecoveryModel, now, leaseUntil)
+	}
 	cancel()
 	if err != nil {
 		s.logger.Warn("continuation_recovery_claim_failed", "error", err)
@@ -68,6 +116,16 @@ func (s *Service) recoverContinuation(ctx context.Context, now time.Time) bool {
 	if !claimed {
 		return false
 	}
+	if p := s.pool; p != nil {
+		p.mu.Lock()
+		p.recovering++
+		p.mu.Unlock()
+		defer func() {
+			p.mu.Lock()
+			p.recovering--
+			p.mu.Unlock()
+		}()
+	}
 	t := continuationTarget{provider: h.Provider, id: h.AccountID, quota: s.providers.QuotaMode(h.Provider, h.UpstreamModel)}
 	result, usage, attempts := s.verifyContinuation(ctx, t, nil)
 	if ctx.Err() != nil {
@@ -75,6 +133,27 @@ func (s *Service) recoverContinuation(ctx context.Context, now time.Time) bool {
 	}
 	s.finishContinuationRecovery(ctx, h, result, usage, attempts, time.Now().UTC())
 	return true
+}
+
+func (p *poolInspector) inspectionEnabled() bool {
+	if p == nil || p.store == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.status.Enabled
+}
+
+func (s *Service) pauseInspectionOnRecoveryLimit(ctx context.Context, until time.Time) {
+	p := s.pool
+	p.pause(until)
+	final, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizationTimeout)
+	defer cancel()
+	if err := p.store.PausePoolInspections(final, until); err != nil {
+		s.logger.Warn("pool_inspection_recovery_pause_failed", "error", err)
+	} else {
+		s.logger.Info("pool_inspection_recovery_paused", "until", until)
+	}
 }
 
 func (s *Service) finishContinuationRecovery(ctx context.Context, h account.ContinuationRecovery, outcome probeOutcome, usage Usage, attempts int, now time.Time) {

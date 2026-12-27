@@ -71,6 +71,7 @@ function InspectionStatus({ revision }: { revision: string }) {
   });
   const status = query.data;
   const showCounts = status?.enabled && status.updatedAt && !["disabled", "starting", "error"].includes(status.reason);
+  const showRecovery = status?.mode === "cooldown" && (status.recoveryDue !== undefined || status.recoveryRunning !== undefined);
   return (
     <div className="space-y-3 rounded-lg border p-4 text-xs" aria-live="polite">
       <div className="flex flex-wrap items-center gap-2">
@@ -101,6 +102,15 @@ function InspectionStatus({ revision }: { revision: string }) {
           {showCounts && <p className="text-muted-foreground">{t("settingsInspection.breakdown", {
             excellent: status.excellent, suspect: status.suspect, unknown: status.unknown,
           })}</p>}
+          {showRecovery && (
+            <div className="space-y-2 border-t pt-3">
+              <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+                {status.recoveryDue !== undefined && <Metric label={t("settingsInspection.recoveryDue")} value={status.recoveryDue} />}
+                {status.recoveryRunning !== undefined && <Metric label={t("settingsInspection.recoveryRunning")} value={status.recoveryRunning} />}
+              </dl>
+              <p className="leading-5 text-muted-foreground">{t("settingsInspection.recoveryHelp")}</p>
+            </div>
+          )}
           {status.reason === "paused" && status.pausedUntil && (
             <p>{t("settingsInspection.pausedUntil", { time: formatDateTime(status.pausedUntil, i18n.language) })}</p>
           )}

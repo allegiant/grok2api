@@ -12,23 +12,25 @@ import (
 // Counts describe routable accounts only. Excellent is a subset of healthy.
 // Leave the snapshot time unset until both providers have been read.
 type PoolInspectionStatus struct {
-	Enabled     bool       `json:"enabled"`
-	Mode        string     `json:"mode"`
-	Load        int        `json:"load"`
-	Concurrency int        `json:"concurrency"`
-	Running     int        `json:"running"`
-	Eligible    int        `json:"eligible"`
-	Healthy     int        `json:"healthy"`
-	Excellent   int        `json:"excellent"`
-	Suspect     int        `json:"suspect"`
-	Unknown     int        `json:"unknown"`
-	Target      int        `json:"target"`
-	Due         int        `json:"due"`
-	Used        int        `json:"used"`
-	Budget      int        `json:"budget"`
-	PausedUntil *time.Time `json:"pausedUntil,omitempty"`
-	UpdatedAt   *time.Time `json:"updatedAt,omitempty"`
-	Reason      string     `json:"reason"`
+	Enabled         bool       `json:"enabled"`
+	Mode            string     `json:"mode"`
+	Load            int        `json:"load"`
+	Concurrency     int        `json:"concurrency"`
+	Running         int        `json:"running"`
+	RecoveryDue     *int       `json:"recoveryDue,omitempty"`
+	RecoveryRunning int        `json:"recoveryRunning"`
+	Eligible        int        `json:"eligible"`
+	Healthy         int        `json:"healthy"`
+	Excellent       int        `json:"excellent"`
+	Suspect         int        `json:"suspect"`
+	Unknown         int        `json:"unknown"`
+	Target          int        `json:"target"`
+	Due             int        `json:"due"`
+	Used            int        `json:"used"`
+	Budget          int        `json:"budget"`
+	PausedUntil     *time.Time `json:"pausedUntil,omitempty"`
+	UpdatedAt       *time.Time `json:"updatedAt,omitempty"`
+	Reason          string     `json:"reason"`
 }
 
 func (s *Service) inspectionCandidates(ctx context.Context, now time.Time) ([]account.PoolInspection, error) {
@@ -76,8 +78,8 @@ func (s *Service) inspectionCandidates(ctx context.Context, now time.Time) ([]ac
 	return values, nil
 }
 
-func inspectionCapacity(c settings.PoolInspectionConfig, load, healthy, total int) int {
-	if !c.Enabled || total == 0 || load >= c.HighLoad {
+func inspectionLoadLimit(c settings.PoolInspectionConfig, load int) int {
+	if !c.Enabled || load >= c.HighLoad {
 		return 0
 	}
 	capacity := c.NormalConcurrency
@@ -85,6 +87,14 @@ func inspectionCapacity(c settings.PoolInspectionConfig, load, healthy, total in
 		capacity = c.IdleConcurrency
 	} else if load <= c.LowLoad {
 		capacity = c.LowConcurrency
+	}
+	return capacity
+}
+
+func inspectionCapacity(c settings.PoolInspectionConfig, load, healthy, total int) int {
+	capacity := inspectionLoadLimit(c, load)
+	if total == 0 || capacity == 0 {
+		return 0
 	}
 	switch {
 	case healthy*100 >= max(50, c.TargetPercent)*total:

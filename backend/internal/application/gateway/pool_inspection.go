@@ -15,6 +15,9 @@ type poolInspectionStore interface {
 	ClaimPoolInspection(context.Context, account.PoolInspection, time.Time, time.Time, int, int) (bool, error)
 	FinishPoolInspection(context.Context, account.PoolInspection, time.Time) (bool, error)
 	RecordPoolInspectionPass(context.Context, uint64, account.Provider, time.Time) error
+	PendingContinuationRecoveries(context.Context, string, time.Time) (int, error)
+	ClaimSharedContinuationRecovery(context.Context, string, time.Time, time.Time, int) (account.ContinuationRecovery, bool, error)
+	PausePoolInspections(context.Context, time.Time) error
 }
 
 type poolInspector struct {
@@ -27,6 +30,8 @@ type poolInspector struct {
 	status      PoolInspectionStatus
 	ranks       inspectionRanks
 	running     map[uint64]context.CancelFunc
+	borrowed    int // reserved, including claims currently in progress
+	recovering  int // claimed jobs, including the independent recovery worker
 	recent      map[uint64]time.Time
 	unavailable map[uint64]time.Time
 }
@@ -84,6 +89,7 @@ func (s *Service) PoolInspectionStatus() PoolInspectionStatus {
 	defer p.mu.Unlock()
 	out := p.status
 	out.Running = len(p.running)
+	out.RecoveryRunning = p.recovering
 	out.Load = p.load()
 	return out
 }
@@ -221,6 +227,15 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	}
 	p.mu.Unlock()
 	st := PoolInspectionStatus{Mode: prev.Mode, Enabled: true, Budget: c.DailyBudget, Used: used, Reason: "ready"}
+	if m.cooldown {
+		pending, err := p.store.PendingContinuationRecoveries(scanCtx, thinkingRecoveryModel, now)
+		if err != nil {
+			s.logger.Warn("pool_inspection_recovery_count_failed", "error", err)
+			p.fail()
+			return interval
+		}
+		st.RecoveryDue = &pending
+	}
 	due, ranks := inspectionPlan(c, now, cs, records, skip, &st)
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -234,6 +249,12 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 		st.PausedUntil = &pause
 	}
 	st.Load = p.load()
+	// Recovery remains independent of the proactive budget. Lend idle
+	// slots before starting new probes, never preempt work already in flight.
+	limit := inspectionLoadLimit(c, st.Load)
+	if st.PausedUntil == nil && st.RecoveryDue != nil && *st.RecoveryDue > 0 {
+		s.lendInspectionSlots(ctx, limit, *st.RecoveryDue)
+	}
 	switch {
 	case st.PausedUntil != nil:
 		st.Reason = "paused"
@@ -246,7 +267,8 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	case len(due) == 0:
 		st.Reason = "waiting"
 	default:
-		st.Concurrency = inspectionCapacity(c, st.Load, st.Healthy, st.Eligible)
+		st.Concurrency = min(inspectionCapacity(c, st.Load, st.Healthy, st.Eligible), max(0, limit-p.borrowed))
+		parallel := st.Concurrency + p.borrowed
 		n := min(st.Concurrency-len(p.running), c.DailyBudget-used, len(due))
 		for i := 0; i < n; i++ {
 			item := due[i]
@@ -263,7 +285,7 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 						p.fail()
 					}
 				}()
-				s.runPoolProbe(job, item, c, st.Concurrency)
+				s.runPoolProbe(job, item, c, parallel)
 			})
 		}
 	}

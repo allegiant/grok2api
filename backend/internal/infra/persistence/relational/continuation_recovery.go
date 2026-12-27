@@ -46,30 +46,77 @@ func (r *AccountRepository) StartContinuationRecovery(ctx context.Context, h acc
 	return r.continuationChanged(ctx, h, result)
 }
 
+func dueContinuationRecoveries(db *gorm.DB, model string, now time.Time) *gorm.DB {
+	return db.Table("account_continuation_recoveries AS h").
+		Joins("JOIN provider_accounts AS a ON a.id = h.account_id").
+		Where("h.upstream_model = ? AND h.next_probe_at <= ? AND a.enabled = ? AND a.auth_status = ?", model, now.UTC(), true, account.AuthStatusActive)
+}
+
+// Count only work that may be claimed now, including expired leases.
+func (r *AccountRepository) PendingContinuationRecoveries(ctx context.Context, model string, now time.Time) (int, error) {
+	if model == "" {
+		return 0, repository.ErrConflict
+	}
+	var count int64
+	err := dueContinuationRecoveries(r.db.db.WithContext(ctx), model, now).Count(&count).Error
+	return int(count), err
+}
+
+// The dedicated recovery worker operates independently of pool inspections.
+func (r *AccountRepository) ClaimContinuationRecovery(ctx context.Context, model string, now, leaseUntil time.Time) (account.ContinuationRecovery, bool, error) {
+	return r.claimContinuationRecovery(ctx, model, now, leaseUntil, 0)
+}
+
+const sharedRecoveryPrefix = "pool:"
+
+// Additional recovery workers borrow pool slots but never consume its daily budget.
+func (r *AccountRepository) ClaimSharedContinuationRecovery(ctx context.Context, model string, now, leaseUntil time.Time, parallel int) (account.ContinuationRecovery, bool, error) {
+	if parallel <= 1 {
+		return account.ContinuationRecovery{}, false, nil
+	}
+	return r.claimContinuationRecovery(ctx, model, now, leaseUntil, parallel)
+}
+
 // Move the due date to the end of a short lease. A crashed worker leaves
 // the model blocked, and another worker can take over after lease expiry.
-func (r *AccountRepository) ClaimContinuationRecovery(ctx context.Context, model string, now, leaseUntil time.Time) (account.ContinuationRecovery, bool, error) {
+func (r *AccountRepository) claimContinuationRecovery(ctx context.Context, model string, now, leaseUntil time.Time, sharedParallel int) (account.ContinuationRecovery, bool, error) {
 	var h account.ContinuationRecovery
 	if model == "" || !leaseUntil.After(now) {
 		return h, false, repository.ErrConflict
 	}
-	db := r.db.db.WithContext(ctx)
-	err := db.Table("account_continuation_recoveries AS h").
-		Select("h.account_id, h.upstream_model, h.failures, h.next_probe_at, a.provider").
-		Joins("JOIN provider_accounts AS a ON a.id = h.account_id").
-		Where("h.upstream_model = ? AND h.next_probe_at <= ? AND a.enabled = ? AND a.auth_status = ?", model, now.UTC(), true, account.AuthStatusActive).
-		Order("h.next_probe_at ASC, h.account_id ASC").Take(&h).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return h, false, nil
-	}
-	if err != nil {
-		return h, false, err
-	}
-	h.ClaimID = uuid.NewString()
-	result := db.Model(&continuationRecoveryModel{}).
-		Where("account_id = ? AND upstream_model = ? AND next_probe_at <= ?", h.AccountID, model, now.UTC()).
-		Updates(map[string]any{"claim_id": h.ClaimID, "next_probe_at": leaseUntil.UTC()})
-	return h, result.RowsAffected == 1, result.Error
+	claimed := false
+	err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if sharedParallel > 0 {
+			budget, err := lockPoolSlot(tx, now, sharedParallel, true)
+			if err != nil || budget == nil {
+				return err
+			}
+		}
+		query := dueContinuationRecoveries(tx, model, now)
+		// SQLite uses BEGIN IMMEDIATE. PostgreSQL workers can skip a peer's
+		// locked recovery row without locking the joined provider account.
+		if r.db.Dialect() == "postgres" {
+			query = query.Clauses(clause.Locking{Strength: "UPDATE", Table: clause.Table{Name: "h"}, Options: "SKIP LOCKED"})
+		}
+		err := query.Select("h.account_id, h.upstream_model, h.failures, h.next_probe_at, a.provider").
+			Order("h.next_probe_at ASC, h.account_id ASC").Take(&h).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		h.ClaimID = uuid.NewString()
+		if sharedParallel > 0 {
+			h.ClaimID = sharedRecoveryPrefix + h.ClaimID
+		}
+		result := tx.Model(&continuationRecoveryModel{}).
+			Where("account_id = ? AND upstream_model = ? AND next_probe_at <= ?", h.AccountID, model, now.UTC()).
+			Updates(map[string]any{"claim_id": h.ClaimID, "next_probe_at": leaseUntil.UTC()})
+		claimed = result.RowsAffected == 1
+		return result.Error
+	})
+	return h, claimed && err == nil, err
 }
 
 // Only the current claimant may remove a hold (failures == 0) or reschedule it.

@@ -81,8 +81,38 @@ func (r *AccountRepository) PoolInspections(ctx context.Context, now time.Time) 
 	return items, budget.Used, inspectionTime(budget.PauseUntil), nil
 }
 
-// SQLite 使用 IMMEDIATE 事务，PostgreSQL 锁同一预算行，串行化短暂的领取与结算。
-// 网络请求在事务外进行。进程崩溃时保留已预扣的次数，过期租约不再占用并发名额。
+// 复核也可触发全局暂停。条件更新避免缩短其他实例的暂停或改写每日用量。
+func (r *AccountRepository) PausePoolInspections(ctx context.Context, until time.Time) error {
+	pause := inspectionNanos(until)
+	return r.db.db.WithContext(ctx).Model(&poolInspectionBudgetModel{}).
+		Where("id = ? AND pause_until < ?", 1, pause).Update("pause_until", pause).Error
+}
+
+// SQLite 使用 IMMEDIATE 事务，PostgreSQL 锁同一预算行。额外复核至少留一个名额
+// 给主动巡检，独立复核不占名额。调用方在同一事务内写入租约，事务外发起请求。
+func lockPoolSlot(tx *gorm.DB, now time.Time, parallel int, recovery bool) (*poolInspectionBudgetModel, error) {
+	var budget poolInspectionBudgetModel
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&budget, 1).Error; err != nil {
+		return nil, err
+	}
+	if budget.PauseUntil > now.UnixNano() {
+		return nil, nil
+	}
+	var probes, shared int64
+	if err := tx.Model(&poolInspectionModel{}).Where("lease_until > ?", now.UnixNano()).Count(&probes).Error; err != nil || probes >= int64(parallel) {
+		return nil, err
+	}
+	if err := tx.Model(&continuationRecoveryModel{}).
+		Where("claim_id LIKE ? AND next_probe_at > ?", sharedRecoveryPrefix+"%", now.UTC()).Count(&shared).Error; err != nil {
+		return nil, err
+	}
+	if probes+shared >= int64(parallel) || recovery && shared >= int64(parallel-1) {
+		return nil, nil
+	}
+	return &budget, nil
+}
+
+// 进程崩溃时保留已预扣的次数，过期租约不再占用并发名额。
 func (r *AccountRepository) ClaimPoolInspection(ctx context.Context, item account.PoolInspection, now, until time.Time, limit, parallel int) (bool, error) {
 	if item.AccountID == 0 || (item.Provider != account.ProviderBuild && item.Provider != account.ProviderConsole) || now.IsZero() || !until.After(now) {
 		return false, repository.ErrConflict
@@ -93,11 +123,11 @@ func (r *AccountRepository) ClaimPoolInspection(ctx context.Context, item accoun
 	day := now.UTC().Format(time.DateOnly)
 	claimed := false
 	err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var budget poolInspectionBudgetModel
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&budget, 1).Error; err != nil {
+		budget, err := lockPoolSlot(tx, now, parallel, false)
+		if err != nil || budget == nil {
 			return err
 		}
-		if budget.PauseUntil > now.UnixNano() || budget.Day > day {
+		if budget.Day > day {
 			return nil
 		}
 		if budget.Day != day {
@@ -105,10 +135,6 @@ func (r *AccountRepository) ClaimPoolInspection(ctx context.Context, item accoun
 		}
 		if budget.Used >= limit {
 			return nil
-		}
-		var active int64
-		if err := tx.Model(&poolInspectionModel{}).Where("lease_until > ?", now.UnixNano()).Count(&active).Error; err != nil || active >= int64(parallel) {
-			return err
 		}
 		row, err := lockPoolInspection(tx, item.AccountID, item.Provider)
 		if err != nil || row == nil {
@@ -123,7 +149,7 @@ func (r *AccountRepository) ClaimPoolInspection(ctx context.Context, item accoun
 		}
 		budget.Used++
 		claimed = true
-		return tx.Save(&budget).Error
+		return tx.Save(budget).Error
 	})
 	return claimed && err == nil, err
 }

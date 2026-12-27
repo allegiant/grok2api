@@ -19,6 +19,7 @@ func (p *poolInspector) canStart(c settings.PoolInspectionConfig) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.cfg == c && p.status.Enabled && p.status.Reason == "ready" &&
+		len(p.running)+p.borrowed <= inspectionLoadLimit(c, p.load()) &&
 		len(p.running) <= inspectionCapacity(c, p.load(), p.status.Healthy, p.status.Eligible)
 }
 
@@ -156,6 +157,22 @@ func sendPoolProbe(ctx context.Context, adapter provider.ResponseAdapter, cred a
 	if resp != nil && resp.Body != nil {
 		defer resp.Body.Close()
 	}
+	pause := inspectionRetryTime(resp)
+	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode != http.StatusOK || resp.RecoveredPrimaryFailure != nil || len(resp.RecoveredAttempts) > 0 {
+		return probeInconclusive, Usage{}, pause
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, qualityProbeMaxStreamBytes+1))
+	if inspectionStreamLimited(raw) {
+		return probeInconclusive, Usage{}, time.Now().UTC().Add(continuationWindow)
+	}
+	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
+		return probeInconclusive, Usage{}, pause
+	}
+	outcome, usage, _ := scanInventoryMinimum(raw, want, &continuationSample{}, minimum)
+	return outcome, usage, pause
+}
+
+func inspectionRetryTime(resp *provider.Response) time.Time {
 	var pause time.Time
 	if resp != nil {
 		check := func(status int, h http.Header) {
@@ -175,18 +192,7 @@ func sendPoolProbe(ctx context.Context, adapter provider.ResponseAdapter, cred a
 			check(a.Diagnostic.StatusCode, a.Diagnostic.Header)
 		}
 	}
-	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode != http.StatusOK || resp.RecoveredPrimaryFailure != nil || len(resp.RecoveredAttempts) > 0 {
-		return probeInconclusive, Usage{}, pause
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, qualityProbeMaxStreamBytes+1))
-	if inspectionStreamLimited(raw) {
-		return probeInconclusive, Usage{}, time.Now().UTC().Add(continuationWindow)
-	}
-	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
-		return probeInconclusive, Usage{}, pause
-	}
-	outcome, usage, _ := scanInventoryMinimum(raw, want, &continuationSample{}, minimum)
-	return outcome, usage, pause
+	return pause
 }
 
 func inspectionStreamLimited(raw []byte) bool {
