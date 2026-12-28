@@ -72,7 +72,10 @@ export type DashboardQuotaDTO = {
   syncedAt: string;
 };
 
+export const accountAvailabilityModel = "grok-4.7";
+
 export type AccountDTO = {
+  availability?: { available: boolean; reason?: string; until?: string };
   id: string;
   provider: AccountProvider;
   authType: "oauth" | "sso";
@@ -149,7 +152,7 @@ export type AccountSummaryDTO = {
   recovering: number;
   attention: number;
   risk: number;
-  providers: Record<AccountProvider, { total: number; available: number }>;
+  providers: Record<AccountProvider, { total: number; available: number; modelAvailable?: number }>;
   recovery: { cooldown: number; waitingReset: number; probing: number };
   issues: { disabled: number; reauthRequired: number };
 };
@@ -197,6 +200,7 @@ const quotaWindowValidator = hasShape({
 const linkedAccountValidator = hasShape({ id: isString, provider: isOneOf("grok_build", "grok_web", "grok_console"), name: isString, email: isOptional(isString), userId: isOptional(isString) });
 const dashboardQuotaValidator = hasShape({ planName: isString, usedCents: isNumber, budgetCents: isNumber, resetAt: isString, syncedAt: isString });
 const accountValidator = hasShape({
+  availability: isOptional(hasShape({ available: isBoolean, reason: isOptional(isString), until: isOptional(isString) })),
   id: isString, provider: isOneOf("grok_build", "grok_web", "grok_console"), authType: isOneOf("oauth", "sso"), webTier: isOptional(isOneOf("auto", "basic", "super", "heavy")),
   webTierSyncedAt: isOptional(isString), nsfwEnabledAt: isOptional(isString), termsAcceptedAt: isOptional(isString), name: isString, email: isOptional(isString), userId: isOptional(isString), teamId: isOptional(isString),
   enabled: isBoolean, authStatus: isOneOf("active", "reauthRequired"), expiresAt: isOptional(isString), refreshable: isBoolean, cloudflareCookieConfigured: isBoolean,
@@ -213,7 +217,7 @@ const decodeAccount = createValidatedDecoder<AccountDTO>("account", accountValid
 const decodeAccountPage = createPaginatedDecoder<AccountDTO>(accountValidator);
 const decodeAccountSummary = createObjectDecoder<AccountSummaryDTO>("account summary", {
   total: isNumber, available: isNumber, recovering: isNumber, attention: isNumber, risk: isNumber,
-  providers: isRecordOf(hasShape({ total: isNumber, available: isNumber })),
+  providers: isRecordOf(hasShape({ total: isNumber, available: isNumber, modelAvailable: isOptional(isNumber) })),
   recovery: hasShape({ cooldown: isNumber, waitingReset: isNumber, probing: isNumber }),
   issues: hasShape({ disabled: isNumber, reauthRequired: isNumber }),
 });
@@ -257,11 +261,12 @@ export function listAccounts(input: ListAccountsInput): Promise<PaginatedDTO<Acc
     query.set("sortOrder", input.sortOrder);
   }
   if (input.provider) query.set("provider", input.provider);
+  if (input.provider === "grok_build" || input.provider === "grok_console") query.set("availabilityModel", accountAvailabilityModel);
   return apiRequest(`/api/admin/v1/accounts?${query}`, {}, decodeAccountPage);
 }
 
 export function getAccountSummary(): Promise<AccountSummaryDTO> {
-  return apiRequest("/api/admin/v1/accounts/summary", {}, decodeAccountSummary);
+  return apiRequest(`/api/admin/v1/accounts/summary?availabilityModel=${accountAvailabilityModel}`, {}, decodeAccountSummary);
 }
 
 export function updateAccount(id: string, input: AccountUpdateInput): Promise<AccountDTO> {

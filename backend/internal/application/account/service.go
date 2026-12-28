@@ -310,12 +310,15 @@ type BuildConversionResult struct {
 }
 
 type ListFilter struct {
-	Provider  string
-	QuotaType string
-	Status    string
-	Egress    string
-	Renewal   string
-	Risk      string
+	// Nil uses the general account state. An empty non-nil list means
+	// no account is currently eligible for this model.
+	AvailableIDs []uint64
+	Provider     string
+	QuotaType    string
+	Status       string
+	Egress       string
+	Renewal      string
+	Risk         string
 	// Agreement applies only to grok_web accounts.
 	Agreement string
 	// Association values are provider-specific: Web supports build, console, and combined filters;
@@ -558,7 +561,7 @@ func (s *Service) List(ctx context.Context, page, pageSize int, search string, f
 	egressMode, egressNodeID, egressSourceID, egressValid := parseEgressFilter(filter.Egress)
 	if (filter.Provider != "" && !accountdomain.Provider(filter.Provider).IsValid()) ||
 		!oneOf(filter.QuotaType, "", "free", "paid", "unknown", "auto", "basic", "super", "heavy") ||
-		!oneOf(filter.Status, "", "active", "disabled", "reauthRequired", "cooldown", "waitingReset", "probing") ||
+		!oneOf(filter.Status, "", "active", "available", "unavailable", "disabled", "reauthRequired", "cooldown", "waitingReset", "probing") ||
 		!egressValid ||
 		!oneOf(filter.Renewal, "", "refreshable", "unrefreshable") ||
 		!oneOf(filter.Risk, "", "flagged", "normal") ||
@@ -575,7 +578,8 @@ func (s *Service) List(ctx context.Context, page, pageSize int, search string, f
 		refreshable = &value
 	}
 	repositoryFilter := repository.AccountListFilter{
-		Provider: filter.Provider, QuotaType: filter.QuotaType, Status: filter.Status, Egress: egressMode,
+		AvailableIDs: filter.AvailableIDs,
+		Provider:     filter.Provider, QuotaType: filter.QuotaType, Status: filter.Status, Egress: egressMode,
 		EgressNodeID: egressNodeID, EgressSourceID: egressSourceID,
 		Refreshable: refreshable, Agreement: filter.Agreement, Association: filter.Association, Now: s.now(),
 	}

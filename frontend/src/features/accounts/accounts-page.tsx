@@ -32,7 +32,7 @@ import { SortableTableHead } from "@/shared/components/sortable-table-head";
 import { VirtualTableBody } from "@/shared/components/virtual-table-body";
 import { useDebouncedValue } from "@/shared/hooks/use-debounced-value";
 import { cn } from "@/shared/lib/cn";
-import { formatDateTime, formatNumber } from "@/shared/lib/format";
+import { formatCompactDateTime, formatDateTime, formatNumber } from "@/shared/lib/format";
 import { nextTableSort, type SortOrder, type TableSort } from "@/shared/lib/table-sort";
 import {
   acceptWebAccountTerms,
@@ -52,6 +52,7 @@ import {
   importAccounts,
   importConsoleAccounts,
   importWebAccounts,
+  accountAvailabilityModel,
   listAccounts,
   pollDeviceAuthorization,
   resetAccountsQuota,
@@ -231,6 +232,7 @@ export function AccountsPage() {
   const selectedIdsKey = Array.from(selected).sort().join(",");
 
   const accountsQuery = useQuery({
+    refetchInterval: 30_000,
     queryKey: ["accounts", provider, page, pageSize, debouncedSearch, typeFilter, statusFilter, egressFilter, renewalFilter, riskFilter, agreementFilter, associationFilter, sort.field, sort.order],
     queryFn: () => listAccounts({
       provider, page, pageSize, search: debouncedSearch, type: typeFilter, status: statusFilter, egress: egressFilter,
@@ -245,6 +247,7 @@ export function AccountsPage() {
   const summaryQuery = useQuery({
     queryKey: ["accounts", "summary"],
     queryFn: getAccountSummary,
+    refetchInterval: 30_000,
   });
   // The binding dialog still needs every compatible node, but only while open.
   const egressNodesQuery = useQuery({
@@ -1167,37 +1170,28 @@ export function AccountsPage() {
   }
 
   const summary = summaryQuery.data;
-  const recoveringAccounts = summary?.recovering ?? 0;
-  const cooldownAccounts = summary?.recovery.cooldown ?? 0;
-  const waitingResetAccounts = summary?.recovery.waitingReset ?? 0;
-  const probingAccounts = summary?.recovery.probing ?? 0;
-  const disabledAccounts = summary?.issues.disabled ?? 0;
-  const invalidAccounts = summary?.issues.reauthRequired ?? 0;
-  const riskAccounts = summary?.risk ?? 0;
-  const abnormalAccounts = recoveringAccounts + disabledAccounts + invalidAccounts;
-  const buildSummary = summary?.providers.grok_build ?? { total: 0, available: 0 };
-  const webSummary = summary?.providers.grok_web ?? { total: 0, available: 0 };
-  const consoleSummary = summary?.providers.grok_console ?? { total: 0, available: 0 };
-  const summaryLoading = summaryQuery.isPending;
-  const summaryUnavailable = summaryQuery.isError;
-  const abnormalBreakdown = [
-    { label: t("accounts.statusCooldown"), count: cooldownAccounts, tone: "bg-amber-500/10 text-amber-700 dark:text-amber-300" },
-    { label: t("accounts.waitingReset"), count: waitingResetAccounts, tone: "bg-amber-500/10 text-amber-700 dark:text-amber-300" },
-    { label: t("accounts.probing"), count: probingAccounts, tone: "bg-sky-500/10 text-sky-700 dark:text-sky-300" },
-    { label: t("accounts.riskFilter"), count: riskAccounts, tone: "bg-orange-500/10 text-orange-700 dark:text-orange-300" },
-    { label: t("accounts.statusDisabled"), count: disabledAccounts, tone: "bg-muted text-muted-foreground" },
-    { label: t("accounts.statusReauthRequired"), count: invalidAccounts, tone: "bg-red-500/10 text-red-700 dark:text-red-300" },
-  ];
-  const abnormalDetail = abnormalBreakdown.map((item) => `${item.label} ${formatNumber(item.count, i18n.language, 0)}`).join(" · ");
-  const abnormalDetailItems = summaryUnavailable
-    ? [{ label: "-", value: "", tone: "bg-muted text-muted-foreground" }]
-    : abnormalBreakdown
-      .filter((item) => item.count > 0)
-      .map((item) => ({ ...item, value: formatNumber(item.count, i18n.language, 0) }));
-  if (!summaryUnavailable && abnormalDetailItems.length === 0) {
-    abnormalDetailItems.push({ label: t("accounts.statusActive"), value: "", tone: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", count: 0 });
+  const pools = [
+    { id: "grok_build", name: "Build", label: t("accounts.buildAccountCount"), icon: <SquareTerminal />, tone: "text-quota-product-1" },
+    { id: "grok_web", name: "Web", label: t("accounts.webAccountCount"), icon: <Compass />, tone: "text-quota-product-2" },
+    { id: "grok_console", name: "Console", label: t("accounts.consoleAccountCount"), icon: <Webhook />, tone: "text-quota-product-4" },
+  ] as const;
+  const counts = pools.map((pool) => {
+    const stats = summary?.providers[pool.id];
+    const total = stats?.total ?? 0;
+    const available = pool.id === "grok_web" ? stats?.available : stats?.modelAvailable;
+    return { ...pool, total, available, unavailable: available === undefined ? undefined : total - available };
+  });
+  const unavailableTotal = counts.every((pool) => pool.unavailable !== undefined)
+    ? counts.reduce((sum, pool) => sum + (pool.unavailable ?? 0), 0)
+    : undefined;
+  const countLabel = (count?: number) => summaryQuery.isError || count === undefined ? "—" : formatNumber(count, i18n.language, 0);
+  function showPoolStatus(id: AccountProvider, status: "available" | "unavailable") {
+    changeProvider(id);
+    setSearch("");
+    setEgressFilter("");
+    setStatusFilter(status);
   }
-  const providerAccountTotal = provider === "grok_build" ? buildSummary.total : provider === "grok_web" ? webSummary.total : consoleSummary.total;
+  const providerAccountTotal = summary?.providers[provider]?.total ?? 0;
   const hasProviderAccounts = providerAccountTotal > 0 || (result?.total ?? 0) > 0;
   const bindableEgressNodes = (egressNodesQuery.data?.items ?? []).filter((node) => node.enabled && node.proxyConfigured && scopeSupportsAccountProvider(node.scope, provider));
   const egressFilterSearchTerm = egressFilterOptionsSearch.trim().toLocaleLowerCase();
@@ -1275,22 +1269,34 @@ export function AccountsPage() {
 
   return (
     <div className="space-y-5">
-      <header className="flex min-h-8 items-center">
+      <header className="flex min-h-8 flex-wrap items-center gap-x-4 gap-y-1">
         <h1 className="text-xl font-medium">{t("accounts.title")}</h1>
-        <p className="sr-only">{t("console.accountsDescription")}</p>
+        <p className="text-xs text-muted-foreground">{t("accounts.availabilityScope", { model: accountAvailabilityModel })}</p>
       </header>
       <section className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
-        <AccountMetricPanel tone="text-quota-product-1" icon={<SquareTerminal />} loading={summaryLoading} label={t("accounts.buildAccountCount")} value={summaryUnavailable ? "-" : formatNumber(buildSummary.total, i18n.language, 0)} detail={t("accounts.routableAccountCount", { count: formatNumber(buildSummary.available, i18n.language, 0) })} />
-        <AccountMetricPanel tone="text-quota-product-2" icon={<Compass />} loading={summaryLoading} label={t("accounts.webAccountCount")} value={summaryUnavailable ? "-" : formatNumber(webSummary.total, i18n.language, 0)} detail={t("accounts.routableAccountCount", { count: formatNumber(webSummary.available, i18n.language, 0) })} />
-        <AccountMetricPanel tone="text-quota-product-4" icon={<Webhook />} loading={summaryLoading} label={t("accounts.consoleAccountCount")} value={summaryUnavailable ? "-" : formatNumber(consoleSummary.total, i18n.language, 0)} detail={t("accounts.routableAccountCount", { count: formatNumber(consoleSummary.available, i18n.language, 0) })} />
+        {counts.map((pool) => (
+          <AccountMetricPanel
+            key={pool.id}
+            tone={pool.tone}
+            icon={pool.icon}
+            loading={summaryQuery.isPending}
+            label={pool.label}
+            value={countLabel(pool.total)}
+            detailItems={[
+              { label: t("accounts.available"), value: countLabel(pool.available), tone: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", onClick: () => showPoolStatus(pool.id, "available") },
+              { label: t("accounts.unavailable"), value: countLabel(pool.unavailable), tone: "bg-amber-500/10 text-amber-700 dark:text-amber-300", onClick: () => showPoolStatus(pool.id, "unavailable") },
+            ]}
+          />
+        ))}
         <AccountMetricPanel
-          tone={abnormalAccounts > 0 ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}
+          tone={unavailableTotal ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}
           icon={<TriangleAlert />}
-          loading={summaryLoading}
-          label={t("accounts.abnormalAccountCount")}
-          value={summaryUnavailable ? "-" : formatNumber(abnormalAccounts, i18n.language, 0)}
-          detail={abnormalDetail}
-          detailItems={abnormalDetailItems}
+          loading={summaryQuery.isPending}
+          label={t("accounts.unavailableCount")}
+          value={countLabel(unavailableTotal)}
+          detailItems={counts.map((pool) => ({
+            label: pool.name, value: countLabel(pool.unavailable), onClick: () => showPoolStatus(pool.id, "unavailable"),
+          }))}
         />
       </section>
       <div className="space-y-5">
@@ -1361,7 +1367,8 @@ export function AccountsPage() {
                   { value: "unknown", label: t("accountType.pending") },
                 ] }]),
                 { id: "status", label: t("accounts.status"), value: statusFilter, onChange: (value) => { setStatusFilter(value); setPage(1); }, options: [
-                  { value: "active", label: t("accounts.statusActive") },
+                  { value: "available", label: t("accounts.available") },
+                  { value: "unavailable", label: t("accounts.unavailable") },
                   { value: "disabled", label: t("accounts.statusDisabled") },
                   { value: "reauthRequired", label: t("accounts.statusReauthRequired") },
                   { value: "cooldown", label: t("accounts.statusCooldown") },
@@ -1465,8 +1472,8 @@ export function AccountsPage() {
               <col style={{ width: "3%" }} />
               <col style={{ width: "18%" }} />
               <col style={{ width: "7%" }} />
-              <col style={{ width: "7%" }} />
-              <col style={{ width: provider === "grok_build" ? "27%" : "43%" }} />
+              <col style={{ width: "14%" }} />
+              <col style={{ width: provider === "grok_build" ? "20%" : "36%" }} />
               {provider === "grok_build" ? <col style={{ width: "16%" }} /> : null}
               <col style={{ width: "18%" }} />
               <col style={{ width: "4%" }} />
@@ -2290,12 +2297,11 @@ function accountProviderPrimaryEgressScope(provider: AccountProvider): EgressSco
   return provider;
 }
 
-function AccountMetricPanel({ icon, label, value, detail, detailItems, loading, tone }: {
+function AccountMetricPanel({ icon, label, value, detailItems, loading, tone }: {
   icon: ReactNode;
   label: string;
   value: string;
-  detail: string;
-  detailItems?: Array<{ label: string; value: string; tone?: string }>;
+  detailItems: Array<{ label: string; value: string; tone?: string; onClick: () => void }>;
   loading: boolean;
   tone: string;
 }) {
@@ -2306,18 +2312,20 @@ function AccountMetricPanel({ icon, label, value, detail, detailItems, loading, 
         <span className={cn("flex size-5 items-center justify-center [&_svg]:size-4", tone)}>{icon}</span>
       </div>
       <div className="mt-3 flex min-h-8 items-center text-2xl font-medium tracking-tight tabular-nums">{loading ? <Spinner /> : value}</div>
-      {detailItems ? (
-        <div className={cn("-ml-1.5 mt-1.5 flex min-h-5 flex-wrap gap-1 text-[11px] leading-4", loading && "invisible")} title={detail}>
-          {detailItems.map((item) => (
-            <span key={item.label} className={cn("inline-flex shrink-0 items-baseline gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5", item.tone ?? "bg-muted text-muted-foreground")}>
-              <span>{item.label}</span>
-              {item.value ? <span className="font-medium tabular-nums">{item.value}</span> : null}
-            </span>
-          ))}
-        </div>
-      ) : (
-        <p className={cn("mt-1.5 min-h-4 truncate text-[11px] text-muted-foreground", loading && "invisible")} title={detail}>{detail}</p>
-      )}
+      <div className={cn("-ml-1.5 mt-1.5 flex min-h-5 flex-wrap gap-1 text-[11px] leading-4", loading && "invisible")}>
+        {detailItems.map((item) => (
+          <button
+            key={item.label}
+            type="button"
+            disabled={item.value === "—"}
+            aria-label={`${label} · ${item.label} ${item.value}`}
+            onClick={item.onClick}
+            className={cn("inline-flex cursor-pointer items-baseline gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 hover:underline disabled:cursor-default", item.tone ?? "bg-muted text-muted-foreground")}
+          >
+            {item.label} <span className="font-medium tabular-nums">{item.value}</span>
+          </button>
+        ))}
+      </div>
     </div>
   );
 }
@@ -2348,13 +2356,26 @@ function AccountTypeText({ label, title, variant }: { label: string; title?: str
 
 function AccountStatus({ account }: { account: AccountDTO }) {
   const { t, i18n } = useTranslation();
-  if (!account.enabled) {
-    return <Badge variant="outline" className="text-muted-foreground">{t("accounts.statusDisabled")}</Badge>;
+  const state = account.availability;
+  if (!state) return <span className="text-muted-foreground">—</span>;
+  if (state.available) {
+    return <Badge variant="secondary" className="bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">{t("accounts.available")}</Badge>;
   }
-  if (account.authStatus === "reauthRequired") {
+  const reason = state.reason || "outsidePool";
+  const time = state.until && formatCompactDateTime(state.until, i18n.language).slice(5, 16);
+  const status = (
+    <span className="inline-flex max-w-full flex-col items-center gap-0.5 whitespace-normal">
+      <span className="inline-flex flex-wrap items-center justify-center gap-1">
+        <Badge variant="secondary" className="bg-amber-500/10 text-amber-700 dark:text-amber-300">{t("accounts.unavailable")}</Badge>
+        <span className="text-[11px] leading-4 text-muted-foreground">{t(`accounts.blockReason.${reason}`, { defaultValue: t("accounts.blockReason.outsidePool") })}</span>
+      </span>
+      {time && <time dateTime={state.until} className="text-[11px] leading-4 tabular-nums text-muted-foreground">{time}</time>}
+    </span>
+  );
+  if (reason === "reauthRequired") {
     const refreshErrorDetails = formatAdditionalRefreshErrorDetails(account);
     const hasRefreshError = Boolean(account.lastRefreshErrorStatus || account.lastRefreshErrorCode || account.lastRefreshErrorMessage || refreshErrorDetails);
-    if (!hasRefreshError) return <Badge variant="destructive">{t("accounts.statusReauthRequired")}</Badge>;
+    if (!hasRefreshError) return status;
     return (
       <StatusTooltip content={(
         <div className="grid w-72 max-w-[calc(100vw-2rem)] grid-cols-[4.5rem_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs font-normal leading-5">
@@ -2364,44 +2385,14 @@ function AccountStatus({ account }: { account: AccountDTO }) {
           {refreshErrorDetails ? <><span className="text-primary-foreground/60">{t("accounts.refreshErrorResponse")}</span><span className="max-h-40 overflow-auto whitespace-pre-wrap break-all">{refreshErrorDetails}</span></> : null}
         </div>
       )}>
-        <Badge variant="destructive">{t("accounts.statusReauthRequired")}</Badge>
+        {status}
       </StatusTooltip>
     );
   }
-  const consoleWindow = account.provider === "grok_console"
-    ? account.quotaWindows?.find((window) => window.mode === "console" && window.remaining <= 0)
-    : undefined;
-  if (consoleWindow) {
-    const detail = consoleWindow.resetAt
-      ? t("accounts.quotaResetAt", { time: formatDateTime(consoleWindow.resetAt, i18n.language) })
-      : t("accounts.quotaResetUnknown");
-    return (
-      <StatusTooltip content={detail}>
-        <Badge variant="secondary" className="bg-amber-500/10 text-amber-700 dark:text-amber-300">{t("accounts.waitingReset")}</Badge>
-      </StatusTooltip>
-    );
-  }
-  if (account.quota.status === "waitingReset") {
-    const detail = account.quota.nextProbeAt
-      ? t(account.quota.type === "paid" ? "accounts.paidWaitingResetUntil" : "accounts.waitingResetUntil", { time: formatDateTime(account.quota.nextProbeAt, i18n.language) })
-      : t("accounts.quotaResetUnknown");
-    return (
-      <StatusTooltip content={detail}>
-        <Badge variant="secondary" className="bg-amber-500/10 text-amber-700 dark:text-amber-300">{t("accounts.waitingReset")}</Badge>
-      </StatusTooltip>
-    );
-  }
-  if (account.quota.status === "probing") {
-    return (
-      <StatusTooltip content={t(account.quota.type === "paid" ? "accounts.paidProbingQuota" : "accounts.probingQuota")}>
-        <Badge variant="secondary" className="bg-sky-500/10 text-sky-700 dark:text-sky-300">{t("accounts.probing")}</Badge>
-      </StatusTooltip>
-    );
-  }
-  if (account.cooldownUntil && new Date(account.cooldownUntil) > new Date()) {
-    return <Badge variant="secondary" className="bg-amber-500/10 text-amber-700 dark:text-amber-300">{t("accounts.statusCooldown")}</Badge>;
-  }
-  return <Badge variant="secondary" className="bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">{t("accounts.statusActive")}</Badge>;
+  if (!state.until) return status;
+  const detailKey = reason === "continuationCooldown" ? "accounts.nextReview"
+    : reason === "waitingReset" ? "accounts.quotaCheck" : "accounts.cooldownDeadline";
+  return <StatusTooltip content={t(detailKey, { time: formatDateTime(state.until, i18n.language) })}>{status}</StatusTooltip>;
 }
 
 function formatAdditionalRefreshErrorDetails(account: AccountDTO): string | undefined {

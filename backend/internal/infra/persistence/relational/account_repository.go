@@ -89,7 +89,31 @@ func (r *AccountRepository) List(ctx context.Context, input repository.AccountLi
 	case "auto", "basic", "super", "heavy":
 		query = query.Where("EXISTS (SELECT 1 FROM web_account_profiles profile WHERE profile.account_id = provider_accounts.id AND profile.tier = ?)", input.Filter.QuotaType)
 	}
-	query = applyAccountStatusFilter(query, input.Filter.Status, input.Filter.Now)
+	statusSort := accountStatusSortExpression
+	status := input.Filter.Status
+	if ids := input.Filter.AvailableIDs; ids != nil && (status == "available" || status == "unavailable" || input.Page.Sort.Field == "status") {
+		// IDs come exclusively from the selector as uint64. Keep the same
+		// predicate for counting, filtering and ordering before pagination.
+		predicate := "1 = 0"
+		if len(ids) > 0 {
+			numbers := make([]string, len(ids))
+			for i, id := range ids {
+				numbers[i] = strconv.FormatUint(id, 10)
+			}
+			predicate = "provider_accounts.id IN (" + strings.Join(numbers, ",") + ")"
+		}
+		statusSort = "CASE WHEN " + predicate + " THEN 0 ELSE 1 END"
+		switch status {
+		case "available":
+			query = query.Where(predicate)
+		case "unavailable":
+			query = query.Where("NOT (" + predicate + ")")
+		default:
+			query = applyAccountStatusFilter(query, status, input.Filter.Now)
+		}
+	} else {
+		query = applyAccountStatusFilter(query, status, input.Filter.Now)
+	}
 	switch input.Filter.Egress {
 	case "bound":
 		query = query.Where("egress_node_id IS NOT NULL")
@@ -141,7 +165,7 @@ func (r *AccountRepository) List(ctx context.Context, input repository.AccountLi
 		"id":        {expression: "provider_accounts.id"},
 		"name":      {expression: "LOWER(provider_accounts.name)"},
 		"type":      {expression: accountTypeSortExpression},
-		"status":    {expression: accountStatusSortExpression},
+		"status":    {expression: statusSort},
 		"createdAt": {expression: "provider_accounts.created_at", defaultDirection: repository.SortDescending},
 	}, sortSpec{expression: "provider_accounts.created_at", defaultDirection: repository.SortDescending}, "provider_accounts.id")
 	if err := query.Preload("Credential").Preload("WebProfile").Offset(input.Page.Offset).Limit(input.Page.Limit).Find(&rows).Error; err != nil {
@@ -2052,8 +2076,10 @@ func rejectAccountsWithMediaJobs(db *gorm.DB, ids []uint64) error {
 
 func applyAccountStatusFilter(query *gorm.DB, status string, now time.Time) *gorm.DB {
 	switch status {
-	case "active":
+	case "active", "available":
 		return query.Where("enabled = ? AND auth_status = ? AND NOT "+accountRecoveryPredicate+" AND NOT "+providerQuotaExhaustedPredicate+" AND (cooldown_until IS NULL OR cooldown_until <= ?)", true, account.AuthStatusActive, now)
+	case "unavailable":
+		return query.Where("NOT (enabled = ? AND auth_status = ? AND NOT "+accountRecoveryPredicate+" AND NOT "+providerQuotaExhaustedPredicate+" AND (cooldown_until IS NULL OR cooldown_until <= ?))", true, account.AuthStatusActive, now)
 	case "disabled":
 		return query.Where("enabled = ?", false)
 	case "reauthRequired":

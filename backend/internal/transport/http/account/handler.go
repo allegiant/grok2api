@@ -46,8 +46,14 @@ const (
 )
 
 type Handler struct {
-	service *accountapp.Service
-	sync    accountSynchronizer
+	service      *accountapp.Service
+	sync         accountSynchronizer
+	availability func(context.Context, accountdomain.Provider) (map[uint64]accountdomain.Availability, error)
+}
+
+func (h *Handler) WithAvailability(fn func(context.Context, accountdomain.Provider) (map[uint64]accountdomain.Availability, error)) *Handler {
+	h.availability = fn
+	return h
 }
 
 type accountSyncPipeline struct {
@@ -285,34 +291,35 @@ type accountImportResponse struct {
 }
 
 type accountResponse struct {
-	ID                       uint64     `json:"id,string"`
-	Provider                 string     `json:"provider"`
-	AuthType                 string     `json:"authType"`
-	WebTier                  string     `json:"webTier,omitempty"`
-	WebTierSyncedAt          *time.Time `json:"webTierSyncedAt,omitempty"`
-	WebNSFWEnabledAt         *time.Time `json:"nsfwEnabledAt,omitempty"`
-	WebTermsAcceptedAt       *time.Time `json:"termsAcceptedAt,omitempty"`
-	Name                     string     `json:"name"`
-	Email                    string     `json:"email,omitempty"`
-	UserID                   string     `json:"userId,omitempty"`
-	TeamID                   string     `json:"teamId,omitempty"`
-	Enabled                  bool       `json:"enabled"`
-	AuthStatus               string     `json:"authStatus"`
-	ExpiresAt                *time.Time `json:"expiresAt,omitempty"`
-	Refreshable              bool       `json:"refreshable"`
-	RefreshDueAt             *time.Time `json:"refreshDueAt,omitempty"`
-	LastRefreshAt            *time.Time `json:"lastRefreshAt,omitempty"`
-	RefreshFailures          int        `json:"refreshFailureCount"`
-	LastRefreshErrorStatus   int        `json:"lastRefreshErrorStatus,omitempty"`
-	LastRefreshError         string     `json:"lastRefreshErrorCode,omitempty"`
-	LastRefreshErrorMessage  string     `json:"lastRefreshErrorMessage,omitempty"`
-	LastRefreshErrorResponse string     `json:"lastRefreshErrorResponse,omitempty"`
-	Priority                 int        `json:"priority"`
-	MaxConcurrent            int        `json:"maxConcurrent"`
-	MinimumRemaining         float64    `json:"minimumRemaining"`
-	FailureCount             int        `json:"failureCount"`
-	CooldownUntil            *time.Time `json:"cooldownUntil,omitempty"`
-	LastError                string     `json:"lastError,omitempty"`
+	Availability             *accountdomain.Availability `json:"availability,omitempty"`
+	ID                       uint64                      `json:"id,string"`
+	Provider                 string                      `json:"provider"`
+	AuthType                 string                      `json:"authType"`
+	WebTier                  string                      `json:"webTier,omitempty"`
+	WebTierSyncedAt          *time.Time                  `json:"webTierSyncedAt,omitempty"`
+	WebNSFWEnabledAt         *time.Time                  `json:"nsfwEnabledAt,omitempty"`
+	WebTermsAcceptedAt       *time.Time                  `json:"termsAcceptedAt,omitempty"`
+	Name                     string                      `json:"name"`
+	Email                    string                      `json:"email,omitempty"`
+	UserID                   string                      `json:"userId,omitempty"`
+	TeamID                   string                      `json:"teamId,omitempty"`
+	Enabled                  bool                        `json:"enabled"`
+	AuthStatus               string                      `json:"authStatus"`
+	ExpiresAt                *time.Time                  `json:"expiresAt,omitempty"`
+	Refreshable              bool                        `json:"refreshable"`
+	RefreshDueAt             *time.Time                  `json:"refreshDueAt,omitempty"`
+	LastRefreshAt            *time.Time                  `json:"lastRefreshAt,omitempty"`
+	RefreshFailures          int                         `json:"refreshFailureCount"`
+	LastRefreshErrorStatus   int                         `json:"lastRefreshErrorStatus,omitempty"`
+	LastRefreshError         string                      `json:"lastRefreshErrorCode,omitempty"`
+	LastRefreshErrorMessage  string                      `json:"lastRefreshErrorMessage,omitempty"`
+	LastRefreshErrorResponse string                      `json:"lastRefreshErrorResponse,omitempty"`
+	Priority                 int                         `json:"priority"`
+	MaxConcurrent            int                         `json:"maxConcurrent"`
+	MinimumRemaining         float64                     `json:"minimumRemaining"`
+	FailureCount             int                         `json:"failureCount"`
+	CooldownUntil            *time.Time                  `json:"cooldownUntil,omitempty"`
+	LastError                string                      `json:"lastError,omitempty"`
 	// EnabledDoesNotClearCooldown is set on PATCH when enabled was changed
 	// while the account is still cooling. Toggling enabled is not a health reset.
 	EnabledDoesNotClearCooldown bool                    `json:"enabledDoesNotClearCooldown,omitempty"`
@@ -428,8 +435,25 @@ type quotaResponse struct {
 
 func (h *Handler) list(c *gin.Context) {
 	page, pageSize := pagination(c)
+	var states map[uint64]accountdomain.Availability
+	var ids []uint64
+	if model := c.Query("availabilityModel"); model != "" {
+		p := accountdomain.Provider(c.Query("provider"))
+		if model != "grok-4.7" || (p != accountdomain.ProviderBuild && p != accountdomain.ProviderConsole) || h.availability == nil {
+			response.Error(c, http.StatusBadRequest, "invalidFilter", "不支持该模型的账号状态查询")
+			return
+		}
+		var err error
+		states, err = h.availability(c.Request.Context(), p)
+		if err != nil {
+			response.Error(c, http.StatusInternalServerError, "accountListFailed", "读取模型可用状态失败")
+			return
+		}
+		ids = availableIDs(states)
+	}
 	values, total, err := h.service.List(c.Request.Context(), page, pageSize, c.Query("search"), accountapp.ListFilter{
-		Provider: c.Query("provider"), QuotaType: c.Query("type"), Status: c.Query("status"), Egress: c.Query("egress"),
+		AvailableIDs: ids,
+		Provider:     c.Query("provider"), QuotaType: c.Query("type"), Status: c.Query("status"), Egress: c.Query("egress"),
 		Renewal: c.Query("renewal"), Risk: c.Query("risk"), Agreement: c.Query("agreement"), Association: c.Query("association"),
 		Sort: repository.SortQuery{Field: c.Query("sortBy"), Direction: repository.SortDirection(c.Query("sortOrder"))},
 	})
@@ -442,10 +466,69 @@ func (h *Handler) list(c *gin.Context) {
 		return
 	}
 	items := make([]accountResponse, 0, len(values))
+	now := time.Now().UTC()
 	for _, value := range values {
-		items = append(items, newAccountResponse(value))
+		item := newAccountResponse(value)
+		if ids != nil {
+			state, ok := states[value.Credential.ID]
+			if !ok {
+				switch {
+				case !value.Credential.Enabled:
+					state.Reason = "disabled"
+				case value.Credential.AuthStatus != accountdomain.AuthStatusActive:
+					state.Reason = "reauthRequired"
+				default:
+					state.Reason = "outsidePool"
+				}
+			}
+			item.Availability = &state
+		} else if value.Credential.Provider == accountdomain.ProviderWeb {
+			state := webAvailability(item, now)
+			item.Availability = &state
+		}
+		items = append(items, item)
 	}
 	response.Success(c, http.StatusOK, gin.H{"items": items, "page": page, "pageSize": pageSize, "total": total})
+}
+
+// Web has no single target model. Match the account summary, including
+// providerQuotaExhaustedPredicate's weekly-window precedence.
+func webAvailability(item accountResponse, now time.Time) accountdomain.Availability {
+	switch {
+	case !item.Enabled:
+		return accountdomain.Availability{Reason: "disabled"}
+	case item.AuthStatus != string(accountdomain.AuthStatusActive):
+		return accountdomain.Availability{Reason: "reauthRequired"}
+	case item.Quota.Status == string(accountapp.QuotaStatusProbing):
+		return accountdomain.Availability{Reason: "probing"}
+	case item.Quota.Status == string(accountapp.QuotaStatusWaitingReset):
+		return accountdomain.Availability{Reason: "waitingReset", Until: item.Quota.NextProbeAt}
+	}
+	weekly, weeklyLeft, anyLeft := false, false, false
+	for _, w := range item.QuotaWindows {
+		anyLeft = anyLeft || w.Remaining > 0
+		if w.Mode == "weekly" {
+			weekly = true
+			weeklyLeft = weeklyLeft || w.Remaining > 0
+		}
+	}
+	if (weekly && !weeklyLeft) || (len(item.QuotaWindows) > 0 && !anyLeft) {
+		return accountdomain.Availability{Reason: "waitingReset"}
+	}
+	if item.CooldownUntil != nil && now.Before(*item.CooldownUntil) {
+		return accountdomain.Availability{Reason: "cooldown", Until: item.CooldownUntil}
+	}
+	return accountdomain.Availability{Available: true}
+}
+
+func availableIDs(states map[uint64]accountdomain.Availability) []uint64 {
+	ids := make([]uint64, 0, len(states))
+	for id, state := range states {
+		if state.Available {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func (h *Handler) summary(c *gin.Context) {
@@ -457,15 +540,30 @@ func (h *Handler) summary(c *gin.Context) {
 	build := value.Providers[string(accountdomain.ProviderBuild)]
 	web := value.Providers[string(accountdomain.ProviderWeb)]
 	console := value.Providers[string(accountdomain.ProviderConsole)]
+	providers := map[string]gin.H{
+		string(accountdomain.ProviderBuild):   {"total": build.Total, "available": build.Available},
+		string(accountdomain.ProviderWeb):     {"total": web.Total, "available": web.Available},
+		string(accountdomain.ProviderConsole): {"total": console.Total, "available": console.Available},
+	}
+	if model := c.Query("availabilityModel"); model != "" {
+		if model != "grok-4.7" || h.availability == nil {
+			response.Error(c, http.StatusBadRequest, "invalidFilter", "不支持该模型的账号状态查询")
+			return
+		}
+		for _, p := range []accountdomain.Provider{accountdomain.ProviderBuild, accountdomain.ProviderConsole} {
+			states, err := h.availability(c.Request.Context(), p)
+			if err != nil {
+				response.Error(c, http.StatusInternalServerError, "accountSummaryFailed", "读取模型可用状态失败")
+				return
+			}
+			providers[string(p)]["modelAvailable"] = min(int64(len(availableIDs(states))), value.Providers[string(p)].Total)
+		}
+	}
 	response.Success(c, http.StatusOK, gin.H{
 		"total": value.Total, "available": value.Available, "recovering": value.Recovering, "attention": value.Attention, "risk": value.Risk,
-		"providers": gin.H{
-			string(accountdomain.ProviderBuild):   gin.H{"total": build.Total, "available": build.Available},
-			string(accountdomain.ProviderWeb):     gin.H{"total": web.Total, "available": web.Available},
-			string(accountdomain.ProviderConsole): gin.H{"total": console.Total, "available": console.Available},
-		},
-		"recovery": gin.H{"cooldown": value.Recovery.Cooldown, "waitingReset": value.Recovery.WaitingReset, "probing": value.Recovery.Probing},
-		"issues":   gin.H{"disabled": value.Issues.Disabled, "reauthRequired": value.Issues.ReauthRequired},
+		"providers": providers,
+		"recovery":  gin.H{"cooldown": value.Recovery.Cooldown, "waitingReset": value.Recovery.WaitingReset, "probing": value.Recovery.Probing},
+		"issues":    gin.H{"disabled": value.Issues.Disabled, "reauthRequired": value.Issues.ReauthRequired},
 	})
 }
 
