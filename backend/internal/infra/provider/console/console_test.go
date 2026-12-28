@@ -1448,6 +1448,47 @@ func TestConsoleResponsesIdleRequiresGeneratedProgress(t *testing.T) {
 	}
 }
 
+func TestConsoleSummaryOnlyAtDeadline(t *testing.T) {
+	for _, parent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parent=%t", parent), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if serveTestDPoPToken(t, w, req) {
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"progress\"}\n\n")
+				w.(http.Flusher).Flush()
+				<-req.Context().Done()
+			}))
+			defer server.Close()
+			a, c := newConsoleTestAdapter(t, server.URL)
+			cfg := Config{BaseURL: server.URL, TimeoutSeconds: 1, StreamIdleTimeoutSeconds: 5}
+			ctx := t.Context()
+			if parent {
+				cfg.TimeoutSeconds = 5
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, time.Second)
+				defer cancel()
+			}
+			a.UpdateConfig(cfg)
+			res, err := a.ForwardResponse(ctx, provider.ResponseResourceRequest{
+				Credential: c, Method: http.MethodPost, Path: "/responses", Model: "grok-4.7",
+				Operation: conversation.OperationResponses, Streaming: true, NormalizeBody: true, GuardSummaryOnly: true,
+				Body: []byte(`{"model":"grok-4.7","input":"test","stream":true}`),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			data, err := io.ReadAll(res.Body)
+			if !bytes.Contains(data, []byte("reasoning_summary_text")) || !errors.Is(err, context.DeadlineExceeded) ||
+				errors.Is(err, neterror.ErrReasoningStall) == parent {
+				t.Fatalf("incorrect deadline classification: %v", err)
+			}
+		})
+	}
+}
+
 func TestConsoleStreamingReadReturnsIdleTimeout(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if serveTestDPoPToken(t, writer, request) {

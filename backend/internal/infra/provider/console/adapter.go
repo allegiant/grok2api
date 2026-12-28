@@ -209,8 +209,11 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			// Console sends Responses SSE before any downstream protocol conversion.
 			response.Body = providerstreamidle.WrapResponsesWithOptions(response.Body, idle, idleCancel, providerstreamidle.ResponsesOptions{
 				GuardSummaryOnly: request.GuardSummaryOnly,
-				Report:           request.StreamProgressReporter(a.logger(), "console_stream_progress"),
-				CheckDelta:       conversation.NativeDeltaGuard(request.Operation),
+				ProviderDeadlineExceeded: func() bool {
+					return requestCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+				},
+				Report:     request.StreamProgressReporter(a.logger(), "console_stream_progress"),
+				CheckDelta: conversation.NativeDeltaGuard(request.Operation),
 			})
 		} else {
 			response.Body = providerstreamidle.New(response.Body, idle, idleCancel)

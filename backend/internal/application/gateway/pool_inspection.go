@@ -83,7 +83,7 @@ func (s *Service) UpdatePoolInspection(cfg settings.PoolInspectionConfig) {
 	}
 }
 
-// Remove only the routing bonus. A summary budget is weak evidence and must
+// Remove only the routing bonus. A stalled summary stream by itself must
 // never count as a wrong answer or prevent the same-account verification.
 func (p *poolInspector) flagReasoningStall(id uint64, now time.Time) {
 	if p == nil {

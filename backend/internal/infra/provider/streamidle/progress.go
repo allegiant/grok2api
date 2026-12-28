@@ -28,6 +28,7 @@ type ResponsesProgress struct {
 	SummarySentences  int         `json:"summary_sentences"`
 	RepeatedSentences int         `json:"repeated_sentences"`
 	MaxRepeatedRun    int         `json:"max_repeated_run"`
+	LongSummaryOnlyMS int64       `json:"long_summary_only_ms,omitempty"`
 	StallReason       string      `json:"stall_reason,omitempty"`
 	Summary           DeltaCounts `json:"summary"`
 	Reasoning         DeltaCounts `json:"reasoning"`
@@ -62,24 +63,26 @@ type progressTracker struct {
 	report           func(string, ResponsesProgress)
 }
 
-// Check after a complete read so a coalesced tool or terminal event wins.
-// A cycle can be detected early. Volume alone is weak evidence: legitimate
-// generations have spent over four minutes thinking before the first text.
-func (p *progressTracker) summaryStallReason() string {
-	if p == nil || !p.guardSummaryOnly || p.Terminal != "" || p.Done || p.Skipped != 0 {
-		return ""
-	}
-	events := p.Summary.Count - p.Summary.Blank
-	if events >= 3 && p.sentences != nil && p.sentences.cycling(p.SummarySentences) {
-		return "sentence_cycle"
-	}
-	if p.readWait >= 5*time.Minute && events >= 128 && p.summaryBytes >= 12<<10 {
-		return "summary_budget"
-	}
-	return ""
+func (p *progressTracker) summaryOnly() bool {
+	return p != nil && p.guardSummaryOnly && p.Terminal == "" && !p.Done && p.Skipped == 0 && p.Summary.Count > p.Summary.Blank
 }
 
-func (p *progressTracker) event(kind, item, delta string, active bool) {
+// Check after a complete read so a coalesced tool or terminal event wins.
+// Providers chunk summaries differently. Record the first crossing of the
+// former cutoff for comparison with the eventual outcome, never as a failure.
+func (p *progressTracker) checkSummaryCycle() bool {
+	if !p.summaryOnly() {
+		return false
+	}
+	events := p.Summary.Count - p.Summary.Blank
+	if p.LongSummaryOnlyMS == 0 && p.readWait >= 5*time.Minute && events >= 128 && p.summaryBytes >= 12<<10 {
+		p.LongSummaryOnlyMS = p.readWait.Milliseconds()
+	}
+	return events >= 3 && p.sentences != nil && p.sentences.cycling(p.SummarySentences)
+}
+
+// event records diagnostics and reports whether to reset the idle clock.
+func (p *progressTracker) event(kind, item, delta string, active bool) bool {
 	if p.guardSummaryOnly {
 		switch kind {
 		case "response.reasoning_summary_text.delta":
@@ -113,16 +116,9 @@ func (p *progressTracker) event(kind, item, delta string, active bool) {
 		}
 	}
 	if !active {
-		return
+		return false
 	}
 	ms := time.Since(p.start).Milliseconds()
-	if p.ProgressEvents == 0 {
-		p.FirstProgressMS = ms
-	}
-	p.ProgressEvents++
-	p.LastProgressMS = ms
-	// active comes only from the detector's allow-listed event types.
-	p.LastProgress = kind
 	var d *DeltaCounts
 	switch kind {
 	case "response.reasoning_summary_text.delta":
@@ -139,18 +135,31 @@ func (p *progressTracker) event(kind, item, delta string, active bool) {
 		d = &p.Tool
 	case "response.refusal.delta":
 		d = &p.Refusal
-	default:
-		return
 	}
-	if d.Count == 0 {
-		d.FirstMS = ms
+	if d != nil {
+		if d.Count == 0 {
+			d.FirstMS = ms
+		}
+		d.LastMS = ms
+		d.Count++
+		d.Bytes += int64(len(delta))
+		if strings.TrimSpace(delta) == "" {
+			d.Blank++
+			// Keep the byte and event counts without treating whitespace
+			// alone as progress during the guarded summary-only phase.
+			if p.guardSummaryOnly && d == &p.Summary {
+				return false
+			}
+		}
 	}
-	d.LastMS = ms
-	d.Count++
-	d.Bytes += int64(len(delta))
-	if strings.TrimSpace(delta) == "" {
-		d.Blank++
+	if p.ProgressEvents == 0 {
+		p.FirstProgressMS = ms
 	}
+	p.ProgressEvents++
+	p.LastProgressMS = ms
+	// active comes only from the detector's allow-listed event types.
+	p.LastProgress = kind
+	return true
 }
 
 // Compare complete summary sentences across SSE boundaries. Keep only

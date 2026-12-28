@@ -1,11 +1,13 @@
 package streamidle
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/pkg/neterror"
@@ -23,9 +25,9 @@ func summaryFrames(count, size int) string {
 	return b.String()
 }
 
-func TestReasoningStallSnapshots(t *testing.T) {
-	// Reconstruct observed counters, never the original text. Long successful
-	// streams are intentionally represented alongside both stalled attempts.
+func TestLongSummarySnapshotsAreDiagnosticOnly(t *testing.T) {
+	// Reconstruct observed counters with synthetic deltas. The last column
+	// marks the old cutoff, never a reason to interrupt the stream.
 	for _, tc := range []struct {
 		name               string
 		secs, events, size int
@@ -42,6 +44,8 @@ func TestReasoningStallSnapshots(t *testing.T) {
 		{"recent third", 192, 128, 14980, false},
 		{"successful before tools", 260, 105, 16046, false},
 		{"successful at end", 366, 119, 17294, false},
+		{"console before retry", 381, 128, 26794, true},
+		{"build before text", 361, 48, 7938, false},
 		{"too few bytes", 350, 200, 12287, false},
 		{"short wait despite many events", 179, 300, 44000, false},
 		{"before fallback", 299, 128, 12288, false},
@@ -56,30 +60,27 @@ func TestReasoningStallSnapshots(t *testing.T) {
 			r.detector.progress.start = time.Now().Add(-11 * time.Minute)
 			buf := make([]byte, len(frames))
 			n, err := r.Read(buf)
-			if n != len(frames) || string(buf) != frames || errors.Is(err, neterror.ErrReasoningStall) != tc.want || (!tc.want && err != nil) {
+			if n != len(frames) || string(buf) != frames || err != nil {
 				t.Fatalf("read n=%d err=%v", n, err)
 			}
-			if tc.want {
-				if r.detector.progress.StallReason != "summary_budget" {
-					t.Fatal("missing budget cause")
-				}
-				if r.TimedOut() || inner.closes.Load() != 1 {
-					t.Fatal("must close the upstream once without attributing idle")
-				}
-				if n, err = r.Read(buf); n != 0 || !errors.Is(err, neterror.ErrReasoningStall) {
-					t.Fatal("lost terminal cause")
-				}
+			p := r.detector.progress
+			if (p.LongSummaryOnlyMS > 0) != tc.want || p.StallReason != "" || r.TimedOut() || inner.closes.Load() != 0 {
+				t.Fatalf("unexpected summary state: %+v", p.ResponsesProgress)
 			}
 			r.Close()
-			if inner.closes.Load() != 1 || tc.want && strings.Join(states, ",") != "reasoning_stall" {
+			if inner.closes.Load() != 1 || strings.Join(states, ",") != "reading,closed" {
 				t.Fatalf("close or report: %v", states)
 			}
 		})
 	}
 }
 
+func cycleFrames() string {
+	return strings.Repeat("data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"A repeated sentence that is long enough to detect.\"}\n\n", 12)
+}
+
 func TestReasoningStallRealProgressWins(t *testing.T) {
-	frames := summaryFrames(128, 16000)
+	frames := cycleFrames()
 	for _, event := range []string{
 		`{"type":"response.reasoning_text.delta","delta":"progress"}`,
 		`{"type":"response.reasoning_text.done"}`,
@@ -111,9 +112,9 @@ func TestReasoningStallRealProgressWins(t *testing.T) {
 }
 
 func TestReasoningStallSplitBoundary(t *testing.T) {
-	frames := summaryFrames(128, 16000)
+	frames := cycleFrames()
 	for _, tool := range []bool{true, false} {
-		tail := summaryFrames(2, 256)
+		tail := cycleFrames()
 		if tool {
 			tail = "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n" + tail
 		}
@@ -131,26 +132,32 @@ func TestReasoningStallSplitBoundary(t *testing.T) {
 	}
 }
 
-// The next transport read can contain the first useful output. A large
-// summary alone at three minutes must not prevent a late tool from running.
-func TestSummaryFollowedByLateTool(t *testing.T) {
-	frames := summaryFrames(208, 17863)
-	tail := "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\ndata: {\"type\":\"response.completed\"}\n\n"
-	r := WrapResponsesWithOptions(io.NopCloser(strings.NewReader(frames+tail)), time.Minute, nil, ResponsesOptions{GuardSummaryOnly: true}).(*semanticIdleReadCloser)
-	defer r.Close()
-	r.detector.progress.readWait = 181 * time.Second
-	buf := make([]byte, len(frames))
-	if n, err := r.Read(buf); err != nil || n != len(frames) || string(buf) != frames {
-		t.Fatalf("cut off before next read: %d %v", n, err)
-	}
-	r.detector.progress.readWait = 272 * time.Second
-	got, err := io.ReadAll(r)
-	if err != nil || string(got) != tail {
-		t.Fatalf("lost late tool: %q %v", got, err)
+func TestSummaryFollowedByLateOutput(t *testing.T) {
+	for _, kind := range []string{"response.function_call_arguments.delta", "response.output_text.delta"} {
+		t.Run(kind, func(t *testing.T) {
+			frames := summaryFrames(128, 26794)
+			tail := summaryFrames(4, 600) + fmt.Sprintf("data: {\"type\":%q,\"delta\":\"{}\"}\n\ndata: {\"type\":\"response.completed\"}\n\n", kind)
+			var final ResponsesProgress
+			r := WrapResponsesWithOptions(io.NopCloser(strings.NewReader(frames+tail)), time.Minute, nil, ResponsesOptions{
+				GuardSummaryOnly: true, Report: func(_ string, p ResponsesProgress) { final = p },
+			}).(*semanticIdleReadCloser)
+			defer r.Close()
+			r.detector.progress.readWait = 381 * time.Second
+			buf := make([]byte, len(frames))
+			if n, err := r.Read(buf); err != nil || n != len(frames) || string(buf) != frames {
+				t.Fatalf("cut off before next read: %d %v", n, err)
+			}
+			r.detector.progress.readWait = 420 * time.Second
+			got, err := io.ReadAll(r)
+			if err != nil || string(got) != tail || final.Terminal != "response.completed" || final.StallReason != "" ||
+				final.LongSummaryOnlyMS < 381000 || final.LongSummaryOnlyMS >= 420000 || final.Text.Count+final.Tool.Count != 1 {
+				t.Fatalf("lost late output: %+v %v", final, err)
+			}
+		})
 	}
 }
 
-func TestSummaryCycleBeforeBudget(t *testing.T) {
+func TestSummaryCycle(t *testing.T) {
 	const frame = "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":%q}\n\n"
 	const tool = "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"t\"}}\n\n"
 	for _, tc := range []struct {
@@ -185,10 +192,18 @@ func TestSummaryCycleBeforeBudget(t *testing.T) {
 			r := WrapResponsesWithOptions(io.NopCloser(strings.NewReader(input)), time.Minute, nil, ResponsesOptions{GuardSummaryOnly: true}).(*semanticIdleReadCloser)
 			defer r.Close()
 			r.detector.progress.readWait = 20 * time.Second
+			if tc.name == "single" {
+				r.detector.progress.readWait = 381 * time.Second
+			}
 			b := make([]byte, len(input))
 			n, err := r.Read(b)
 			if n != len(input) || string(b) != input || errors.Is(err, neterror.ErrReasoningStall) != tc.want || (!tc.want && err != nil) || (r.detector.progress.StallReason == "sentence_cycle") != tc.want {
 				t.Fatalf("n=%d err=%v progress=%+v", n, err, r.detector.progress.ResponsesProgress)
+			}
+			if tc.want {
+				if n, err = r.Read(b); n != 0 || !errors.Is(err, neterror.ErrReasoningStall) || r.TimedOut() {
+					t.Fatalf("lost cycle error on next read: %v", err)
+				}
 			}
 		})
 	}
@@ -205,8 +220,57 @@ func TestReasoningStallOptInAndBlanks(t *testing.T) {
 		r.detector.progress.readWait = 5 * time.Minute
 		b, err := io.ReadAll(r)
 		r.Close()
-		if err != nil || string(b) != input {
+		if err != nil || string(b) != input || r.detector.progress.LongSummaryOnlyMS != 0 {
 			t.Fatalf("enabled=%t err=%v", enabled, err)
 		}
+	}
+}
+
+func TestBlankSummaryCannotResetGuardedIdleClock(t *testing.T) {
+	p := &progressTracker{guardSummaryOnly: true, start: time.Now()}
+	d := sseActivityDetector{progress: p}
+	blank := []byte("data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"  \"}\n\n")
+	if d.Observe(blank) || p.ProgressEvents != 0 || p.Summary.Blank != 1 || p.summaryOnly() {
+		t.Fatalf("blank looked active: %+v", p.ResponsesProgress)
+	}
+	if !d.Observe([]byte(summaryFrames(1, 40))) || d.Observe(blank) || p.ProgressEvents != 1 || p.Summary.Count != 3 {
+		t.Fatalf("summary progress lost: %+v", p.ResponsesProgress)
+	}
+}
+
+func TestOnlyProviderDeadlineAfterSummariesTriggersStall(t *testing.T) {
+	const text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\n"
+	const tool = "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"t\"}}\n\n"
+	summaries := summaryFrames(3, 64)
+	for _, tc := range []struct {
+		name, input string
+		want        bool
+	}{
+		{"only summaries", summaries, true},
+		{"parent deadline", summaries, false},
+		{"disabled", summaries, false},
+		{"heartbeat", ": ping\n\n", false},
+		{"blank", "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"  \"}\n\n", false},
+		{"split", summaries + text[:12], false},
+		{"unknown", summaries + "data: invalid\n\n", false},
+		{"tool", summaries + tool, false},
+		{"text", summaries + text, false},
+		{"terminal", summaries + "data: {\"type\":\"response.completed\"}\n\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := io.MultiReader(strings.NewReader(tc.input), iotest.ErrReader(context.DeadlineExceeded))
+			var final ResponsesProgress
+			r := WrapResponsesWithOptions(io.NopCloser(body), time.Minute, nil, ResponsesOptions{
+				GuardSummaryOnly:         tc.name != "disabled",
+				ProviderDeadlineExceeded: func() bool { return tc.name != "parent deadline" },
+				Report:                   func(_ string, p ResponsesProgress) { final = p },
+			})
+			defer r.Close()
+			b, err := io.ReadAll(r)
+			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, neterror.ErrReasoningStall) != tc.want ||
+				(final.StallReason == "summary_deadline") != tc.want || string(b) != tc.input {
+				t.Fatalf("read err=%v progress=%+v", err, final)
+			}
+		})
 	}
 }

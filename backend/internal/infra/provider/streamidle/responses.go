@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -62,6 +63,8 @@ type semanticIdleReadCloser struct {
 	remaining  time.Duration
 	clockStart time.Time
 
+	providerDeadlineExceeded func() bool
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -76,6 +79,9 @@ type ResponsesOptions struct {
 	Report           func(string, ResponsesProgress)
 	CheckDelta       func(kind, delta string) error
 	GuardSummaryOnly bool
+	// Only the provider's own total request deadline qualifies, never an
+	// earlier parent deadline, client cancellation or transport timeout.
+	ProviderDeadlineExceeded func() bool
 }
 
 // WrapResponsesWithOptions shares one parser for progress, idle and loop detection.
@@ -84,6 +90,7 @@ func WrapResponsesWithOptions(body io.ReadCloser, idle time.Duration, cancel con
 		return body
 	}
 	r := &semanticIdleReadCloser{inner: body, idle: idle, remaining: idle, cancel: cancel}
+	r.providerDeadlineExceeded = opts.ProviderDeadlineExceeded
 	r.detector.checkDelta = opts.CheckDelta
 	if opts.Report != nil || opts.GuardSummaryOnly {
 		r.detector.progress = &progressTracker{start: time.Now(), next: time.Minute, report: opts.Report, guardSummaryOnly: opts.GuardSummaryOnly}
@@ -188,9 +195,9 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 	if n > 0 && !r.finished && r.detector.Observe(buffer[:n]) {
 		// Allow a partial next event to become a tool or text. Defer at most
 		// one active read, even if every transport chunk splits an event.
-		if cause := p.summaryStallReason(); err == nil && cause != "" {
-			if p.stallDeferred || len(r.detector.pending) == 0 && r.detector.eventBytes == 0 {
-				p.StallReason = cause
+		if p.checkSummaryCycle() && err == nil {
+			if p.stallDeferred || !r.detector.partialEvent() {
+				p.StallReason = "sentence_cycle"
 				r.detector.loopErr = neterror.ErrReasoningStall
 			} else {
 				p.stallDeferred = true
@@ -206,10 +213,18 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 			}
 		}
 	}
+	// Only classify a deadline that already interrupted the read. Keep the
+	// original error and let the gateway review/reroute a summary-only turn.
+	if !r.finished && r.detector.loopErr == nil && errors.Is(err, context.DeadlineExceeded) &&
+		p.summaryOnly() && !r.detector.partialEvent() &&
+		r.providerDeadlineExceeded != nil && r.providerDeadlineExceeded() {
+		p.StallReason = "summary_deadline"
+		r.detector.loopErr = errors.Join(neterror.ErrReasoningStall, err)
+	}
 	loopErr := r.detector.loopErr
 	if loopErr != nil {
-		// Exact repetition stops at the offending delta. The summary budget
-		// is checked after parsing the read. Never forward an unparsed tail.
+		// Exact repetition stops at the offending delta. Sentence cycles are
+		// checked after parsing the read. Never forward an unparsed tail.
 		n -= len(r.detector.pending)
 		r.detector.pending = nil
 		err = loopErr
@@ -283,6 +298,10 @@ type sseActivityDetector struct {
 	eventBytes int
 	overLimit  bool
 	firstLine  bool
+}
+
+func (d *sseActivityDetector) partialEvent() bool {
+	return len(d.pending) != 0 || d.eventBytes != 0
 }
 
 func (d *sseActivityDetector) Observe(chunk []byte) bool {
@@ -389,7 +408,7 @@ func (d *sseActivityDetector) finishEvent() bool {
 					strings.TrimSpace(payload.Item.CallID) != "" || strings.TrimSpace(payload.Item.Name) != "")
 			}
 			if p != nil {
-				p.event(kind, strings.TrimSpace(payload.Item.Type), payload.Delta, active)
+				active = p.event(kind, strings.TrimSpace(payload.Item.Type), payload.Delta, active)
 			}
 		} else if p != nil {
 			if bytes.Equal(bytes.TrimSpace(d.data), []byte("[DONE]")) {
