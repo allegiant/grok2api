@@ -22,7 +22,7 @@ type continuationSample struct {
 	invalid, tool, incomplete, eligible, firstTurn bool
 	metered, streamedSummary, shortFollowup        bool
 	agentAction, missedAction                      bool
-	agentTools                                     map[agentParameter]bool
+	agentTools                                     agentToolSchema
 	textTool                                       bool
 	buildRequired, requiredOnly, outputLimit       bool
 	textRunes                                      int

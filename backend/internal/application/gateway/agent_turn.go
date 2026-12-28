@@ -61,17 +61,40 @@ var (
 
 type agentParameter struct{ tool, name string }
 
-// Keep only declared (function, parameter) pairs while the response is pending.
-func agentParameters(value any) map[agentParameter]bool {
+type agentToolSchema struct {
+	pairs     map[agentParameter]bool
+	shorthand map[string]bool
+}
+
+var agentNamedCall = regexp.MustCompile(`(?:调用|(?i:\bcall|\binvoke)\s+)\s*([a-zA-Z_][a-zA-Z_0-9.-]{0,127})(?:$|[\s,，。;；:：!?！？])`)
+
+// Keep only names, never the user's text or argument values. A shorthand
+// without a parameter name needs both an explicit call instruction and a
+// single required string parameter on that exact function.
+func agentParameters(value any, action string) agentToolSchema {
 	tools, _ := value.([]any)
-	keys := make(map[agentParameter]bool, len(tools))
+	keys := agentToolSchema{pairs: make(map[agentParameter]bool, len(tools))}
+	named := make(map[string]bool)
+	for _, call := range agentNamedCall.FindAllStringSubmatch(action, -1) {
+		named[call[1]] = true
+	}
+	keys.shorthand = make(map[string]bool, len(named))
 	for _, raw := range tools {
 		tool, _ := raw.(map[string]any)
 		name, _ := tool["name"].(string)
 		schema, _ := tool["parameters"].(map[string]any)
 		props, _ := schema["properties"].(map[string]any)
 		for k := range props {
-			keys[agentParameter{name, k}] = true
+			keys.pairs[agentParameter{name, k}] = true
+		}
+		required, _ := schema["required"].([]any)
+		if !named[name] || len(props) != 1 || len(required) != 1 {
+			continue
+		}
+		key, _ := required[0].(string)
+		prop, _ := props[key].(map[string]any)
+		if key != "" && prop["type"] == "string" {
+			keys.shorthand[name] = true
 		}
 	}
 	return keys
@@ -84,6 +107,11 @@ var agentTextTool = regexp.MustCompile(
 		`([a-zA-Z_][a-zA-Z_0-9.-]{0,127})[ \t]+(?i:with)[ \t]+` +
 		`([a-zA-Z_][a-zA-Z_0-9.-]*)[ \t]+(?i:is|as|=)[ \t]+[^\r\n]+$`)
 var agentTextContext = regexp.MustCompile(`(?i)\b(?:no|avoid|don't|without|skip|example|demo|sample|syntax|format|explain|before|instead|maybe|should|why|can|unless|suppose|usage|description)\b`)
+
+// One unlabelled fence with a single name: identifier line. Labelled
+// snippets, extra text, shell commands, multi-line values and code stay opaque.
+var agentFencedTool = regexp.MustCompile("^```" +
+	`[ \t]*\r?\n[ \t]*([a-zA-Z_][a-zA-Z_0-9.-]{0,127}):[ \t]+([a-zA-Z0-9_][a-zA-Z_0-9.-]*)[ \t]*\r?\n[ \t]*` + "```$")
 
 func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem) {
 	// The caller has verified a single completed assistant message.
@@ -100,10 +128,18 @@ func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem
 		}
 	}
 	text := strings.TrimSpace(b.String())
-	if text == "" || utf8.RuneCountInString(text) >= 256 || agentBlocker.MatchString(text) {
+	if text == "" || utf8.RuneCountInString(text) >= 256 {
 		return
 	}
-	if m := agentTextTool.FindStringSubmatch(text); m != nil && !agentTextContext.MatchString(m[1]) && s.agentTools[agentParameter{m[2], m[3]}] {
+	if m := agentFencedTool.FindStringSubmatch(text); m != nil {
+		s.textTool = s.agentTools.shorthand[m[1]] && !agentBlocker.MatchString(m[2])
+		s.missedAction = s.textTool
+		return
+	}
+	if agentBlocker.MatchString(text) {
+		return
+	}
+	if m := agentTextTool.FindStringSubmatch(text); m != nil && !agentTextContext.MatchString(m[1]) && s.agentTools.pairs[agentParameter{m[2], m[3]}] {
 		s.textTool = true
 	}
 	s.missedAction = s.textTool || agentPromise.MatchString(text) || agentClaim.MatchString(text)
@@ -134,29 +170,29 @@ func agentUserText(item map[string]any) string {
 
 // A progress question alone is not an instruction to edit. It can only
 // refer back to an explicit action with no intervening side-effecting call.
-func requestedAgentAction(p map[string]any, items []any) bool {
+func requestedAgentAction(p map[string]any, items []any) string {
 	if p["store"] != nil && p["store"] != false || p["previous_response_id"] != nil || p["conversation"] != nil ||
 		p["background"] != nil || p["client_metadata"] != nil || p["max_tool_calls"] != nil || p["context_management"] != nil ||
 		p["text"] != nil || p["truncation"] == "auto" || p["tool_choice"] != nil && p["tool_choice"] != "auto" {
-		return false
+		return ""
 	}
 	if s, ok := p["input"].(string); ok {
 		items = []any{map[string]any{"role": "user", "content": s}}
 	}
 	if len(items) == 0 || p["n"] != nil || p["stop"] != nil || p["response_format"] != nil || !pairedClientFunctions(p["tools"], items) {
-		return false
+		return ""
 	}
 	// Grok CLI sends the same user text in a separate title-only request.
 	// That request cannot carry out the user's edit.
 	if tools, _ := p["tools"].([]any); len(tools) == 1 {
 		tool, _ := tools[0].(map[string]any)
 		if jsonNodeString(tool["name"]) == "session_title" {
-			return false
+			return ""
 		}
 	}
 	last, _ := items[len(items)-1].(map[string]any)
 	if last["role"] != "user" && last["type"] != "function_call_output" {
-		return false
+		return ""
 	}
 	progress := false
 	for i := len(items) - 1; i >= 0; i-- {
@@ -166,12 +202,12 @@ func requestedAgentAction(p map[string]any, items []any) bool {
 			switch jsonNodeString(item["name"]) {
 			case "read", "read_file", "readfile", "glob", "grep", "ls", "list_dir", "list_directory", "search", "codebase_search":
 			default:
-				return false
+				return ""
 			}
 		case "function_call_output":
 			result, ok := item["output"].(string)
 			if !ok || strings.TrimSpace(result) == "" || agentToolError.MatchString(result) {
-				return false
+				return ""
 			}
 		case "reasoning":
 			continue
@@ -179,25 +215,28 @@ func requestedAgentAction(p map[string]any, items []any) bool {
 			switch item["role"] {
 			case "assistant":
 				if item["refusal"] != nil || item["tool_calls"] != nil {
-					return false
+					return ""
 				}
 			case "user":
 				text := agentUserText(item)
 				if len(text) > 4096 || text == "" {
-					return false
+					return ""
 				}
 				if !progress && agentProgressQuery.MatchString(text) {
 					progress = true
 					continue
 				}
 				text = strings.ReplaceAll(text, "不需要我再确认", "")
-				return !agentReadOnly.MatchString(text) && agentActionRequest.MatchString(text)
+				if !agentReadOnly.MatchString(text) && agentActionRequest.MatchString(text) {
+					return text
+				}
+				return ""
 			default:
-				return false
+				return ""
 			}
 		}
 	}
-	return false
+	return ""
 }
 
 var agentToolError = regexp.MustCompile(`(?i)^\s*(?:error|failed|denied|cancelled|rejected|permission denied|用户拒绝|已取消|失败|错误)`)

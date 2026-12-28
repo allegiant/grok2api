@@ -491,7 +491,7 @@ type qualityRequest struct {
 	longToolHistory  bool
 	shortFollowup    bool
 	agentAction      bool
-	agentTools       map[agentParameter]bool
+	agentTools       agentToolSchema
 	compatTools      bool
 	hasToolResult    bool
 	afterToolResult  bool
@@ -559,9 +559,9 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	}
 	request.hasToolResult = results > 0
 	if request.declaresFunction && !request.hosted && !request.store {
-		request.agentAction = requestedAgentAction(payload, items)
-		if request.agentAction {
-			request.agentTools = agentParameters(payload["tools"])
+		if action := requestedAgentAction(payload, items); action != "" {
+			request.agentAction = true
+			request.agentTools = agentParameters(payload["tools"], action)
 		}
 	}
 	// Heavily tool-driven conversations are especially sensitive to early

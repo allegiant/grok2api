@@ -208,10 +208,22 @@ func TestAgentTurnTextTool(t *testing.T) {
 		{"role":"tool","tool_call_id":"c_spec","content":"Required layout merge_table_v2."},
 		{"role":"assistant","content":"我按规范改成表格。"},{"role":"user","content":"对比完了吗"}],
 		"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{}}}},
-		{"type":"function","function":{"name":"apply_layout","parameters":{"type":"object","properties":{"layout":{"type":"string"}}}}}]}`
+		{"type":"function","function":{"name":"apply_layout","parameters":{"type":"object","properties":{"layout":{"type":"string"}},"required":["layout"]}}}]}`
 	q := inspectConversationQuality([]byte(body), audit.OperationChat, "grok-4.7", 8)
-	if !q.agentAction || !q.agentTools[agentParameter{"apply_layout", "layout"}] {
+	if !q.agentAction || !q.agentTools.pairs[agentParameter{"apply_layout", "layout"}] {
 		t.Fatal("lost actionable follow-up")
+	}
+	for _, invalid := range []string{
+		strings.Replace(body, "调用 apply_layout", "调整布局", 1),
+		strings.Replace(body, "调用 apply_layout", "调用 apply_layout_2", 1),
+		strings.Replace(body, `"required":["layout"]`, `"required":[]`, 1),
+		strings.Replace(body, `"type":"string"`, `"type":"integer"`, 1),
+		strings.Replace(body, `"properties":{"layout"`, `"properties":{"other":{},"layout"`, 1),
+	} {
+		test := inspectConversationQuality([]byte(invalid), audit.OperationChat, "grok-4.7", 8)
+		if !test.agentAction || test.agentTools.shorthand["apply_layout"] {
+			t.Fatal("shorthand must require an explicit named call with a single required string")
+		}
 	}
 	const bad = "tool call apply_layout with layout is merge_table_v2"
 	for _, tc := range []struct {
@@ -223,6 +235,18 @@ func TestAgentTurnTextTool(t *testing.T) {
 		{"invoke apply_layout with layout is merge_table_v2", true},
 		{"call apply_layout with layout is merge_table_v2", true},
 		{"apply_layout with layout is merge_table_v2", true},
+		{"```  \napply_layout: merge_table_v2  \n```", true},
+		{"```\r\napply_layout: merge_table_v2\r\n```", true},
+		{"```yaml\napply_layout: merge_table_v2\n```", false},
+		{"```\napply_layout: merge_table_v2\nother: value\n```", false},
+		{"示例\n```\napply_layout: merge_table_v2\n```", false},
+		{"```\napply_layout: merge_table_v2\n```\n确认一下", false},
+		{"```\napply_layout: merge_table_v2?", false},
+		{"```\napply_layout: failed\n```", false},
+		{"```\nread_file: spec\n```", false},
+		{"```\n我按官方改成表格。\n```", false},
+		{"```\nunknown: merge_table_v2\n```", false},
+		{"```\napply_layout: merge table\n```", false},
 		{"call apply_layout with undeclared is merge_table_v2", false},
 		{"call read_file with layout is merge_table_v2", false},
 		{"avoid calling apply_layout with layout is merge_table_v2", false},

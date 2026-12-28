@@ -101,13 +101,13 @@ func testAgentRetryHTTP(t *testing.T, p account.Provider, path string, stream bo
 				t.Error("client data in review")
 			}
 			checks.Add(1)
-			agentTestReply(w, true, false)
+			agentTestReply(w, true, false, false)
 			return
 		}
 		if !bytes.Contains(raw, []byte("模拟界面")) || !bytes.Contains(raw, []byte("apply_layout")) {
 			t.Error("changed request")
 		}
-		agentTestReply(w, stream, calls.Add(1) == 2)
+		agentTestReply(w, stream, calls.Add(1) == 2, path == "/chat/completions")
 	}))
 	defer upstream.Close()
 	var adapter provider.Adapter
@@ -133,7 +133,7 @@ func testAgentRetryHTTP(t *testing.T, p account.Provider, path string, stream bo
 	rr := httptest.NewRecorder()
 	router.ServeHTTP(rr, req)
 	out := rr.Body.String()
-	if rr.Code != 200 || calls.Load() != 2 || strings.Contains(out, "我按官方改成表格") || strings.Contains(out, "tool call apply_layout") || !strings.Contains(out, "apply_layout") || !strings.Contains(out, "merge_table_v2") {
+	if rr.Code != 200 || calls.Load() != 2 || strings.Contains(out, "我按官方改成表格") || strings.Contains(out, "tool call apply_layout") || strings.Contains(out, "apply_layout: merge_table_v2") || !strings.Contains(out, "apply_layout") || !strings.Contains(out, "merge_table_v2") {
 		t.Fatalf("status=%d calls=%d response=%.580s", rr.Code, calls.Load(), out)
 	}
 	rows, n, err := audits.List(ctx, 0, 10)
@@ -203,7 +203,7 @@ func agentTestToken(t *testing.T, w http.ResponseWriter, r *http.Request) {
 }
 
 func agentTestRequest(model, path string, stream bool) string {
-	const prompt = "请修改模拟界面，把布局设置成 merge_table_v2。"
+	const prompt = "请修改模拟界面，调用 apply_layout，把布局设置成 merge_table_v2。"
 	var payload string
 	switch path {
 	case "/responses":
@@ -212,20 +212,23 @@ func agentTestRequest(model, path string, stream bool) string {
 			{"role":"user","content":[{"type":"input_text","text":%q}]},
 			{"type":"function_call","name":"Read","call_id":"read","arguments":"{}"},
 			{"type":"function_call_output","call_id":"read","output":"Current layout: stacked."}
-		],"tools":[{"type":"function","name":"Read"},{"type":"function","name":"apply_layout","parameters":{"type":"object","properties":{"layout":{"type":"string"}}}}]`
+		],"tools":[{"type":"function","name":"Read"},{"type":"function","name":"apply_layout","parameters":{"type":"object","properties":{"layout":{"type":"string"}},"required":["layout"]}}]`
 		return fmt.Sprintf(`{"model":%q,"stream":%t,`+payload+`}`, model, stream, "<user_query>\n"+prompt+"\n</user_query>")
 	case "/chat/completions":
-		payload = `"messages":[{"role":"user","content":%q}],"tools":[{"type":"function","function":{"name":"apply_layout","parameters":{"type":"object","properties":{"layout":{"type":"string"}}}}}]`
+		payload = `"messages":[{"role":"user","content":%q}],"tools":[{"type":"function","function":{"name":"apply_layout","parameters":{"type":"object","properties":{"layout":{"type":"string"}},"required":["layout"]}}}]`
 	case "/messages":
-		payload = `"max_tokens":1024,"messages":[{"role":"user","content":%q}],"tools":[{"name":"apply_layout","input_schema":{"type":"object","properties":{"layout":{"type":"string"}}}}]`
+		payload = `"max_tokens":1024,"messages":[{"role":"user","content":%q}],"tools":[{"name":"apply_layout","input_schema":{"type":"object","properties":{"layout":{"type":"string"}},"required":["layout"]}}]`
 	}
 	return fmt.Sprintf(`{"model":%q,"stream":%t,`+payload+`}`, model, stream, prompt)
 }
 
-func agentTestReply(w http.ResponseWriter, stream, tool bool) {
+func agentTestReply(w http.ResponseWriter, stream, tool, fenced bool) {
 	promise := "我按官方改成表格。"
 	reasoning := 0
-	if !stream && !tool {
+	if fenced && !tool {
+		promise = "```  \napply_layout: merge_table_v2  \n```"
+		reasoning = 543
+	} else if !stream && !tool {
 		promise = "tool call apply_layout with layout is merge_table_v2"
 		reasoning = 350
 	}
