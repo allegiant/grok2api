@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -91,6 +92,8 @@ func TestAgentTurnProtocol(t *testing.T) {
 				id := f.credentials[0].ID
 				f.adapter.responses[id] = append(f.adapter.responses[id], scriptedBuildResponse{status: 200, body: second})
 				a := &agentProtocolAdapter{scriptedBuildAdapter: f.adapter}
+				var logs bytes.Buffer
+				f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
 				f.service.providers = provider.NewRegistry(a)
 				f.service.ConfigureContinuationCheck("cooldown")
 				body := []byte(strings.Replace(agentInput(op, "请按官方修改表格"), `"stream":true`, fmt.Sprintf(`"stream":%t`, stream), 1))
@@ -123,12 +126,20 @@ func TestAgentTurnProtocol(t *testing.T) {
 				if a.requests[0].IdempotencyID == a.requests[1].IdempotencyID || len(f.service.continuationCheck.queue) != 1 {
 					t.Fatal("wrong key or missing review")
 				}
+				if strings.Count(logs.String(), `"agent_turn_retry_outcome":"tool_call"`) != 1 || strings.Contains(logs.String(), reply) {
+					t.Fatal("missing tool outcome or exposed answer")
+				}
 			})
 		}
 	}
 }
 
 func TestAgentTurnScope(t *testing.T) {
+	// Grok CLI also sends the user's command to a title generator on its own.
+	title := strings.Replace(agentInput(audit.OperationResponses, "请修改模拟界面"), "lookup", "session_title", 1)
+	if inspectQualityRequest([]byte(title), 8).agentAction {
+		t.Fatal("session title request must never be replayed as an edit")
+	}
 	for _, op := range []audit.Operation{audit.OperationResponses, audit.OperationChat, audit.OperationMessages} {
 		for _, tc := range []struct {
 			prompt string
@@ -213,6 +224,8 @@ func TestAgentTurnBounded(t *testing.T) {
 			id := f.credentials[0].ID
 			f.adapter.responses[id] = append(f.adapter.responses[id], scriptedBuildResponse{status: 200, body: tc.first})
 			f.service.ConfigureContinuationCheck(tc.mode)
+			var logs bytes.Buffer
+			f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
 			res, err := f.service.CreateResponse(t.Context(), Input{PublicModel: "grok-4.7", Streaming: true, RequestID: "bound", ClientKey: f.key, Body: []byte(agentInput(audit.OperationResponses, "直接修改"))})
 			if err != nil {
 				t.Fatal(err)
@@ -222,6 +235,9 @@ func TestAgentTurnBounded(t *testing.T) {
 			res.Body.Close()
 			if err != nil || string(b) != tc.first || len(f.adapter.Attempts()) != tc.want {
 				t.Fatalf("response changed or extra attempts %v %v", f.adapter.Attempts(), err)
+			}
+			if tc.want == 2 && !strings.Contains(logs.String(), `"agent_turn_retry_outcome":"repeated_promise"`) || tc.want == 1 && strings.Contains(logs.String(), "agent_turn_retry_outcome") {
+				t.Fatal("incorrect agent retry outcome")
 			}
 		})
 	}

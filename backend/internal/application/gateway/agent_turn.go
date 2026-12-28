@@ -114,6 +114,14 @@ func requestedAgentAction(p map[string]any, items []any) bool {
 	if len(items) == 0 || p["n"] != nil || p["stop"] != nil || p["response_format"] != nil || !pairedClientFunctions(p["tools"], items) {
 		return false
 	}
+	// Grok CLI sends the same user text in a separate title-only request.
+	// That request cannot carry out the user's edit.
+	if tools, _ := p["tools"].([]any); len(tools) == 1 {
+		tool, _ := tools[0].(map[string]any)
+		if jsonNodeString(tool["name"]) == "session_title" {
+			return false
+		}
+	}
 	last, _ := items[len(items)-1].(map[string]any)
 	if last["role"] != "user" && last["type"] != "function_call_output" {
 		return false

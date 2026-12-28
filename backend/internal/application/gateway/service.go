@@ -1231,7 +1231,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 						s.logger.Warn("stream_failure_health_write_failed", "account_id", credential.ID, "provider", credential.Provider, "error", err)
 					}
 				}
-				var initialQuality, finalQuality slog.Attr
+				var initialQuality, finalQuality, retryOutcome slog.Attr
+				if agentRetried {
+					retryOutcome = slog.String("agent_turn_retry_outcome", agentRetryOutcome(monitor, successful))
+				}
 				if observation.rule != "" {
 					initialQuality = slog.Any("quality", observation)
 				}
@@ -1322,7 +1325,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					"output_tokens", usage.OutputTokens,
 					"usage_reported", usage.Reported,
 					"quality_hold_enabled", qualityHoldEnabled,
-					initialQuality, finalQuality,
+					initialQuality, finalQuality, retryOutcome,
 					"quality_attempts", qualityAccountAttempts,
 					"attempt_count", len(attempts),
 					"error_code", errorCode,

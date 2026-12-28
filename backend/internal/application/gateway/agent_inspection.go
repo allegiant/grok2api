@@ -47,6 +47,34 @@ func (a *agentInspection) wrap(body io.ReadCloser) io.ReadCloser {
 
 const agentPrefixLimit = 96 << 10
 
+// Report only what the gateway observed. A completed call does not prove
+// correct arguments or execution by the client. Never log the arguments.
+func agentRetryOutcome(t *qualityTail, delivered bool) string {
+	if !delivered {
+		return "delivery_failed"
+	}
+	if t == nil {
+		return "unconfirmed"
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st := t.state
+	switch {
+	case !st.completed || st.continuation == nil || st.continuation.invalid:
+		return "unconfirmed"
+	case st.completedClientTool:
+		return "tool_call"
+	case st.toolCall || st.clientToolOutput || st.nonTextOutput || st.otherOutput:
+		return "unconfirmed"
+	case st.continuation.missedAction:
+		return "repeated_promise"
+	case st.continuation.textRunes > 0:
+		return "text_only"
+	default:
+		return "unconfirmed"
+	}
+}
+
 // Release immediately on tools, reasoning or unknown content. Limit the wait
 // for the end of a short answer from the first visible text, not from headers.
 // On every exit replay exactly the bytes read, including any deferred error.
