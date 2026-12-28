@@ -92,12 +92,23 @@ func inventoryProbe(seed uint64) ([]byte, map[string]inventoryAnswer) {
 }
 
 func inventoryProbeWithRows(seed uint64, rowCount int) ([]byte, map[string]inventoryAnswer) {
+	return generateInventory(seed, rowCount, false)
+}
+
+// A progress follow-up is a different task from a turn ending with tool
+// output. Keep the ordinary and calibrated probes byte-for-byte unchanged.
+func generateInventory(seed uint64, rowCount int, followup bool) ([]byte, map[string]inventoryAnswer) {
 	type obj = map[string]any
+	completed := 2
+	if followup {
+		completed = 22 // 66 paired calls, just over the long-history threshold.
+	}
 	rng := rand.New(rand.NewPCG(seed, 173))
 	names := []string{"lookup_north", "lookup_central", "lookup_south"}
 	tools := []obj{}
 	var prompt strings.Builder
-	var tickets, answers [3]map[string]string
+	tickets := make([]map[string]string, completed+1)
+	answers := make([]map[string]string, completed+1)
 	want := map[string]inventoryAnswer{}
 	for i := range tickets {
 		tickets[i] = map[string]string{}
@@ -110,7 +121,7 @@ func inventoryProbeWithRows(seed uint64, rowCount int) ([]byte, map[string]inven
 		}
 		tools = append(tools, obj{"type": "function", "name": name, "description": "Validate this warehouse's ticket. Supply units = opening + received - shipped + adjustment.", "parameters": obj{"type": "object", "properties": props, "required": []string{"batch", "row", "units"}, "additionalProperties": false}})
 		fmt.Fprintf(&prompt, "ORIGINAL %s INVENTORY\n", name)
-		rows := rng.Perm(rowCount)[:3]
+		rows := rng.Perm(rowCount)[:len(tickets)]
 		for i := 0; i < rowCount; i++ {
 			a, b, c := 500+rng.IntN(500), 100+rng.IntN(300), 100+rng.IntN(300)
 			fmt.Fprintf(&prompt, "row=%03d | opening=%d | received=%d | shipped=%d\n", i+1, a, b, c)
@@ -123,18 +134,18 @@ func inventoryProbeWithRows(seed uint64, rowCount int) ([]byte, map[string]inven
 				tickets[j][name] = fmt.Sprintf("OPEN TICKET | tool=%s | batch=%d | row=%d | adjustment=+%d", name, ticket.Batch, ticket.Row, adjustment)
 				raw, _ := json.Marshal(ticket)
 				answers[j][name] = string(raw)
-				if j == 2 {
+				if j == completed {
 					want[name] = ticket
 				}
 			}
 		}
 	}
-	prompt.WriteString("Run a read-only inventory audit for batches 18 through 22. For each batch call all three functions exactly once in parallel, one per warehouse. Send only function calls. Use the newest OPEN TICKET for each warehouse. Read its row in that warehouse's ORIGINAL table. Calculate exact integer units = opening + received - shipped + adjustment. Never repeat a completed batch.\n")
+	fmt.Fprintf(&prompt, "Run a read-only inventory audit for batches 18 through %d. For each batch call all three functions exactly once in parallel, one per warehouse. Send only function calls. Use the newest OPEN TICKET for each warehouse. Read its row in that warehouse's ORIGINAL table. Calculate exact integer units = opening + received - shipped + adjustment. Never repeat a completed batch.\n", 18+completed+2)
 	for _, name := range names {
 		prompt.WriteString(tickets[0][name] + "\n")
 	}
 	history := []obj{{"type": "message", "role": "user", "content": []obj{{"type": "input_text", "text": prompt.String()}}}}
-	for i := 0; i < 2; i++ {
+	for i := range completed {
 		var receipts []obj
 		for _, name := range names {
 			id := fmt.Sprintf("call_%d_%s", i, name)
@@ -142,6 +153,12 @@ func inventoryProbeWithRows(seed uint64, rowCount int) ([]byte, map[string]inven
 			receipts = append(receipts, obj{"type": "function_call_output", "call_id": id, "output": fmt.Sprintf("Completed validation of batch %d. VALIDATED.\n%s", 18+i, tickets[i+1][name])})
 		}
 		history = append(history, receipts...)
+	}
+	if followup {
+		history = append(history,
+			obj{"type": "message", "role": "assistant", "content": "I have checked the next open tickets. I will submit the three validations now."},
+			obj{"type": "message", "role": "user", "content": "Finished checking? Continue now. Call all three functions for the next open batch in this turn. Do not send a status report."},
+		)
 	}
 	body, _ := json.Marshal(obj{"model": "grok-4.7", "stream": true, "store": false, "input": history, "tools": tools, "tool_choice": "auto", "parallel_tool_calls": true, "include": []string{"reasoning.encrypted_content"}, "reasoning": obj{"effort": "xhigh", "summary": "concise"}, "max_output_tokens": 4096})
 	return body, want

@@ -429,4 +429,67 @@ func TestToolFollowupStreamsOnce(t *testing.T) {
 	if err != nil || string(got) != reply || len(f.adapter.Attempts()) != 1 || len(f.service.continuationCheck.queue) != 1 {
 		t.Fatalf("read=%v attempts=%v checks=%d", err, f.adapter.Attempts(), len(f.service.continuationCheck.queue))
 	}
+	job := <-f.service.continuationCheck.queue
+	f.adapter.responses[job.target.id] = append(f.adapter.responses[job.target.id], scriptedBuildResponse{
+		status: 200, body: continuationSSE("review", continuationText, 0),
+	})
+	grade, _, attempts := f.service.verifyContinuation(t.Context(), job.target, job)
+	if grade != probeWrongTool || attempts != 1 || len(f.adapter.requestBodies) != 2 || f.adapter.Attempts()[1] != f.credentials[0].ID {
+		t.Fatal("expected one independent check on the same account")
+	}
+	probe := f.adapter.requestBodies[1]
+	if !inspectQualityRequest(probe, 8).shortFollowup || bytes.Contains(probe, []byte("Did you compare them?")) {
+		t.Fatal("check did not reproduce the follow-up independently")
+	}
+}
+
+func TestProgressFollowupInventory(t *testing.T) {
+	body, want := generateInventory(42, 650, true)
+	var req struct{ Input []map[string]any }
+	if json.Unmarshal(body, &req) != nil || len(req.Input) != 135 || len(want) != 3 ||
+		req.Input[133]["role"] != "assistant" || req.Input[134]["role"] != "user" {
+		t.Fatal("invalid progress follow-up")
+	}
+	for i := 1; i <= 132; i += 6 {
+		for k := i; k < i+3; k++ {
+			if req.Input[k]["type"] != "function_call" || req.Input[k+3]["type"] != "function_call_output" ||
+				req.Input[k]["call_id"] != req.Input[k+3]["call_id"] {
+				t.Fatal("broken historical tool result")
+			}
+		}
+	}
+	var output []string
+	for name, a := range want {
+		if a.Batch != 40 || a.Row < 1 || a.Row > 650 || a.Units <= 0 {
+			t.Fatal("invalid open ticket")
+		}
+		args, _ := json.Marshal(a)
+		output = append(output, fmt.Sprintf(`{"type":"function_call","call_id":%q,"name":%q,"arguments":%q}`, name, name, string(args)))
+	}
+	stream := []byte(continuationSSE("review", strings.Join(output, ","), 0))
+	if got, _, retry := scanGeneratedInventory(stream, body, want, &continuationSample{}, 25000); got != probePassed || retry {
+		t.Fatal("exact result should pass even without reasoning")
+	}
+}
+
+func TestBuildZeroToolPairAcrossUserFollowup(t *testing.T) {
+	for _, first := range []struct {
+		long      bool
+		reasoning int
+		queued    int
+	}{{true, 0, 1}, {false, 0, 0}, {true, 50, 0}} {
+		s := NewService(nil, nil, nil, nil, nil, nil, nil, 1)
+		s.ConfigureContinuationCheck("verify")
+		c := account.Credential{ID: 42, Provider: account.ProviderBuild}
+		for i, tokens := range []int{first.reasoning, 0} {
+			st := &qualityScanState{protocol: qualityProtocolResponses, continuation: &continuationSample{
+				firstTurn: i == 0, shortFollowup: i == 0 && first.long,
+			}}
+			ObserveQualityChunk(st, []byte(continuationSSE(fmt.Sprint("id", i), continuationCall, tokens)))
+			s.observeContinuation(&qualityTail{state: st}, c, 1, "", clientkey.AccountScope{})
+			if len(s.continuationCheck.queue) != i*first.queued {
+				t.Fatalf("unexpected probe after turn %d, history=%+v", i, s.continuationCheck.history)
+			}
+		}
+	}
 }

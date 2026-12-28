@@ -125,6 +125,8 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		return
 	}
 	signal := withoutSummary
+	zero := st.finalZeroReasoningOutput != nil && st.reasoningTokens == 0 && st.encryptedBytes == 0 &&
+		!st.hasReasoningDelta && !st.hasReasoningSnapshot && !st.continuation.streamedSummary
 	switch {
 	case (st.continuation.eligible || st.continuation.buildRequired) && st.awaitToolChoice && st.completedTextOnly &&
 		!st.toolCall && !st.clientToolOutput && !st.nonTextOutput:
@@ -134,9 +136,7 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		return
 	case st.continuation.shortFollowup && st.continuation.eligible &&
 		st.continuation.textRunes > 0 && st.continuation.textRunes < 256 &&
-		st.finalZeroReasoningOutput != nil && st.reasoningTokens == 0 && st.encryptedBytes == 0 &&
-		!st.hasReasoningDelta && !st.hasReasoningSnapshot && !st.continuation.streamedSummary &&
-		!st.nonTextOutput && !st.toolCall && !st.clientToolOutput && !st.awaitToolChoice:
+		zero && !st.nonTextOutput && !st.toolCall && !st.clientToolOutput && !st.awaitToolChoice:
 		// A short status answer can be legitimate. Check the account with
 		// independent data, never replay the user's work or force a tool.
 		signal = shortFollowupStop
@@ -148,13 +148,17 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		// Only count the completed message once, regardless of delta boundaries.
 		signal = textWithoutSummary
 	case st.continuation.firstTurn:
-		return
+		// A new user follow-up can itself produce the first of two
+		// zero-reasoning Build calls. Do not probe on that call alone.
+		if c.Provider != account.ProviderBuild || !st.continuation.shortFollowup || !st.continuation.tool || st.nonTextOutput || !zero {
+			return
+		}
+		signal = zeroTool
 	case st.continuation.streamedSummary:
 		signal = withSummary
 	case !st.continuation.tool || st.nonTextOutput:
 		return
-	case st.finalZeroReasoningOutput != nil && st.reasoningTokens == 0 && st.encryptedBytes == 0 &&
-		!st.hasReasoningDelta && !st.hasReasoningSnapshot:
+	case zero:
 		signal = zeroTool
 	}
 	target := continuationTarget{c.Provider, c.ID, route, quota, scope}
@@ -299,21 +303,24 @@ func (s *Service) verifyContinuation(ctx context.Context, t continuationTarget, 
 		mode = pinnedContinuationRecovery
 	}
 	started := time.Now()
-	fixed := job != nil && job.signal == repeatedMissingSummary
-	result, usage, retry := s.probeContinuation(ctx, t, mode, fixed)
+	var signal continuationSignal
+	if job != nil {
+		signal = job.signal
+	}
+	result, usage, retry := s.probeContinuation(ctx, t, mode, signal)
 	if !retry || ctx.Err() != nil || job != nil && !s.continuationCheck.current(job, false) {
 		return result, usage, 1
 	}
 	s.logger.Info("continuation_check_retry", "account_id", t.id, "provider", t.provider, "recovery", job == nil,
 		"first_attempt_ms", time.Since(started).Milliseconds(), "retry_timeout_ms", thinkingRecoveryTimeout.Milliseconds(),
 		"outcome", result, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
-	result, usage, _ = s.probeContinuation(ctx, t, mode, false)
+	result, usage, _ = s.probeContinuation(ctx, t, mode, signal)
 	return result, usage, 2
 }
 
 // Dedicated selector lease, no client data, no fallback account or replay.
 // The probe consumes upstream quota, never the triggering client's balance.
-func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, mode pinnedMode, fixed bool) (probeOutcome, Usage, bool) {
+func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, mode pinnedMode, signal continuationSignal) (probeOutcome, Usage, bool) {
 	ctx, cancel := context.WithTimeout(ctx, thinkingRecoveryTimeout)
 	defer cancel()
 	fail := probeInconclusive
@@ -337,10 +344,11 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 		c.BuildRouteMode = account.BuildRouteBuild
 	}
 	seed := rand.Uint64()
+	fixed := signal == repeatedMissingSummary
 	if fixed {
 		seed = inventoryReferenceSeed
 	}
-	body, want := inventoryProbe(seed)
+	body, want := generateInventory(seed, 650, signal == shortFollowupStop)
 	id := newAuditEventID()
 	monitorLimits := mode == pinnedContinuationRecovery && s.pool.inspectionEnabled()
 	resp, err := adapter.ForwardResponse(ctx, provider.ResponseResourceRequest{
