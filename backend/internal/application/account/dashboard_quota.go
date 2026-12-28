@@ -87,13 +87,15 @@ func (s *Service) RefreshDashboardQuota(ctx context.Context, id uint64) error {
 	if !ok {
 		return s.refreshLegacyQuotaForDashboard(ctx, credential)
 	}
-	_, err, _ = s.quotaSyncs.Do("dashboard:"+strconv.FormatUint(sourceID, 10), func() (any, error) {
+	// Coalesce only the shared SSO read. Legacy quota endpoints and writes
+	// belong to the individual caller, even when the Web source is shared.
+	readFailed, err, _ := s.quotaSyncs.Do("dashboard:"+strconv.FormatUint(sourceID, 10), func() (any, error) {
 		source, err := s.accounts.Get(ctx, sourceID)
 		if err != nil {
 			return nil, mapRepositoryError(err)
 		}
 		if source.AuthType != accountdomain.AuthTypeSSO || source.AuthStatus != accountdomain.AuthStatusActive || source.EncryptedAccessToken == "" {
-			return nil, s.refreshLegacyQuotaForDashboard(ctx, credential)
+			return true, provider.ErrDashboardQuotaUnavailable
 		}
 		fingerprint := security.HashToken(source.EncryptedAccessToken)
 		quota, err := reader.ReadDashboardQuota(ctx, source)
@@ -101,17 +103,27 @@ func (s *Service) RefreshDashboardQuota(ctx context.Context, id uint64) error {
 			err = provider.ErrDashboardQuotaUnavailable
 		}
 		if err != nil {
-			// Cancellation is not evidence that the upstream data is unavailable.
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if dashboardQuotaFallbackAllowed(err) {
-				return nil, s.refreshLegacyQuotaForDashboard(ctx, credential)
+			// A temporary network error says nothing about the last good snapshot.
+			if errors.Is(err, provider.ErrUnauthorized) && !errors.Is(err, provider.ErrConsoleUnlinked) {
+				if clearErr := store.ClearDashboardQuota(ctx, sourceID, fingerprint); clearErr != nil {
+					return nil, errors.Join(err, clearErr)
+				}
 			}
-			return nil, errors.Join(err, store.ClearDashboardQuota(ctx, sourceID, fingerprint))
+			return true, err
 		}
 		return nil, store.SaveDashboardQuota(ctx, sourceID, fingerprint, quota)
 	})
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	if readFailed == true && (dashboardQuotaFallbackAllowed(err) || credential.Provider == accountdomain.ProviderBuild) {
+		// Build has independent OAuth credentials. A blocked Web source
+		// must not prevent the owner from reading their own weekly usage.
+		return s.refreshLegacyQuotaForDashboard(ctx, credential)
+	}
 	return err
 }
 

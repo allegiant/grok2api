@@ -1938,6 +1938,11 @@ func TestOnDemandClearanceRefreshesOnlyAfterRejection(t *testing.T) {
 	first.InvalidateClearance()
 	first.Release()
 
+	_, err = manager.Acquire(WithoutBrowserRefresh(context.Background()), domain.ScopeConsole, "account")
+	if !errors.Is(err, domain.ErrClearanceBusy) || solver.calls != 0 {
+		t.Fatalf("background refresh err=%v calls=%d", err, solver.calls)
+	}
+
 	second, err := manager.Acquire(context.Background(), domain.ScopeConsole, "account")
 	if err != nil {
 		t.Fatal(err)

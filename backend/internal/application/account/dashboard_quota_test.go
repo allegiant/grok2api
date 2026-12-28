@@ -169,3 +169,75 @@ func (s *legacyWebQuotaAdapter) SyncQuotaMode(_ context.Context, _ accountdomain
 	}
 	return s.snapshot.Windows[0], nil
 }
+
+func TestBuildQuotaCatchupRefreshesExpiredWeekAndSkipsCurrentBilling(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	s, value, adapter := newCredentialRefreshTestService(t, now)
+	s.now = func() time.Time { return now }
+	b := accountdomain.Billing{AccountID: value.ID, SyncedAt: now.Add(-time.Hour),
+		UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY", UsagePeriodEnd: now.Format(time.RFC3339), CreditUsagePercent: 81}
+	if err := s.accounts.SaveBilling(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	b.UsagePeriodEnd = now.Add(7 * 24 * time.Hour).Format(time.RFC3339)
+	b.CreditUsagePercent = 23
+	b.SyncedAt = now
+	adapter.billing = b
+	next, attempted, err := s.refreshNextBuildQuota(ctx, 0)
+	if err != nil || !attempted || next != value.ID {
+		t.Fatalf("refresh next=%d attempted=%v err=%v", next, attempted, err)
+	}
+	saved, err := s.accounts.GetBilling(ctx, value.ID)
+	if err != nil || saved.CreditUsagePercent != 23 || saved.IsPaid() || saved.HasInferredFreeProfileSignal() {
+		t.Fatalf("weekly usage must not establish a plan: %+v err=%v", saved, err)
+	}
+	if next, attempted, err = s.refreshNextBuildQuota(ctx, 0); err != nil || next != 0 || attempted || adapter.billingCount.Load() != 1 {
+		t.Fatalf("fresh billing was retried next=%d attempted=%v err=%v", next, attempted, err)
+	}
+	s.now = func() time.Time { return now.Add(24 * time.Hour) }
+	adapter.billingErr = provider.ErrEgressBlocked
+	if next, attempted, err = s.refreshNextBuildQuota(ctx, 0); !errors.Is(err, provider.ErrEgressBlocked) || next != value.ID || !attempted {
+		t.Fatalf("failure should advance the cursor next=%d attempted=%v err=%v", next, attempted, err)
+	}
+}
+
+func TestDashboardBlockedRetainsSnapshotAndFallsBackOnlyForBuild(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	s, value, adapter := newCredentialRefreshTestService(t, now)
+	repo := s.accounts.(*relational.AccountRepository)
+	web, _, err := repo.UpsertByIdentity(ctx, accountdomain.Credential{
+		Provider: accountdomain.ProviderWeb, AuthType: accountdomain.AuthTypeSSO, Name: "test-web", SourceKey: "web",
+		EncryptedAccessToken: "test-web-credential", AuthStatus: accountdomain.AuthStatusActive, Enabled: true, UserID: "link",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value.UserID = "link"
+	if _, _, err = repo.UpsertByIdentity(ctx, value); err != nil {
+		t.Fatal(err)
+	}
+	if err = repo.ReconcileProviderLinks(ctx, value.ID); err != nil {
+		t.Fatal(err)
+	}
+	source := &dashboardQuotaReaderStub{quota: accountdomain.DashboardQuota{PlanName: "Free", BudgetCents: 100, UsedCents: 15, ResetAt: now.Add(time.Hour), SyncedAt: now}}
+	s.providers = provider.NewRegistry(adapter, source)
+	if err = s.RefreshDashboardQuota(ctx, value.ID); err != nil || source.source != web.ID {
+		t.Fatalf("missing link source=%d err=%v", source.source, err)
+	}
+	if _, attempted, err := s.refreshNextBuildQuota(ctx, 0); err != nil || attempted {
+		t.Fatalf("fresh dashboard was retried: %v", err)
+	}
+	source.err = provider.ErrEgressBlocked
+	if err = s.RefreshDashboardQuota(ctx, web.ID); !errors.Is(err, provider.ErrEgressBlocked) {
+		t.Fatalf("web error=%v", err)
+	}
+	if err = s.RefreshDashboardQuota(ctx, value.ID); err != nil || adapter.billingCount.Load() != 1 {
+		t.Fatalf("independent billing calls=%d err=%v", adapter.billingCount.Load(), err)
+	}
+	snaps, err := repo.GetDashboardQuotas(ctx, []uint64{web.ID})
+	if err != nil || snaps[web.ID].UsedCents != 15 {
+		t.Fatalf("transient error discarded valid dashboard: %v %v", snaps, err)
+	}
+}

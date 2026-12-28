@@ -4,16 +4,26 @@ import { useTranslation } from "react-i18next";
 
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { AccountDTO, BillingDTO, DashboardQuotaDTO, QuotaDTO } from "@/features/accounts/accounts-api";
+import { currentWindows, weeklyBillingState } from "./quota-freshness";
 import { cn } from "@/shared/lib/cn";
 import { formatDateTime, formatNumber, formatTokenMillions } from "@/shared/lib/format";
 
 export function AccountQuota({ quota, billing, locale }: { quota: QuotaDTO; billing?: BillingDTO; locale: string }) {
   const { t } = useTranslation();
-  if (quota.type === "unknown") {
-    return <span className="text-xs text-muted-foreground">{t("accountType.pending")}</span>;
+  // The billing endpoint can return a valid week without a subscription tier.
+  // Keep an authoritative exhaustion notice ahead of a previous usage sample.
+  const week = weeklyBillingState(billing);
+  const monthly = quota.type === "paid" && quota.unit !== "percent" && quota.limit > 0;
+  if (quota.source !== "upstreamExhaustion" && !monthly) {
+    if (week === "expired" || week === "missing") {
+      return <span className="text-xs text-muted-foreground">{t(week === "expired" ? "dashboardQuota.expired" : "dashboardQuota.missing")}</span>;
+    }
   }
-  if (quota.type !== "free") {
-    return <BuildQuota quota={quota} billing={billing} locale={locale} />;
+  if (quota.type === "paid" || (week === "current" && quota.source !== "upstreamExhaustion")) {
+    return <BuildQuota quota={quota} billing={billing} locale={locale} weekly={week === "current" || (week === "none" && quota.unit === "percent")} />;
+  }
+  if (quota.type === "unknown") {
+    return <span className="text-xs text-muted-foreground">{t(billing ? "dashboardQuota.missing" : "accounts.quotaNotSynced")}</span>;
   }
 
   const percent = Math.min(100, Math.max(0, quota.usagePercent));
@@ -55,16 +65,15 @@ export function AccountQuota({ quota, billing, locale }: { quota: QuotaDTO; bill
   );
 }
 
-function BuildQuota({ quota, billing, locale }: { quota: QuotaDTO; billing?: BillingDTO; locale: string }) {
+function BuildQuota({ quota, billing, locale, weekly: hasWeekly }: { quota: QuotaDTO; billing?: BillingDTO; locale: string; weekly: boolean }) {
   const { t } = useTranslation();
   const percentageQuota = quota.unit === "percent";
-  const hasWeekly = percentageQuota || billing?.usagePeriodType === "USAGE_PERIOD_TYPE_WEEKLY";
-  const hasMonthly = !percentageQuota && quota.limit > 0;
+  const hasMonthly = quota.type === "paid" && !percentageQuota && quota.limit > 0;
   if (!hasWeekly && !hasMonthly) return <span className="text-xs text-muted-foreground">{t("accounts.paidQuotaUsage")}</span>;
 
   const weeklyPercent = Math.max(0, Math.min(100, percentageQuota ? quota.usagePercent : (billing?.creditUsagePercent ?? 0)));
   const monthlyPercent = Math.max(0, Math.min(100, quota.usagePercent));
-  const weeklyPeriodEnd = quota.periodEnd ?? billing?.usagePeriodEnd;
+  const weeklyPeriodEnd = billing?.usagePeriodEnd ?? quota.periodEnd;
   return (
     <div className="w-full min-w-0 space-y-1.5">
       <div className={cn("grid w-full min-w-0 divide-x divide-border/70", hasWeekly && hasMonthly ? "grid-cols-2" : "grid-cols-1")}>
@@ -72,7 +81,7 @@ function BuildQuota({ quota, billing, locale }: { quota: QuotaDTO; billing?: Bil
           <Tooltip>
             <TooltipTrigger asChild>
               <button type="button" className="min-w-0 px-2 text-left font-normal first:pl-0 last:pr-0">
-                <div className="flex items-center justify-between gap-1 text-[11px]"><span className="truncate text-muted-foreground">{t("accounts.weeklyQuota")}</span><span className="shrink-0 tabular-nums">{formatNumber(weeklyPercent, locale, 1)}%</span></div>
+                <div className="flex items-center justify-between gap-1 text-[11px]"><span className="truncate text-muted-foreground">{t("dashboardQuota.weeklyUsed")}</span><span className="shrink-0 tabular-nums">{formatNumber(weeklyPercent, locale, 1)}%</span></div>
                 <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full bg-primary" style={{ width: `${weeklyPercent}%` }} /></div>
               </button>
             </TooltipTrigger>
@@ -120,8 +129,10 @@ function imagineWindowsOf(windows: WebQuotaWindow[]): WebQuotaWindow[] {
 // pool into the three Console modes, so render it once as dollars.
 export function ConsoleQuota({ windows, locale }: { windows: NonNullable<AccountDTO["quotaWindows"]>; locale: string }) {
   const { t } = useTranslation();
+  const current = currentWindows(windows);
+  if (windows.length && !current.length) return <span className="text-xs text-muted-foreground">{t("dashboardQuota.expired")}</span>;
   const window = ["console", "console_image", "console_video"]
-    .map((mode) => windows.find((item) => item.mode === mode))
+    .map((mode) => current.find((item) => item.mode === mode))
     .find((item) => item !== undefined);
   if (!window) return <span className="text-xs text-muted-foreground">{t("accounts.quotaNotSynced")}</span>;
   const usedCents = Math.max(0, window.total - window.remaining);
@@ -150,8 +161,10 @@ export function ConsoleQuota({ windows, locale }: { windows: NonNullable<Account
 export function WebQuota({ windows, locale, tier }: { windows: NonNullable<AccountDTO["quotaWindows"]>; locale: string; tier?: AccountDTO["webTier"] }) {
   const { t } = useTranslation();
   if (windows.length === 0) return <span className="text-xs text-muted-foreground">{t("accounts.quotaNotSynced")}</span>;
-  const windowsByMode = new Map(windows.map((window) => [window.mode, window]));
-  const imagineWindows = imagineWindowsOf(windows);
+  const current = currentWindows(windows);
+  if (!current.length) return <span className="text-xs text-muted-foreground">{t("dashboardQuota.expired")}</span>;
+  const windowsByMode = new Map(current.map((window) => [window.mode, window]));
+  const imagineWindows = imagineWindowsOf(current);
   const weekly = windowsByMode.get("weekly");
 
   const mainBlock = (() => {

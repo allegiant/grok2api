@@ -3526,7 +3526,11 @@ func (s *Service) wakeQuotaRefreshRecovery() {
 // RunQuotaRefresh uses a fixed worker set to avoid unbounded goroutine creation.
 func (s *Service) RunQuotaRefresh(ctx context.Context) {
 	var workers sync.WaitGroup
-	workers.Add(managedTaskWorkerCeiling + 1)
+	workers.Add(managedTaskWorkerCeiling + 2)
+	go func() {
+		defer workers.Done()
+		s.runBuildQuotaCatchup(ctx)
+	}()
 	for range managedTaskWorkerCeiling {
 		go func() {
 			defer workers.Done()

@@ -79,7 +79,6 @@ import {
   type BuildConversionInput,
   type BuildConversionStrategy,
   type BuildDetectItemDTO,
-  type QuotaDTO,
   type WebConsoleSyncInput,
   type WebAccountScriptActions,
   type WebAccountScriptsInput,
@@ -1493,7 +1492,7 @@ export function AccountsPage() {
                     <TableCell className="px-2"><Checkbox checked={selected.has(account.id)} onCheckedChange={(checked) => toggleAccount(account.id, checked === true)} aria-label={t("common.selectItem", { name: account.name })} /></TableCell>
 	                    <TableCell className="min-w-0"><AccountNameCell account={account} /></TableCell>
                     <TableCell className="text-center">
-                      {account.dashboardQuota ? <span className="block truncate text-xs" title={account.dashboardQuota.planName}>{account.dashboardQuota.planName}</span> : provider === "grok_web" ? <WebAccountType tier={account.webTier} /> : provider === "grok_console" ? <AccountTypeText label={t("accountType.console")} variant="free" /> : <AccountType quota={account.quota} />}
+                      {account.dashboardQuota ? <span className="block truncate text-xs" title={account.dashboardQuota.planName}>{account.dashboardQuota.planName}</span> : provider === "grok_web" ? <WebAccountType tier={account.webTier} /> : provider === "grok_console" ? <AccountTypeText label={t("accountType.console")} variant="free" /> : <AccountType quota={account.quota} billing={account.billing} />}
                     </TableCell>
                     <TableCell className="text-center whitespace-nowrap"><AccountStatus account={account} /></TableCell>
                     <TableCell className={provider === "grok_build" ? undefined : "px-6"}>
@@ -2328,10 +2327,13 @@ function WebAccountType({ tier }: { tier?: AccountDTO["webTier"] }) {
   return <AccountTypeText label={label} variant={tier === "basic" ? "free" : "default"} />;
 }
 
-function AccountType({ quota }: { quota: QuotaDTO }) {
+function AccountType({ quota, billing }: Pick<AccountDTO, "quota" | "billing">) {
   const { t } = useTranslation();
   if (quota.type === "unknown") {
-    return <AccountTypeText label={t("accountType.pending")} title={t("accountType.pendingDescription")} variant="muted" />;
+    return <AccountTypeText label={t(billing ? "accountType.pending" : "dashboardQuota.pending")} title={t(billing ? "accountType.pendingDescription" : "accounts.quotaNotSynced")} variant="muted" />;
+  }
+  if (quota.type === "free" && quota.source === "billingProfile" && !billing?.planName && !billing?.planCode) {
+    return <AccountTypeText label={t("dashboardQuota.inferredFree")} title={t("dashboardQuota.inferredDescription")} variant="muted" />;
   }
   const isFree = quota.type === "free";
   const label = isFree ? t("accountType.free") : t("accountType.paid");

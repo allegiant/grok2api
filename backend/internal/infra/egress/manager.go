@@ -1769,6 +1769,14 @@ func (m *Manager) clearanceMode() string {
 	return m.clearanceConfig.Mode
 }
 
+type noBrowserRefreshKey struct{}
+
+// WithoutBrowserRefresh allows normal requests with existing session state,
+// but background quota maintenance must never start a browser.
+func WithoutBrowserRefresh(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noBrowserRefreshKey{}, true)
+}
+
 func (m *Manager) ensureClearance(ctx context.Context, node domain.Node, proxyURL, existingCookies, existingUserAgent, key string, persist bool) (string, string, error) {
 	m.clearanceMu.Lock()
 	cfg := m.clearanceConfig
@@ -1839,6 +1847,9 @@ func (m *Manager) ensureClearance(ctx context.Context, node domain.Node, proxyUR
 	}
 	m.clearanceMu.Unlock()
 
+	if ctx.Value(noBrowserRefreshKey{}) == true {
+		return "", "", domain.ErrClearanceBusy
+	}
 	result, err, _ := m.clearanceLoads.Do(key, func() (any, error) {
 		return m.refreshNode(ctx, node, proxyURL, key, persist, forceRefresh, refreshAfter)
 	})

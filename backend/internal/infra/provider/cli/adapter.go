@@ -1128,6 +1128,16 @@ func (a *Adapter) modelCatalogChanged(accountID uint64, etag string) bool {
 	return current != etag
 }
 
+type billingHTTPError struct {
+	endpoint string
+	status   int
+}
+
+func (e billingHTTPError) Error() string {
+	return fmt.Sprintf("上游%s接口返回 %d", e.endpoint, e.status)
+}
+func (e billingHTTPError) HTTPStatusCode() int { return e.status }
+
 func (a *Adapter) GetBilling(ctx context.Context, credential account.Credential) (account.Billing, error) {
 	ctx, cancel := context.WithTimeout(ctx, buildControlTimeout)
 	defer cancel()
@@ -1141,10 +1151,24 @@ func (a *Adapter) GetBilling(ctx context.Context, credential account.Credential)
 	}
 	// A weekly quota at 0% usage cannot distinguish Free from a newly activated paid plan.
 	// The official CLI uses /user?include=subscription for the live subscription tier, then falls back to the JWT tier.
-	if tier, tierErr := a.getSubscriptionTier(ctx, credential, accessToken); tierErr == nil && tier != "" {
+	tier, tierErr := a.getSubscriptionTier(ctx, credential, accessToken)
+	if tierErr == nil && tier != "" {
 		billing.PlanName = tier
 	} else if billing.PlanCode == "" && billing.PlanName == "" {
 		billing.PlanName = subscriptionTierFromJWT(accessToken)
+		if billing.PlanName == "" && a.logger != nil {
+			// Do not log subscription payloads, account identifiers, or transport errors.
+			reason := "no_tier"
+			switch {
+			case errors.Is(tierErr, context.DeadlineExceeded):
+				reason = "timeout"
+			case provider.ErrorHTTPStatusOrZero(tierErr) > 0:
+				reason = "http_error"
+			case tierErr != nil:
+				reason = "read_error"
+			}
+			a.logger.Info("build_billing_plan_unresolved", "reason", reason, "status", provider.ErrorHTTPStatusOrZero(tierErr))
+		}
 	}
 	billing.AccountID = credential.ID
 	billing.SyncedAt = time.Now().UTC()
@@ -1452,7 +1476,7 @@ func (a *Adapter) getBilling(ctx context.Context, credential account.Credential,
 		return account.Billing{}, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return account.Billing{}, fmt.Errorf("上游 Billing 接口返回 %d", resp.StatusCode)
+		return account.Billing{}, billingHTTPError{" Billing ", resp.StatusCode}
 	}
 	return parseBilling(body)
 }
@@ -1481,7 +1505,28 @@ func (a *Adapter) getSubscriptionTier(ctx context.Context, credential account.Cr
 		return "", err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("上游订阅接口返回 %d", resp.StatusCode)
+		return "", billingHTTPError{"订阅", resp.StatusCode}
 	}
-	return parseSubscriptionTier(body)
+	tier, err := parseSubscriptionTier(body)
+	if err == nil && tier == "" && a.logger != nil {
+		// Log only fixed schema categories, never the user payload or arbitrary keys.
+		var data map[string]any
+		_ = json.Unmarshal(body, &data)
+		user, _ := data["user"].(map[string]any)
+		a.logger.Info("build_subscription_tier_missing",
+			"root", tierFieldState(data), "user", tierFieldState(user))
+	}
+	return tier, err
+}
+
+func tierFieldState(fields map[string]any) string {
+	if fields == nil {
+		return "absent"
+	}
+	for _, key := range []string{"subscriptionTier", "subscription_tier", "subscription", "tier", "plan", "planName", "plan_name", "subscriptions"} {
+		if v, exists := fields[key]; exists {
+			return fmt.Sprintf("%s:%T", key, v)
+		}
+	}
+	return "no_field"
 }

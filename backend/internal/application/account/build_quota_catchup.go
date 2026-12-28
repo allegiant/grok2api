@@ -1,0 +1,118 @@
+package account
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
+	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
+)
+
+// Build has no quota-window recovery queue. Walk enabled accounts in ID order,
+// including failures in the cursor so a blocked account cannot starve the pool.
+// One worker, at most one account per tick, no model calls or browser launches.
+func (s *Service) runBuildQuotaCatchup(ctx context.Context) {
+	if s.providers == nil || s.accounts == nil {
+		return
+	}
+	if _, ok := s.providers.Billing(accountdomain.ProviderBuild); !ok {
+		return
+	}
+	var afterID uint64
+	var synced, failed int
+	timer := time.NewTimer(20 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		start := time.Now()
+		work, cancel := context.WithTimeout(infraegress.WithoutBrowserRefresh(ctx), 30*time.Second)
+		next, attempted, err := s.refreshNextBuildQuota(work, afterID)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		afterID = next
+		if err != nil {
+			failed++
+		} else if attempted {
+			synced++
+		}
+		delay := max(0, 6*time.Second-time.Since(start))
+		status := provider.ErrorHTTPStatusOrZero(err)
+		limited := status == http.StatusTooManyRequests || status == http.StatusPaymentRequired
+		if afterID == 0 || (err != nil && !attempted) || synced+failed >= 20 || limited {
+			s.logger.Info("build_quota_catchup", "synced", synced, "failed", failed, "complete", afterID == 0, "limited", limited)
+			synced, failed = 0, 0
+		}
+		if err != nil && !attempted {
+			delay = time.Minute
+		} else if afterID == 0 || limited {
+			delay = 30 * time.Minute
+		}
+		timer.Reset(delay)
+	}
+}
+
+func (s *Service) refreshNextBuildQuota(ctx context.Context, afterID uint64) (uint64, bool, error) {
+	if s.refreshLock != nil {
+		release, acquired, err := s.refreshLock.Acquire(ctx, "quota-refresh:build:catchup", time.Minute)
+		if err != nil || !acquired {
+			return afterID, false, err
+		}
+		defer release()
+	}
+	const pageSize = 50
+	rows, _, err := s.accounts.ListProviderAccountBatch(ctx, accountdomain.ProviderBuild, afterID, pageSize)
+	if err != nil {
+		return afterID, false, err
+	}
+	if len(rows) == 0 {
+		return 0, false, nil
+	}
+	ids := make([]uint64, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
+	billings, err := s.accounts.GetBillings(ctx, ids)
+	if err != nil {
+		return afterID, false, err
+	}
+	dashboards, err := s.loadDashboardQuotas(ctx, rows)
+	if err != nil {
+		return afterID, false, err
+	}
+	now := s.now()
+	for _, row := range rows {
+		if !row.Enabled || row.AuthStatus != accountdomain.AuthStatusActive {
+			continue
+		}
+		if d := currentDashboardQuota(row, dashboards, now); d != nil && d.SyncedAt.After(now.Add(-24*time.Hour)) {
+			continue
+		}
+		if freshBuildBilling(billings[row.ID], now) {
+			continue
+		}
+		return row.ID, true, s.RefreshDashboardQuota(ctx, row.ID)
+	}
+	if len(rows) < pageSize {
+		return 0, false, nil
+	}
+	return rows[len(rows)-1].ID, false, nil
+}
+
+func freshBuildBilling(b accountdomain.Billing, now time.Time) bool {
+	if !b.SyncedAt.After(now.Add(-24 * time.Hour)) {
+		return false
+	}
+	if b.UsagePeriodType != "USAGE_PERIOD_TYPE_WEEKLY" {
+		return true
+	}
+	end, err := time.Parse(time.RFC3339, b.UsagePeriodEnd)
+	return err == nil && end.After(now)
+}
