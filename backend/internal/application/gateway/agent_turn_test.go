@@ -147,7 +147,7 @@ func TestAgentTurnScope(t *testing.T) {
 		}{
 			{"请根据规范改好模拟界面，先读取再提交，不需要我再确认。", true},
 			{"请修改布局，但先等我确认", false},
-			{"对比完了吗", false}, {"请先别改，等我确认", false}, {"修改完了吗？", false}, {"只读检查", false}, {"怎么修改", false}, {"请修改表格", true}, {"那你改啊", true}, {"按它这个来", true}, {"fix the layout", true}, {"please explain how to fix it", false},
+			{"请调用工具的示例写一个", false}, {"对比完了吗", false}, {"请先别改，等我确认", false}, {"修改完了吗？", false}, {"只读检查", false}, {"怎么修改", false}, {"请修改表格", true}, {"那你改啊", true}, {"按它这个来", true}, {"fix the layout", true}, {"please explain how to fix it", false},
 		} {
 			q := inspectConversationQuality([]byte(agentInput(op, tc.prompt)), op, "grok-4.7", 8)
 			if q.agentAction != tc.action {
@@ -197,6 +197,40 @@ func TestAgentTurnCompatHistory(t *testing.T) {
 		edited := strings.ReplaceAll(body, "read_file", "edit_file")
 		if inspectConversationQuality([]byte(edited), op, "grok-4.7", 8).agentAction {
 			t.Errorf("%s permitted retry after edit", op)
+		}
+	}
+}
+
+func TestAgentTurnTextTool(t *testing.T) {
+	const body = `{"model":"grok-4.7","stream":false,"messages":[
+		{"role":"user","content":"请根据规范修改模拟界面。先用 read_file 查看 spec，然后调用 apply_layout，传入指定的 layout。"},
+		{"role":"assistant","tool_calls":[{"type":"function","id":"c_spec","function":{"name":"read_file","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"c_spec","content":"Required layout merge_table_v2."},
+		{"role":"assistant","content":"我按规范改成表格。"},{"role":"user","content":"对比完了吗"}],
+		"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{}}}},
+		{"type":"function","function":{"name":"apply_layout","parameters":{"type":"object","properties":{"layout":{"type":"string"}}}}}]}`
+	q := inspectConversationQuality([]byte(body), audit.OperationChat, "grok-4.7", 8)
+	if !q.agentAction || !q.agentTools["apply_layout"] {
+		t.Fatal("lost actionable follow-up")
+	}
+	const bad = "tool call apply_layout with layout is merge_table_v2"
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{bad, true}, {"Example: " + bad, false}, {"tool call unknown with layout is merge_table_v2", false},
+		{bad + "?", false}, {"I will explain the tool call apply_layout with layout is merge_table_v2", false},
+		{"布局已提交！", false},
+	} {
+		for _, stream := range []bool{true, false} {
+			wire := agentWire(t, stream, "tc", strings.Replace(continuationText, "done", tc.text, 1), 350)
+			a := &agentInspection{ctx: t.Context(), peek: true, stream: stream, sample: continuationSample{agentAction: true, agentTools: q.agentTools}}
+			out := a.wrap(io.NopCloser(strings.NewReader(wire)))
+			data, err := io.ReadAll(out)
+			out.Close()
+			if err != nil || string(data) != wire || a.missed != tc.want || a.textTool != tc.want {
+				t.Errorf("stream=%t text=%q retry=%t", stream, tc.text, a.missed)
+			}
 		}
 	}
 }

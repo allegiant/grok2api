@@ -16,6 +16,7 @@ type agentInspection struct {
 	sample       continuationSample
 	monitor      *qualityTail
 	missed       bool
+	textTool     bool
 	usage        Usage
 	responseID   string
 }
@@ -66,6 +67,8 @@ func agentRetryOutcome(t *qualityTail, delivered bool) string {
 		return "tool_call"
 	case st.toolCall || st.clientToolOutput || st.nonTextOutput || st.otherOutput:
 		return "unconfirmed"
+	case st.continuation.textTool:
+		return "tool_as_text"
 	case st.continuation.missedAction:
 		return "repeated_promise"
 	case st.continuation.textRunes > 0:
@@ -115,15 +118,22 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 				observeQualityResponses(st, append(event, '}'))
 			}
 			if st.continuation.invalid || st.toolCall || st.nonTextOutput || st.clientToolOutput || st.otherOutput ||
-				st.encryptedBytes > 0 || st.hasReasoningDelta || st.hasReasoningSnapshot || st.reasoningTokens > 0 ||
 				max(st.visibleRunes, st.aggregateRunes) >= 256 {
 				return newPrefixReplay(&buf, pump)
 			}
+			reasoned := st.encryptedBytes > 0 || st.hasReasoningDelta || st.hasReasoningSnapshot || st.reasoningTokens > 0
 			if st.terminal || part.err != nil {
-				if a.peek && st.completed && st.continuation.missedAction && st.finalZeroReasoningOutput != nil &&
+				// A reasoning count cannot turn plain text into a function call.
+				// Keep the explicit zero requirement for ordinary promises.
+				if a.peek && st.completed && st.continuation.missedAction &&
+					(st.continuation.textTool || !reasoned && st.finalZeroReasoningOutput != nil) &&
 					st.responseID != "" && len(st.responseID) <= 256 && len(bytes.TrimSpace(st.pending)) == 0 {
 					a.missed, a.usage, a.responseID = true, st.usage, st.responseID
+					a.textTool = st.continuation.textTool
 				}
+				return newPrefixReplay(&buf, pump)
+			}
+			if reasoned {
 				return newPrefixReplay(&buf, pump)
 			}
 			if !visible && st.hasVisibleText {

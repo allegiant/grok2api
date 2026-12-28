@@ -133,7 +133,7 @@ func testAgentRetryHTTP(t *testing.T, p account.Provider, path string, stream bo
 	rr := httptest.NewRecorder()
 	router.ServeHTTP(rr, req)
 	out := rr.Body.String()
-	if rr.Code != 200 || calls.Load() != 2 || strings.Contains(out, "我按官方改成表格") || !strings.Contains(out, "apply_layout") || !strings.Contains(out, "merge_table_v2") {
+	if rr.Code != 200 || calls.Load() != 2 || strings.Contains(out, "我按官方改成表格") || strings.Contains(out, "tool call apply_layout") || !strings.Contains(out, "apply_layout") || !strings.Contains(out, "merge_table_v2") {
 		t.Fatalf("status=%d calls=%d response=%.580s", rr.Code, calls.Load(), out)
 	}
 	rows, n, err := audits.List(ctx, 0, 10)
@@ -148,7 +148,7 @@ func testAgentRetryHTTP(t *testing.T, p account.Provider, path string, stream bo
 		}
 		switch r.ErrorCode {
 		case "agent_turn_retry":
-			if r.InputTokens != 32500 || r.OutputTokens != 22 || r.EstimatedCostInUSDTicks != 0 {
+			if r.InputTokens != 32500 || r.OutputTokens-r.ReasoningTokens != 22 || r.EstimatedCostInUSDTicks != 0 {
 				t.Errorf("withheld usage: input=%d output=%d charged=%d", r.InputTokens, r.OutputTokens, r.EstimatedCostInUSDTicks)
 			}
 			held++
@@ -223,7 +223,12 @@ func agentTestRequest(model, path string, stream bool) string {
 }
 
 func agentTestReply(w http.ResponseWriter, stream, tool bool) {
-	const promise = "我按官方改成表格。"
+	promise := "我按官方改成表格。"
+	reasoning := 0
+	if !stream && !tool {
+		promise = "tool call apply_layout with layout is merge_table_v2"
+		reasoning = 350
+	}
 	const args = `{"layout":"merge_table_v2"}`
 	id := "miss"
 	item := fmt.Sprintf(`{"id":"msg","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":%q}]}`, promise)
@@ -231,7 +236,7 @@ func agentTestReply(w http.ResponseWriter, stream, tool bool) {
 		id = "ok"
 		item = fmt.Sprintf(`{"type":"function_call","name":"apply_layout","call_id":"c","id":"fc","status":"completed","arguments":%q}`, args)
 	}
-	result := fmt.Sprintf(`{"id":%q,"object":"response","model":"grok-4.7","status":"completed","usage":{"input_tokens":32500,"output_tokens":22,"total_tokens":32522,"output_tokens_details":{"reasoning_tokens":0}},"output":[%s]}`, id, item)
+	result := fmt.Sprintf(`{"id":%q,"object":"response","model":"grok-4.7","status":"completed","usage":{"input_tokens":32500,"output_tokens":%d,"total_tokens":%d,"output_tokens_details":{"reasoning_tokens":%d}},"output":[%s]}`, id, 22+reasoning, 32522+reasoning, reasoning, item)
 	if !stream {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, result)

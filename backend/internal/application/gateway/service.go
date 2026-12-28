@@ -1118,7 +1118,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		if inspectAgent && !lease.QuotaProbe && continuationAccount(credential) {
 			agent = &agentInspection{ctx: ctx, stream: input.Streaming,
 				peek:   s.continuationCheck.cooldown && qualityInput.agentAction && !agentRetried && attemptPolicy.hasNext(0),
-				sample: continuationSample{agentAction: qualityInput.agentAction, firstTurn: !qualityInput.afterToolResult, shortFollowup: qualityInput.shortFollowup},
+				sample: continuationSample{agentAction: qualityInput.agentAction, agentTools: qualityInput.agentTools, firstTurn: !qualityInput.afterToolResult, shortFollowup: qualityInput.shortFollowup},
 			}
 			if qualityInput.compatTools {
 				inspect = agent.wrap
@@ -1848,7 +1848,7 @@ attemptLoop:
 					agentRetried = true
 					_ = response.Body.Close()
 					s.recordWithheldResponse(ctx, auditBase, credential, agent.usage, responseStartedAt, egressTrace, route.Provider, "agent_turn_retry")
-					s.logger.Info("agent_turn_retry", "request_id", input.RequestID, "provider", route.Provider, "account_id", credential.ID, "operation", operation)
+					s.logger.Info("agent_turn_retry", "request_id", input.RequestID, "provider", route.Provider, "account_id", credential.ID, "operation", operation, "text_tool", agent.textTool)
 					missedResponseID = agent.responseID
 					attemptKey = key
 					attempt++

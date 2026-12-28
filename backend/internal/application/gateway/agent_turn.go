@@ -37,7 +37,7 @@ func inspectConversationQuality(body []byte, op audit.Operation, model string, m
 	q.compatTools = shape.hasToolResult || shape.agentAction
 	q.longToolHistory, q.shortFollowup = shape.longToolHistory, shape.shortFollowup
 	q.afterToolResult, q.hasToolResult = shape.afterToolResult, shape.hasToolResult
-	q.agentAction = shape.agentAction
+	q.agentAction, q.agentTools = shape.agentAction, shape.agentTools
 	// Fields some converters intentionally drop are still binding for replay.
 	for _, key := range []string{"stop", "stop_sequences", "response_format", "functions", "function_call", "previous_response_id", "conversation", "max_tool_calls", "background", "n", "client_metadata", "container", "context_management"} {
 		if orig[key] != nil {
@@ -52,14 +52,19 @@ func inspectConversationQuality(body []byte, op audit.Operation, model string, m
 
 var (
 	agentActionRequest = regexp.MustCompile(`(?i)^(?:(?:请|帮我|麻烦|现在|你|那你|就|直接|继续|马上|开始|给我|再|先|动手|按照|按|把|将|去).{0,44}?(?:改|修|实现|更新|对齐|重构|替换|写入|编辑|调整|应用|调用)|(?:修复|修改|改成|实现|更新|调整|重构|替换|改吧|改啊|动手|执行|调用)|按.{1,12}来|(?:please\s+)?(?:fix|edit|update|implement|modify|change|refactor|patch|apply|invoke|call)\b)`)
-	agentReadOnly      = regexp.MustCompile(`(?i)不要|不许|不需要|不能|不必|先别|别改|别动|别修|暂不|不准|不用|不想|不改|计划|方案|禁止|只(?:看|读|问|需|要|做|分析|解释|回复|对比|告诉)|仅|等我|确认后|先确认|取消|暂停|停止|建议|解释|怎么|如何|为什么|是否|[?？]|(?:吗|没|了吗)[！!。. ]*$|\b(?:no|stop|cancel|only|never|don't|do not|read.only|explain|ask|plan|wait|before|permission|approval|without)\b`)
+	agentReadOnly      = regexp.MustCompile(`(?i)不要|不许|不需要|不能|不必|先别|别改|别动|别修|暂不|不准|不用|不想|不改|计划|方案|禁止|只(?:看|读|问|需|要|做|分析|解释|回复|对比|告诉)|仅|等我|确认后|先确认|取消|暂停|停止|建议|解释|示例|举例|演示|怎么|如何|为什么|是否|[?？]|(?:吗|没|了吗)[！!。. ]*$|\b(?:no|stop|cancel|only|never|example|demo|don't|do not|read.only|explain|ask|plan|wait|before|permission|approval|without)\b`)
 	agentProgressQuery = regexp.MustCompile(`^(?:对比|检查|看|核对)(?:完|好)?了吗[?？。]*$`)
 	agentPromise       = regexp.MustCompile(`(?i)(?:^|[\n。！？；.!?，,])\s*(?:(?:接下来|现在|下面|马上|然后|下一步)?我(?:会|将|先|现在|接下来|马上|这就|直接|再|把|按|来|准备)?|接下来|马上|这就|正在)[^，。！？；\n]{0,38}(?:改成|改为|改完|改好|放进|修改|修复|调整|实现|替换|补上|写入|动手|提交|对齐|调用)|\bI(?:'ll|’ll| will| am going to)\s+(?:now\s+)?(?:fix|edit|update|change|implement|patch|modify|refactor|apply|call)\b`)
 	agentClaim         = regexp.MustCompile(`(?i)(?:已经|已)(?:完成修改|修复|改好|修改|提交|写入|更新|对齐|改完|应用)|(?:修好|改好|改完)了|\bI(?:'ve| have)?\s+(?:updated|fixed|modified|edited|patched|applied)\b`)
 	agentBlocker       = regexp.MustCompile("(?i)无法|不能|没法|未能|权限|批准|请确认|需要你|是否|可以吗|等你|确认|如果|建议|假如|例如|不改|不会|取消|拒绝|失败|还没|尚未|无需|没改|没有(?:对|改|修|执行|提交|写入|权限|工具|办法|完成|更新)|未改|未修改|暂时|不需要|请先|请提供|不建议|不打算|并未|[?？]|" + "`" + `|\b(?:blocked|denied|cannot|can't|if|example|permission|approval|unable|would|could|not|never|failed)\b`)
 )
 
-func agentMissedAction(items []qualityResponsesOutputItem) bool {
+// An observed upstream serialization failure, e.g. "tool call edit with path is file.txt".
+// Match only a whole, single-line assertion about a declared function. Do not
+// extract arguments or convert the text into a client-executable tool call.
+var agentTextTool = regexp.MustCompile(`^(?i:tool call) ([a-zA-Z_][a-zA-Z_0-9.-]{0,127}) (?i:with) [a-zA-Z_][a-zA-Z_0-9.-]* (?i:is) [^\r\n]+$`)
+
+func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem) {
 	// The caller has verified a single completed assistant message.
 	var b strings.Builder
 	for _, item := range items {
@@ -68,13 +73,19 @@ func agentMissedAction(items []qualityResponsesOutputItem) bool {
 		}
 		for _, p := range item.Content {
 			if b.Len()+len(p.Text) > 256*utf8.UTFMax {
-				return false
+				return
 			}
 			b.WriteString(p.Text)
 		}
 	}
 	text := strings.TrimSpace(b.String())
-	return text != "" && utf8.RuneCountInString(text) < 256 && !agentBlocker.MatchString(text) && (agentPromise.MatchString(text) || agentClaim.MatchString(text))
+	if text == "" || utf8.RuneCountInString(text) >= 256 || agentBlocker.MatchString(text) {
+		return
+	}
+	if m := agentTextTool.FindStringSubmatch(text); m != nil && s.agentTools[m[1]] {
+		s.textTool = true
+	}
+	s.missedAction = s.textTool || agentPromise.MatchString(text) || agentClaim.MatchString(text)
 }
 
 func agentUserText(item map[string]any) string {
