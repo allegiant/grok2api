@@ -97,6 +97,39 @@ func TestResponsesProgressDistinguishesActiveDeadlineAndIdle(t *testing.T) {
 	}
 }
 
+func TestIdleExhaustedBetweenReadsReportsBeforeClose(t *testing.T) {
+	const comment = ": heartbeat\n\n"
+	var states []string
+	inner := &countingReadCloser{Reader: strings.NewReader(comment + comment)}
+	r := WrapResponsesWithOptions(inner, time.Minute, nil, ResponsesOptions{Report: func(state string, p ResponsesProgress) {
+		if p.Comments != 1 || p.ProgressEvents != 0 {
+			t.Fatalf("wrong progress: %+v", p)
+		}
+		states = append(states, state)
+	}}).(*semanticIdleReadCloser)
+	buf := make([]byte, len(comment))
+	if n, err := r.Read(buf); n != len(buf) || err != nil {
+		t.Fatalf("initial read n=%d err=%v", n, err)
+	}
+	// A heartbeat can win the race with the timer, leaving no idle time
+	// for the next read. Callers inspect diagnostics as soon as Read fails.
+	r.mu.Lock()
+	r.remaining = 0
+	r.mu.Unlock()
+	for range 2 {
+		if n, err := r.Read(buf); n != 0 || !errors.Is(err, neterror.ErrUpstreamStreamIdleTimeout) {
+			t.Fatalf("unexpected read n=%d err=%v", n, err)
+		}
+		if strings.Join(states, ",") != "idle_timeout" {
+			t.Fatalf("missing or duplicate report before Close: %v", states)
+		}
+	}
+	r.Close()
+	if inner.closes.Load() != 1 || len(states) != 1 {
+		t.Fatalf("closes=%d reports=%v", inner.closes.Load(), states)
+	}
+}
+
 func TestSummaryRepeatsAcrossChunksAreDiagnosticOnly(t *testing.T) {
 	const first = "Long private example about correcting the price formula"
 	const second = "这是另一段仅用于测试的文字，不能被记录到日志"

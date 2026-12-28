@@ -173,8 +173,14 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 		r.startClockLocked()
 		if r.timedOut {
 			r.readers--
+			// The previous read consumed the remaining idle time before
+			// the timer fired. Report here just as for a blocked read.
+			emit := r.detector.progress.snapshot(nil, true, false)
 			r.mu.Unlock()
 			_ = r.closeInner()
+			if emit != nil {
+				emit()
+			}
 			return 0, neterror.ErrUpstreamStreamIdleTimeout
 		}
 	}
