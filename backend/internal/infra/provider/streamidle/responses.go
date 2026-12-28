@@ -188,12 +188,15 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 	if n > 0 && !r.finished && r.detector.Observe(buffer[:n]) {
 		// Allow a partial next event to become a tool or text. Defer at most
 		// one active read, even if every transport chunk splits an event.
-		if err == nil && p.summaryExhausted() {
+		if cause := p.summaryStallReason(); err == nil && cause != "" {
 			if p.stallDeferred || len(r.detector.pending) == 0 && r.detector.eventBytes == 0 {
+				p.StallReason = cause
 				r.detector.loopErr = neterror.ErrReasoningStall
 			} else {
 				p.stallDeferred = true
 			}
+		} else if p != nil {
+			p.stallDeferred = false
 		}
 		r.remaining = r.idle
 		if r.readers > 0 && !r.finished {

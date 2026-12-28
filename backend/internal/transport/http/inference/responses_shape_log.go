@@ -11,6 +11,7 @@ type responsesRequestShape struct {
 	Model                  string
 	Stream                 bool
 	ReasoningEffort        string
+	ReasoningSummary       string
 	HasReasoning           bool
 	HasPreviousResponseID  bool
 	Store                  string
@@ -38,6 +39,7 @@ func (h *Handler) logResponsesRequestShape(requestID string, body []byte) {
 		"model", shape.Model,
 		"stream", shape.Stream,
 		"reasoning_effort", shape.ReasoningEffort,
+		"requested_reasoning_summary", shape.ReasoningSummary,
 		"has_reasoning", shape.HasReasoning,
 		"has_previous_response_id", shape.HasPreviousResponseID,
 		"store", shape.Store,
@@ -78,23 +80,38 @@ func summarizeResponsesRequest(body []byte) responsesRequestShape {
 			shape.Store = "invalid"
 		}
 	}
-	shape.HasReasoning, shape.ReasoningEffort = reasoningPresence(payload["reasoning"])
+	shape.HasReasoning, shape.ReasoningEffort, shape.ReasoningSummary = reasoningPresence(payload["reasoning"])
 	shape.ToolCount, shape.ToolTypes = toolTypeSummary(payload["tools"])
 	summarizeResponsesInput(payload["input"], &shape)
 	return shape
 }
 
-func reasoningPresence(raw json.RawMessage) (bool, string) {
+func reasoningPresence(raw json.RawMessage) (bool, string, string) {
 	if len(bytesTrim(raw)) == 0 || string(bytesTrim(raw)) == "null" {
-		return false, ""
+		return false, "", "absent"
 	}
 	var reasoning struct {
-		Effort string `json:"effort"`
+		Effort  string          `json:"effort"`
+		Summary json.RawMessage `json:"summary"`
 	}
 	if json.Unmarshal(raw, &reasoning) != nil {
-		return true, ""
+		return true, "", "invalid"
 	}
-	return true, strings.TrimSpace(reasoning.Effort)
+	mode := "absent"
+	if len(reasoning.Summary) != 0 {
+		// Never log arbitrary client content passed in place of a mode.
+		var value string
+		_ = json.Unmarshal(reasoning.Summary, &value)
+		switch {
+		case string(reasoning.Summary) == "null":
+			mode = "null"
+		case value == "concise", value == "auto", value == "detailed", value == "none":
+			mode = value
+		default:
+			mode = "other"
+		}
+	}
+	return true, strings.TrimSpace(reasoning.Effort), mode
 }
 
 func toolTypeSummary(raw json.RawMessage) (int, string) {

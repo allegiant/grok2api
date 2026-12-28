@@ -28,6 +28,7 @@ type ResponsesProgress struct {
 	SummarySentences  int         `json:"summary_sentences"`
 	RepeatedSentences int         `json:"repeated_sentences"`
 	MaxRepeatedRun    int         `json:"max_repeated_run"`
+	StallReason       string      `json:"stall_reason,omitempty"`
 	Summary           DeltaCounts `json:"summary"`
 	Reasoning         DeltaCounts `json:"reasoning"`
 	Text              DeltaCounts `json:"text"`
@@ -61,13 +62,21 @@ type progressTracker struct {
 	report           func(string, ResponsesProgress)
 }
 
-// Count only time waiting for upstream reads. A long computation, a burst of
-// tiny deltas or a slow downstream reader alone cannot exhaust this budget.
-// Check after the whole read so a coalesced tool or terminal event wins.
-func (p *progressTracker) summaryExhausted() bool {
-	return p != nil && p.guardSummaryOnly && p.readWait >= 3*time.Minute &&
-		p.Summary.Count-p.Summary.Blank >= 128 && p.summaryBytes >= 12<<10 &&
-		p.Terminal == "" && !p.Done && p.Skipped == 0
+// Check after a complete read so a coalesced tool or terminal event wins.
+// A cycle can be detected early. Volume alone is weak evidence: legitimate
+// generations have spent over four minutes thinking before the first text.
+func (p *progressTracker) summaryStallReason() string {
+	if p == nil || !p.guardSummaryOnly || p.Terminal != "" || p.Done || p.Skipped != 0 {
+		return ""
+	}
+	events := p.Summary.Count - p.Summary.Blank
+	if events >= 3 && p.sentences != nil && p.sentences.cycling(p.SummarySentences) {
+		return "sentence_cycle"
+	}
+	if p.readWait >= 5*time.Minute && events >= 128 && p.summaryBytes >= 12<<10 {
+		return "summary_budget"
+	}
+	return ""
 }
 
 func (p *progressTracker) event(kind, item, delta string, active bool) {
@@ -75,11 +84,11 @@ func (p *progressTracker) event(kind, item, delta string, active bool) {
 		switch kind {
 		case "response.reasoning_summary_text.delta":
 			p.summaryBytes += int64(len(strings.TrimSpace(delta)))
-		case "response.output_item.added", "response.output_item.done":
+		case "response.output_item.added":
 			p.guardSummaryOnly = item == "reasoning"
-		case "response.output_text.delta", "response.refusal.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
+		case "response.reasoning_text.delta", "response.output_text.delta", "response.refusal.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
 			p.guardSummaryOnly = strings.TrimSpace(delta) == ""
-		case "response.output_text.done", "response.refusal.done", "response.function_call_arguments.done", "response.custom_tool_call_input.done", "response.content_part.added", "response.content_part.done":
+		case "response.output_item.done", "response.reasoning_text.done", "response.output_text.done", "response.refusal.done", "response.function_call_arguments.done", "response.custom_tool_call_input.done", "response.content_part.added", "response.content_part.done":
 			p.guardSummaryOnly = false
 		default:
 			// Hosted tools may report activity before their output item.
@@ -145,12 +154,36 @@ func (p *progressTracker) event(kind, item, delta string, active bool) {
 }
 
 // Compare complete summary sentences across SSE boundaries. Keep only
-// process-local fingerprints for the last 256 long sentences. These counts
-// are diagnostic: boilerplate, quotations and lists can legitimately recur.
+// process-local fingerprints for the last 256 long sentences. Scattered
+// repetitions and the cumulative repeat count are diagnostic only.
 type summaryRepeats struct {
-	hash      maphash.Hash
-	size, run int
-	recent    [256]uint64
+	hash        maphash.Hash
+	size, run   int
+	consecutive int
+	recent      [256]uint64
+}
+
+// Require a suffix of twelve consecutive long sentences in exactly the
+// same order (at least three cycles). A list with changing short entries
+// between recurring headings must not qualify.
+func (s *summaryRepeats) cycling(count int) bool {
+	const window = 12
+	if s.consecutive < window || s.run < 8 {
+		return false
+	}
+	for _, period := range [...]int{1, 2, 3, 4} {
+		match := true
+		for i := count - window + period; i < count; i++ {
+			if s.recent[i%len(s.recent)] != s.recent[(i-period)%len(s.recent)] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *summaryRepeats) add(text string) {
@@ -169,6 +202,7 @@ func (s *summaryRepeats) observe(delta string, p *ResponsesProgress) {
 			s.add(delta[start:i])
 			start = i + len(string(ch))
 			if s.size >= 32 {
+				s.consecutive++
 				key := s.hash.Sum64()
 				seen := false
 				for _, k := range s.recent[:min(p.SummarySentences, len(s.recent))] {
@@ -186,6 +220,8 @@ func (s *summaryRepeats) observe(delta string, p *ResponsesProgress) {
 				} else {
 					s.run = 0
 				}
+			} else if s.size > 0 {
+				s.consecutive = 0
 			}
 			s.hash.Reset()
 			s.size = 0

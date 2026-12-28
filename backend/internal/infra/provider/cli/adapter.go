@@ -480,8 +480,13 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		}
 	}
 	if request.Streaming && isHTTPSuccess(resp.StatusCode) && resp.Body != nil {
+		var report func(string, providerstreamidle.ResponsesProgress)
+		if request.GuardSummaryOnly {
+			report = request.StreamProgressReporter(a.logger, "build_stream_progress")
+		}
 		resp.Body = providerstreamidle.WrapResponsesWithOptions(resp.Body, a.config().StreamIdleTimeout, nil, providerstreamidle.ResponsesOptions{
 			GuardSummaryOnly: request.GuardSummaryOnly,
+			Report:           report,
 			CheckDelta:       conversation.NativeDeltaGuard(request.Operation),
 		})
 		if request.Operation == "" || request.Operation == conversation.OperationResponses || request.Operation == conversation.OperationCompaction {

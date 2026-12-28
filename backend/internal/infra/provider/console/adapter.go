@@ -207,16 +207,10 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		idle := time.Duration(cfg.StreamIdleTimeoutSeconds) * time.Second
 		if request.Streaming {
 			// Console sends Responses SSE before any downstream protocol conversion.
-			var report func(string, providerstreamidle.ResponsesProgress)
-			if !request.SingleAttempt && request.RequestID != "" {
-				log := a.logger().With("request_id", request.RequestID, "account_id", request.Credential.ID, "operation", request.Operation)
-				report = func(state string, progress providerstreamidle.ResponsesProgress) {
-					log.Info("console_stream_progress", "state", state, "progress", progress)
-				}
-			}
 			response.Body = providerstreamidle.WrapResponsesWithOptions(response.Body, idle, idleCancel, providerstreamidle.ResponsesOptions{
 				GuardSummaryOnly: request.GuardSummaryOnly,
-				Report:           report, CheckDelta: conversation.NativeDeltaGuard(request.Operation),
+				Report:           request.StreamProgressReporter(a.logger(), "console_stream_progress"),
+				CheckDelta:       conversation.NativeDeltaGuard(request.Operation),
 			})
 		} else {
 			response.Body = providerstreamidle.New(response.Body, idle, idleCancel)

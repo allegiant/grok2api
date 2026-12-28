@@ -16,7 +16,7 @@ func TestResponsesRequestShapeOmitsSecretsAndCiphertext(t *testing.T) {
 		"stream":true,
 		"store":false,
 		"previous_response_id":"resp_previous",
-		"reasoning":{"effort":"xhigh"},
+		"reasoning":{"effort":"xhigh","summary":"concise"},
 		"tools":[{"type":"function","name":"grep"},{"type":"web_search"}],
 		"instructions":"` + secret + `",
 		"input":[
@@ -45,6 +45,7 @@ func TestResponsesRequestShapeOmitsSecretsAndCiphertext(t *testing.T) {
 		`"request_id":"req-shape"`,
 		`"model":"grok-4.7"`,
 		`"reasoning_effort":"xhigh"`,
+		`"requested_reasoning_summary":"concise"`,
 		`"has_previous_response_id":true`,
 		`"store":"false"`,
 		`"tool_count":2`,
@@ -60,6 +61,19 @@ func TestResponsesRequestShapeOmitsSecretsAndCiphertext(t *testing.T) {
 	} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("shape log missing %s: %s", want, line)
+		}
+	}
+}
+
+func TestRequestSummaryModeAllowlist(t *testing.T) {
+	for raw, want := range map[string]string{
+		`{}`: "absent", `{"effort":"high"}`: "absent", `{"summary":null}`: "null",
+		`{"summary":"auto"}`: "auto", `{"summary":"detailed"}`: "detailed",
+		`{"summary":"private prompt"}`: "other", `{"summary":{"content":"private"}}`: "other",
+	} {
+		shape := summarizeResponsesRequest([]byte(`{"reasoning":` + raw + `}`))
+		if shape.ReasoningSummary != want {
+			t.Fatalf("got %q, want %q", shape.ReasoningSummary, want)
 		}
 	}
 }
