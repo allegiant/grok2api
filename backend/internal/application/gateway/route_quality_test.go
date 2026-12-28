@@ -114,6 +114,9 @@ func TestConversationQualityRouting(t *testing.T) {
 	}
 	run("saturated", "grok-4.7", plain, b2)
 	release()
+	// The forced-route case needs a fresh view after manually releasing
+	// the only Console slot, even when both cases run within the 25ms TTL.
+	s.selector.concurrencySnapshots.Delete(concurrencySnapshotKey([]string{accountConcurrencyKey(c.ID)}))
 	s.pool.ranks = inspectionRanks{b1: inspectionFreshExcellent, c.ID: -1}
 	run("forced-console", "Console/grok-4.7", plain, c.ID)
 	run("forced-console", "grok-4.7", followup, c.ID)

@@ -103,6 +103,12 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 		if err != nil {
 			continue
 		}
+		if operation == audit.OperationResponses && input.Streaming && !request.hosted && !request.store &&
+			input.PreviousResponseID == "" && route.UpstreamModel == thinkingRecoveryModel {
+			if lease := s.reserveStallAlternative(ctx, session, input.Body); lease != nil {
+				return route, session, lease, nil
+			}
+		}
 		if len(ranks) == 0 && !shared {
 			if route.Provider == account.ProviderConsole && soft && request.standalone {
 				session.renewSoftBinding, session.stickyTried = true, true

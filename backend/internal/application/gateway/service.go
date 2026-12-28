@@ -1220,6 +1220,9 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				lease.Release()
 				if reviewStall {
 					s.pool.flagReasoningStall(credential.ID, time.Now())
+					if ownership == nil && !qualityInput.store {
+						s.continuationCheck.rememberStall(selection, input.Body, credential.ID)
+					}
 					s.noteContinuation(continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}, eventID, reasoningStall)
 				}
 				if monitor != nil {

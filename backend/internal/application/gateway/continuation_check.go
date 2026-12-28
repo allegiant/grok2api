@@ -13,6 +13,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/domain/clientkey"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
+	"github.com/chenyme/grok2api/backend/internal/pkg/resultcache"
 )
 
 const continuationWindow = 15 * time.Minute
@@ -62,6 +63,7 @@ type continuationJob struct {
 type continuationMonitor struct {
 	mu       sync.Mutex
 	history  map[uint64]continuationHistory
+	stalls   *resultcache.Cache[string, stalledTurn]
 	queue    chan *continuationJob
 	cooldown bool
 }
@@ -76,7 +78,12 @@ func (s *Service) ConfigureContinuationCheck(mode string) {
 		s.continuationCheck = nil
 		return
 	}
-	s.continuationCheck = &continuationMonitor{history: make(map[uint64]continuationHistory), queue: make(chan *continuationJob, 8), cooldown: mode == "cooldown"}
+	s.continuationCheck = &continuationMonitor{
+		history:  make(map[uint64]continuationHistory),
+		queue:    make(chan *continuationJob, 8),
+		cooldown: mode == "cooldown",
+		stalls:   resultcache.New[string, stalledTurn](2048, continuationWindow),
+	}
 }
 
 func continuationAccount(c account.Credential) bool {
