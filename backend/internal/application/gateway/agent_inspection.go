@@ -1,0 +1,108 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"time"
+)
+
+// Observe the original Responses wire format on every route. Only the first,
+// replayable attempt of an action request may hold a short prefix.
+type agentInspection struct {
+	ctx          context.Context
+	stream, peek bool
+	sample       continuationSample
+	monitor      *qualityTail
+	missed       bool
+	usage        Usage
+	responseID   string
+}
+
+func (a *agentInspection) scan() *qualityScanState {
+	sample := a.sample
+	return &qualityScanState{protocol: qualityProtocolResponses, continuation: &sample}
+}
+
+func (a *agentInspection) wrap(body io.ReadCloser) io.ReadCloser {
+	if body == nil {
+		return nil
+	}
+	state := a.scan()
+	if a.peek || !a.stream {
+		body = a.inspect(body, state)
+	}
+	// Conversion may start reading before the adapter returns. Never mutate
+	// monitor state from the selection goroutine after publishing it.
+	if a.stream {
+		state = a.scan()
+	}
+	a.monitor = &qualityTail{ReadCloser: body, state: state}
+	if a.stream {
+		return a.monitor
+	}
+	return body
+}
+
+const agentPrefixLimit = 96 << 10
+
+// Release immediately on tools, reasoning or unknown content. Limit the wait
+// for the end of a short answer from the first visible text, not from headers.
+// On every exit replay exactly the bytes read, including any deferred error.
+func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.ReadCloser {
+	pump := newQualityReadPump(body)
+	var buf bytes.Buffer
+	timer := time.NewTimer(12 * time.Second)
+	defer timer.Stop()
+	visible := false
+	for buf.Len() < agentPrefixLimit {
+		select {
+		case <-a.ctx.Done():
+			return newPrefixReplay(&buf, pump)
+		case <-timer.C:
+			return newPrefixReplay(&buf, pump)
+		case part, ok := <-pump.results:
+			if !ok {
+				return newPrefixReplay(&buf, pump)
+			}
+			buf.Write(part.data)
+			pump.finalErr = part.err
+			if part.err != nil && part.err != io.EOF || buf.Len() > agentPrefixLimit {
+				return newPrefixReplay(&buf, pump)
+			}
+			if a.stream {
+				ObserveQualityChunk(st, part.data)
+				if part.err == io.EOF && len(st.pending) > 0 {
+					ObserveQualityChunk(st, []byte{'\n'})
+				}
+			} else {
+				if part.err == nil {
+					continue
+				}
+				if !json.Valid(buf.Bytes()) {
+					return newPrefixReplay(&buf, pump)
+				}
+				event := append([]byte(`{"type":"response.completed","response":`), buf.Bytes()...)
+				observeQualityResponses(st, append(event, '}'))
+			}
+			if st.continuation.invalid || st.toolCall || st.nonTextOutput || st.clientToolOutput || st.otherOutput ||
+				st.encryptedBytes > 0 || st.hasReasoningDelta || st.hasReasoningSnapshot || st.reasoningTokens > 0 ||
+				max(st.visibleRunes, st.aggregateRunes) >= 256 {
+				return newPrefixReplay(&buf, pump)
+			}
+			if st.terminal || part.err != nil {
+				if a.peek && st.completed && st.continuation.missedAction && st.finalZeroReasoningOutput != nil &&
+					st.responseID != "" && len(st.responseID) <= 256 && len(bytes.TrimSpace(st.pending)) == 0 {
+					a.missed, a.usage, a.responseID = true, st.usage, st.responseID
+				}
+				return newPrefixReplay(&buf, pump)
+			}
+			if !visible && st.hasVisibleText {
+				visible = true
+				timer.Reset(800 * time.Millisecond)
+			}
+		}
+	}
+	return newPrefixReplay(&buf, pump)
+}

@@ -490,6 +490,8 @@ type qualityRequest struct {
 	hostedShell      bool
 	longToolHistory  bool
 	shortFollowup    bool
+	agentAction      bool
+	compatTools      bool
 	hasToolResult    bool
 	afterToolResult  bool
 	previousReply    string
@@ -555,6 +557,9 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 		}
 	}
 	request.hasToolResult = results > 0
+	if request.declaresFunction && !request.hosted && !request.store {
+		request.agentAction = requestedAgentAction(payload, items)
+	}
 	// Heavily tool-driven conversations are especially sensitive to early
 	// text-only stops. Count actual result items, never text inside a message.
 	if results >= 64 && request.declaresFunction && !request.hosted && !request.store &&

@@ -48,10 +48,18 @@ func canRetryToolChoice(payload map[string]any, items []any) bool {
 	if choice, present := payload["tool_choice"]; present && choice != "auto" {
 		return false
 	}
+	if len(items) < 2 {
+		return false
+	}
+	last, _ := items[len(items)-1].(map[string]any)
+	return last["type"] == "function_call_output" && pairedClientFunctions(payload["tools"], items)
+}
+
+func pairedClientFunctions(declared any, items []any) bool {
 	// Limit the retry to declared client functions and complete, unambiguous
 	// history. Unknown, dynamically loaded or server-executed tools opt out.
-	tools, _ := payload["tools"].([]any)
-	if len(tools) == 0 || len(items) < 2 {
+	tools, _ := declared.([]any)
+	if len(tools) == 0 {
 		return false
 	}
 	names := make(map[string]bool, len(tools))
@@ -65,15 +73,12 @@ func canRetryToolChoice(payload map[string]any, items []any) bool {
 	}
 	open := make(map[string]bool)
 	pending := 0
-	for i, raw := range items {
+	for _, raw := range items {
 		item, ok := raw.(map[string]any)
 		if !ok {
 			return false
 		}
 		kind, _ := item["type"].(string)
-		if i == len(items)-1 && kind != "function_call_output" {
-			return false
-		}
 		switch kind {
 		case "", "message", "reasoning":
 			if pending != 0 || kind == "" && item["role"] == nil {

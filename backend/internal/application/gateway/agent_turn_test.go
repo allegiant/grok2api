@@ -1,0 +1,252 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/chenyme/grok2api/backend/internal/domain/audit"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider/conversation"
+)
+
+func agentInput(op audit.Operation, text string) string {
+	prompt, _ := json.Marshal(text)
+	switch op {
+	case audit.OperationChat:
+		return fmt.Sprintf(`{"model":"grok-4.7","stream":true,"messages":[{"role":"user","content":%s}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]}`, prompt)
+	case audit.OperationMessages:
+		return fmt.Sprintf(`{"model":"grok-4.7","stream":true,"max_tokens":2048,"messages":[{"role":"user","content":%s}],"tools":[{"name":"lookup","input_schema":{"type":"object","properties":{}}}]}`, prompt)
+	}
+	return fmt.Sprintf(`{"model":"grok-4.7","stream":true,"store":false,"input":[{"role":"user","content":%s}],"tools":[{"type":"function","name":"lookup"}]}`, prompt)
+}
+
+type agentProtocolAdapter struct {
+	*scriptedBuildAdapter
+	requests []provider.ResponseResourceRequest
+}
+
+func (a *agentProtocolAdapter) ForwardResponse(ctx context.Context, r provider.ResponseResourceRequest) (*provider.Response, error) {
+	a.requests = append(a.requests, r)
+	res, err := a.scriptedBuildAdapter.ForwardResponse(ctx, r)
+	if err != nil || res.StatusCode != 200 || r.Operation == conversation.OperationResponses {
+		return res, err
+	}
+	if r.InspectConversation != nil {
+		res.Body = r.InspectConversation(res.Body)
+	}
+	if r.Streaming {
+		res.Body = conversation.ConvertResponseStreamWithOptions(res.Body, r.Operation, conversation.ResponseOptions{})
+	} else {
+		b, readErr := io.ReadAll(res.Body)
+		res.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		data, convErr := conversation.ConvertResponseJSONWithOptions(b, r.Operation, conversation.ResponseOptions{})
+		if convErr != nil {
+			return nil, convErr
+		}
+		res.Body = io.NopCloser(bytes.NewReader(data))
+	}
+	return res, nil
+}
+
+func agentWire(t *testing.T, stream bool, id, output string, n int) string {
+	t.Helper()
+	s := continuationSSE(id, output, n)
+	if stream {
+		if output == continuationCall {
+			s = `data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc","name":"lookup","call_id":"c","arguments":""}}
+
+data: {"type":"response.function_call_arguments.delta","item_id":"fc","output_index":0,"delta":"{}"}
+
+data: {"type":"response.output_item.done","output_index":0,"item":` + output + "}\n\n" + s
+		}
+		return s
+	}
+	var e struct{ Response json.RawMessage }
+	if json.Unmarshal([]byte(strings.TrimPrefix(s, "data: ")), &e) != nil {
+		t.Fatal("invalid fixture")
+	}
+	return string(e.Response)
+}
+
+func TestAgentTurnProtocol(t *testing.T) {
+	for _, op := range []audit.Operation{audit.OperationResponses, audit.OperationChat, audit.OperationMessages} {
+		for _, stream := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/%t", op, stream), func(t *testing.T) {
+				const reply = "我已经和官方文档里的 Conflicts 截图对比过了，你的界面缺少分支状态列，Abort Merge 也没有独立到底部按钮。我按官方改成表格。"
+				first := agentWire(t, stream, "miss", strings.Replace(continuationText, "done", reply, 1), 0)
+				if stream {
+					first = fmt.Sprintf(`data: {"type":"response.output_text.delta","delta":%q}`+"\n\n", reply) + first
+				}
+				second := agentWire(t, stream, "ok", continuationCall, 0)
+				f := newQualityAttemptFixture(t, scriptedBuildResponse{status: 200, body: first}, scriptedBuildResponse{status: 200, body: "other"})
+				id := f.credentials[0].ID
+				f.adapter.responses[id] = append(f.adapter.responses[id], scriptedBuildResponse{status: 200, body: second})
+				a := &agentProtocolAdapter{scriptedBuildAdapter: f.adapter}
+				f.service.providers = provider.NewRegistry(a)
+				f.service.ConfigureContinuationCheck("cooldown")
+				body := []byte(strings.Replace(agentInput(op, "请按官方修改表格"), `"stream":true`, fmt.Sprintf(`"stream":%t`, stream), 1))
+				invoke := f.service.CreateResponse
+				if op == audit.OperationChat {
+					invoke = f.service.CreateChatCompletion
+				}
+				if op == audit.OperationMessages {
+					invoke = f.service.CreateMessage
+				}
+				res, err := invoke(t.Context(), Input{PublicModel: "grok-4.7", Streaming: stream, RequestID: "test-agent", ClientKey: f.key, Body: body})
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := io.ReadAll(res.Body)
+				res.Finalize(Usage{Reported: true, InputTokens: 32200, OutputTokens: 350}, "ok", "")
+				res.Body.Close()
+				if err != nil || len(a.requests) != 2 || bytes.Contains(b, []byte("改成表格")) || !bytes.Contains(b, []byte("lookup")) {
+					t.Fatalf("calls=%d,err=%v,body=%s", len(a.requests), err, b)
+				}
+				if stream && op == audit.OperationChat && (!bytes.Contains(b, []byte(`"finish_reason":"tool_calls"`)) || !bytes.Contains(b, []byte(`"arguments":"{}"`))) ||
+					stream && op == audit.OperationMessages && (!bytes.Contains(b, []byte(`"stop_reason":"tool_use"`)) || !bytes.Contains(b, []byte(`"partial_json":"{}"`))) {
+					t.Fatalf("tool stream did not finish: %s", b)
+				}
+				for i, r := range a.requests {
+					if r.Credential.ID != id || !bytes.Equal(r.Body, body) || !r.ClientFunctionsOnly || r.SingleAttempt != (i == 1) {
+						t.Fatalf("unsafe retry %d", i)
+					}
+				}
+				if a.requests[0].IdempotencyID == a.requests[1].IdempotencyID || len(f.service.continuationCheck.queue) != 1 {
+					t.Fatal("wrong key or missing review")
+				}
+			})
+		}
+	}
+}
+
+func TestAgentTurnScope(t *testing.T) {
+	for _, op := range []audit.Operation{audit.OperationResponses, audit.OperationChat, audit.OperationMessages} {
+		for _, tc := range []struct {
+			prompt string
+			action bool
+		}{
+			{"请根据规范改好模拟界面，先读取再提交，不需要我再确认。", true},
+			{"请修改布局，但先等我确认", false},
+			{"对比完了吗", false}, {"请先别改，等我确认", false}, {"修改完了吗？", false}, {"只读检查", false}, {"怎么修改", false}, {"请修改表格", true}, {"那你改啊", true}, {"按它这个来", true}, {"fix the layout", true}, {"please explain how to fix it", false},
+		} {
+			q := inspectConversationQuality([]byte(agentInput(op, tc.prompt)), op, "grok-4.7", 8)
+			if q.agentAction != tc.action {
+				t.Errorf("%s %s action=%t", op, tc.prompt, q.agentAction)
+			}
+		}
+	}
+	body := strings.Replace(toolFollowupBody(66), "check the layout", "请修改表格", 1)
+	body = strings.ReplaceAll(body, "lookup", "read_file")
+	body = strings.Replace(body, "Did you compare them?", "对比完了吗", 1)
+	if !inspectQualityRequest([]byte(body), 8).agentAction {
+		t.Fatal("lost authorized progress turn")
+	}
+	for _, s := range []string{
+		strings.ReplaceAll(body, "read_file", "shell"),
+		strings.ReplaceAll(body, "read_file", "apply_patch"),
+		strings.Replace(body, `"output":"ok"`, `"output":"Permission denied"`, 1),
+		strings.Replace(body, `"store":false`, `"store":true`, 1),
+		strings.Replace(body, `"store":false`, `"previous_response_id":"x"`, 1),
+		strings.Replace(body, `"tools":[`, `"tools":[{"type":"web_search"},`, 1),
+		strings.Replace(body, `"tool_choice":"auto"`, `"tool_choice":"none"`, 1),
+		strings.Replace(body, `"output":"ok"`, `"output":null`, 1),
+		strings.Replace(body, `"role":"assistant"`, `"role":"system"`, 1),
+	} {
+		if inspectQualityRequest([]byte(s), 8).agentAction {
+			t.Fatal("unsafe replay")
+		}
+	}
+}
+
+func TestAgentTurnCompatHistory(t *testing.T) {
+	for _, op := range []audit.Operation{audit.OperationChat, audit.OperationMessages} {
+		var hist strings.Builder
+		for i := range 66 {
+			if op == audit.OperationChat {
+				fmt.Fprintf(&hist, `,{"role":"assistant","tool_calls":[{"id":"c%d","type":"function","function":{"name":"read_file","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c%d","content":"ok"}`, i, i)
+			} else {
+				fmt.Fprintf(&hist, `,{"role":"assistant","content":[{"type":"tool_use","id":"c%d","name":"read_file","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c%d","content":"ok"}]}`, i, i)
+			}
+		}
+		body := strings.ReplaceAll(agentInput(op, "请修改布局"), "lookup", "read_file")
+		body = strings.Replace(body, `],"tools"`, hist.String()+`,{"role":"assistant","content":"我先对比一下。"},{"role":"user","content":"对比完了吗"}],"tools"`, 1)
+		q := inspectConversationQuality([]byte(body), op, "grok-4.7", 8)
+		if !q.agentAction || !q.longToolHistory || !q.shortFollowup || !q.compatTools || q.afterToolResult {
+			t.Errorf("%s lost read-only history %+v", op, q)
+		}
+		edited := strings.ReplaceAll(body, "read_file", "edit_file")
+		if inspectConversationQuality([]byte(edited), op, "grok-4.7", 8).agentAction {
+			t.Errorf("%s permitted retry after edit", op)
+		}
+	}
+}
+
+func TestAgentTurnBounded(t *testing.T) {
+	promise := strings.Replace(continuationText, "done", "布局已提交！", 1)
+	for _, tc := range []struct {
+		name, mode, first string
+		want              int
+	}{
+		{"repeat", "cooldown", continuationSSE("a", promise, 0), 2},
+		{"passive", "verify", continuationSSE("a", promise, 0), 1},
+		{"disabled", "off", continuationSSE("a", promise, 0), 1},
+		{"status", "cooldown", continuationSSE("a", continuationText, 0), 1},
+		{"tool", "cooldown", continuationSSE("a", promise+","+continuationCall, 0), 1},
+		{"reason", "cooldown", continuationSSE("a", promise, 5), 1},
+		{"summary", "cooldown", referenceDelta + continuationSSE("a", promise, 0), 1},
+		{"no usage", "cooldown", strings.Replace(continuationSSE("a", promise, 0), "reasoning_tokens", "absent", 1), 1},
+		{"truncated", "cooldown", strings.ReplaceAll(continuationSSE("a", promise, 0), "completed", "incomplete"), 1},
+		{"blocked", "cooldown", continuationSSE("a", strings.Replace(promise, "布局已提交！", "权限不足，我无法修改。", 1), 0), 1},
+		{"negative", "cooldown", continuationSSE("a", strings.Replace(promise, "布局已提交！", "我没有修改文件。", 1), 0), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQualityAttemptFixture(t, scriptedBuildResponse{status: 200, body: tc.first}, scriptedBuildResponse{status: 200}, scriptedBuildResponse{status: 200})
+			id := f.credentials[0].ID
+			f.adapter.responses[id] = append(f.adapter.responses[id], scriptedBuildResponse{status: 200, body: tc.first})
+			f.service.ConfigureContinuationCheck(tc.mode)
+			res, err := f.service.CreateResponse(t.Context(), Input{PublicModel: "grok-4.7", Streaming: true, RequestID: "bound", ClientKey: f.key, Body: []byte(agentInput(audit.OperationResponses, "直接修改"))})
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := io.ReadAll(res.Body)
+			res.Finalize(Usage{Reported: true}, "a", "")
+			res.Body.Close()
+			if err != nil || string(b) != tc.first || len(f.adapter.Attempts()) != tc.want {
+				t.Fatalf("response changed or extra attempts %v %v", f.adapter.Attempts(), err)
+			}
+		})
+	}
+}
+
+func TestAgentTurnReleasesLiveStream(t *testing.T) {
+	for _, event := range []string{referenceDelta, "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\"}}\n\n", strings.Repeat(" ", agentPrefixLimit+1)} {
+		r, w := io.Pipe()
+		a := &agentInspection{ctx: t.Context(), stream: true, peek: true, sample: continuationSample{agentAction: true}}
+		ready := make(chan io.ReadCloser, 1)
+		go func() { ready <- a.wrap(r) }()
+		finish := make(chan struct{})
+		go func() { _, _ = io.WriteString(w, event); <-finish; w.Close() }()
+		select {
+		case out := <-ready:
+			close(finish)
+			got, err := io.ReadAll(out)
+			out.Close()
+			if err != nil || string(got) != event || a.missed {
+				t.Fatal("lost stream")
+			}
+		case <-time.After(2 * time.Second):
+			close(finish)
+			r.Close()
+			t.Fatal("blocked active stream")
+		}
+	}
+}

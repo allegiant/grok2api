@@ -729,6 +729,9 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 				sample.finalInputTokens = u.InputTokens
 			}
 			if sample.metered && completedAssistantText(event.Response.Output) {
+				if sample.agentAction {
+					sample.missedAction = agentMissedAction(event.Response.Output)
+				}
 				for _, item := range event.Response.Output {
 					if item.Type == "message" {
 						for _, part := range item.Content {

@@ -380,6 +380,9 @@ type ResponseResourceRequest struct {
 	// ClientFunctionsOnly keeps both legs of an opted-in tool retry free of
 	// injected hosted tools, including on accounts that normally enable them.
 	ClientFunctionsOnly bool
+	// InspectConversation wraps successful Responses bodies before Chat or
+	// Messages conversion strips tool, usage and terminal-event evidence.
+	InspectConversation func(io.ReadCloser) io.ReadCloser `json:"-"`
 	// SingleAttempt limits a background inspection to one inference POST.
 	// The scheduler must see the original status, including a 402 or 429.
 	SingleAttempt bool `json:"-"`

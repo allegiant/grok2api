@@ -21,6 +21,7 @@ const continuationWindow = 15 * time.Minute
 type continuationSample struct {
 	invalid, tool, incomplete, eligible, firstTurn bool
 	metered, streamedSummary, shortFollowup        bool
+	agentAction, missedAction                      bool
 	buildRequired, requiredOnly, outputLimit       bool
 	textRunes                                      int
 	finalInputTokens                               int64
@@ -134,11 +135,11 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		signal = missingFunction
 	case st.continuation.requiredOnly:
 		return
-	case st.continuation.shortFollowup && st.continuation.eligible &&
+	case (st.continuation.shortFollowup && st.continuation.eligible || st.continuation.missedAction) &&
 		st.continuation.textRunes > 0 && st.continuation.textRunes < 256 &&
 		zero && !st.nonTextOutput && !st.toolCall && !st.clientToolOutput && !st.awaitToolChoice:
-		// A short status answer can be legitimate. Check the account with
-		// independent data, never replay the user's work or force a tool.
+		// A short status answer can be legitimate. The background check
+		// uses independent data and never runs the user's tools.
 		signal = shortFollowupStop
 	case st.continuation.streamedSummary && st.continuation.firstTurn:
 		signal = textWithSummary

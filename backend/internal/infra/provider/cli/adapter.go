@@ -542,6 +542,9 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		}
 	}
 	if request.Operation == conversation.OperationChat || request.Operation == conversation.OperationMessages {
+		if request.InspectConversation != nil && isHTTPSuccess(resp.StatusCode) && recoveredPrimaryFailure == nil && len(reasoningRecovery.attempts) == 0 {
+			resp.Body = request.InspectConversation(resp.Body)
+		}
 		if request.Streaming && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			resp.Body = conversation.ConvertResponseStreamWithOptions(resp.Body, request.Operation, conversationOptions)
 			resp.Header.Del("Content-Length")
