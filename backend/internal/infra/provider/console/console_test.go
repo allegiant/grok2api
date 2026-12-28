@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -1372,8 +1373,10 @@ func TestConsoleResponsesIdleRequiresGeneratedProgress(t *testing.T) {
 			defer server.Close()
 			a, c := newConsoleTestAdapter(t, server.URL)
 			a.UpdateConfig(Config{BaseURL: server.URL, TimeoutSeconds: 5, StreamIdleTimeoutSeconds: 1})
+			var logs bytes.Buffer
+			a.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
 			res, err := a.ForwardResponse(t.Context(), provider.ResponseResourceRequest{
-				Credential: c, Method: http.MethodPost, Path: "/responses", Model: "grok-4.7",
+				RequestID: "progress-test", Credential: c, Method: http.MethodPost, Path: "/responses", Model: "grok-4.7",
 				Operation: conversation.OperationResponses, Streaming: true, NormalizeBody: true,
 				Body: []byte("{\"model\":\"grok-4.7\",\"input\":\"test\",\"stream\":true}"),
 			})
@@ -1396,6 +1399,24 @@ func TestConsoleResponsesIdleRequiresGeneratedProgress(t *testing.T) {
 			case <-closed:
 			case <-time.After(time.Second):
 				t.Fatal("upstream request still running")
+			}
+			var event struct {
+				Message  string                               `json:"msg"`
+				State    string                               `json:"state"`
+				Progress providerstreamidle.ResponsesProgress `json:"progress"`
+			}
+			for _, line := range bytes.Split(logs.Bytes(), []byte{10}) {
+				if bytes.Contains(line, []byte("console_stream_progress")) {
+					if err := json.Unmarshal(line, &event); err != nil {
+						t.Fatal(err)
+					}
+					break
+				}
+			}
+			if event.Message != "console_stream_progress" || event.Progress.Comments < 1 ||
+				withProgress && (event.State != "eof" || event.Progress.Tool.Count != 18 || event.Progress.Terminal != "response.completed") ||
+				!withProgress && (event.State != "idle_timeout" || event.Progress.ProgressEvents != 0) {
+				t.Fatalf("wrong stream diagnostics: %+v", event)
 			}
 		})
 	}

@@ -207,7 +207,14 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		idle := time.Duration(cfg.StreamIdleTimeoutSeconds) * time.Second
 		if request.Streaming {
 			// Console sends Responses SSE before any downstream protocol conversion.
-			response.Body = providerstreamidle.WrapResponses(response.Body, idle, idleCancel)
+			var report func(string, providerstreamidle.ResponsesProgress)
+			if !request.SingleAttempt && request.RequestID != "" {
+				log := a.logger().With("request_id", request.RequestID, "account_id", request.Credential.ID, "operation", request.Operation)
+				report = func(state string, progress providerstreamidle.ResponsesProgress) {
+					log.Info("console_stream_progress", "state", state, "progress", progress)
+				}
+			}
+			response.Body = providerstreamidle.WrapResponsesWithProgress(response.Body, idle, idleCancel, report)
 		} else {
 			response.Body = providerstreamidle.New(response.Body, idle, idleCancel)
 		}
