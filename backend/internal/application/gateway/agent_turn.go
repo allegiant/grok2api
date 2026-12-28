@@ -108,10 +108,24 @@ var agentTextTool = regexp.MustCompile(
 		`([a-zA-Z_][a-zA-Z_0-9.-]*)[ \t]+(?i:is|as|=)[ \t]+[^\r\n]+$`)
 var agentTextContext = regexp.MustCompile(`(?i)\b(?:no|avoid|don't|without|skip|example|demo|sample|syntax|format|explain|before|instead|maybe|should|why|can|unless|suppose|usage|description)\b`)
 
-// One unlabelled fence with a single name: identifier line. Labelled
-// snippets, extra text, shell commands, multi-line values and code stay opaque.
-var agentFencedTool = regexp.MustCompile("^```" +
-	`[ \t]*\r?\n[ \t]*([a-zA-Z_][a-zA-Z_0-9.-]{0,127}):[ \t]+([a-zA-Z0-9_][a-zA-Z_0-9.-]*)[ \t]*\r?\n[ \t]*` + "```$")
+// Match only a name and one identifier. An unlabelled fence may wrap one
+// line. Never treat a status, labelled snippet or arbitrary code as a call.
+var (
+	agentSingleLineFence = regexp.MustCompile("^```" + `[ \t]*\r?\n([^\r\n]+)\r?\n[ \t]*` + "```$")
+	agentShorthand       = regexp.MustCompile(`^([a-zA-Z_][a-zA-Z_0-9.-]{0,127})[ \t]*(?:[:=]|\r?\n)[ \t]*([a-zA-Z0-9_][a-zA-Z_0-9.-]*)$`)
+	agentStatusValue     = regexp.MustCompile(`(?i)^(?:ok|done|completed?|success(?:ful)?|error|pending|skipped|cancelled|canceled|false|true|null|unavailable|unknown|missing)\.?$`)
+)
+
+func (tools agentToolSchema) matchesShorthand(text string) bool {
+	if len(tools.shorthand) == 0 {
+		return false
+	}
+	if line := agentSingleLineFence.FindStringSubmatch(text); line != nil {
+		text = strings.TrimSpace(line[1])
+	}
+	m := agentShorthand.FindStringSubmatch(text)
+	return m != nil && tools.shorthand[m[1]] && !agentBlocker.MatchString(m[2]) && !agentStatusValue.MatchString(m[2])
+}
 
 func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem) {
 	// The caller has verified a single completed assistant message.
@@ -131,9 +145,8 @@ func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem
 	if text == "" || utf8.RuneCountInString(text) >= 256 {
 		return
 	}
-	if m := agentFencedTool.FindStringSubmatch(text); m != nil {
-		s.textTool = s.agentTools.shorthand[m[1]] && !agentBlocker.MatchString(m[2])
-		s.missedAction = s.textTool
+	if s.agentTools.matchesShorthand(text) {
+		s.textTool, s.missedAction = true, true
 		return
 	}
 	if agentBlocker.MatchString(text) {
