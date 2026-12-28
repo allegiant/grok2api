@@ -277,6 +277,39 @@ func TestAgentTurnTextTool(t *testing.T) {
 	}
 }
 
+func TestAgentTurnSplitReasoning(t *testing.T) {
+	const opaque = `data: {"type":"response.output_item.done","item":{"id":"r","type":"reasoning","summary":[],"encrypted_content":"opaque"}}` + "\n\n"
+	const shown = `data: {"type":"response.output_item.done","item":{"id":"r","type":"reasoning","summary":[{"type":"summary_text","text":"visible"}]}}` + "\n\n"
+	const bad = "call apply_layout with layout is merge_table_v2"
+	tools := agentToolSchema{pairs: map[agentParameter]bool{{"apply_layout", "layout"}: true}}
+	for _, tc := range []struct {
+		head, text string
+		want       bool
+	}{
+		{opaque, bad, true},
+		{opaque, "我按规范改成表格。", false},
+		{opaque, "对比完成。", false},
+		{shown, bad, false},
+		{referenceDelta, bad, false},
+	} {
+		text := fmt.Sprintf("data: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\n", tc.text)
+		end := continuationSSE("a", strings.Replace(continuationText, "done", tc.text, 1), 345)
+		wire := tc.head + text + end
+		for _, src := range []io.Reader{
+			strings.NewReader(wire),
+			io.MultiReader(strings.NewReader(tc.head), strings.NewReader(text), strings.NewReader(end)),
+		} {
+			a := &agentInspection{ctx: t.Context(), stream: true, peek: true, sample: continuationSample{agentAction: true, agentTools: tools}}
+			body := a.wrap(io.NopCloser(src))
+			got, err := io.ReadAll(body)
+			body.Close()
+			if err != nil || string(got) != wire || a.missed != tc.want {
+				t.Errorf("%T prefix=%q text=%q retry=%v want=%v err=%v", src, tc.head, tc.text, a.missed, tc.want, err)
+			}
+		}
+	}
+}
+
 func TestAgentTurnBounded(t *testing.T) {
 	promise := strings.Replace(continuationText, "done", "布局已提交！", 1)
 	for _, tc := range []struct {

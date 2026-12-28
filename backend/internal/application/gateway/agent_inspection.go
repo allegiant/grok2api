@@ -78,15 +78,15 @@ func agentRetryOutcome(t *qualityTail, delivered bool) string {
 	}
 }
 
-// Release immediately on tools, reasoning or unknown content. Limit the wait
-// for the end of a short answer from the first visible text, not from headers.
+// Release immediately on tools, visible reasoning or unknown content. Limit
+// the wait from the first text or private reasoning evidence, not from headers.
 // On every exit replay exactly the bytes read, including any deferred error.
 func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.ReadCloser {
 	pump := newQualityReadPump(body)
 	var buf bytes.Buffer
 	timer := time.NewTimer(12 * time.Second)
 	defer timer.Stop()
-	visible := false
+	shortWait := false
 	for buf.Len() < agentPrefixLimit {
 		select {
 		case <-a.ctx.Done():
@@ -121,7 +121,16 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 				max(st.visibleRunes, st.aggregateRunes) >= 256 {
 				return newPrefixReplay(&buf, pump)
 			}
+			// A summary is live output even if the terminal event happens to
+			// arrive in the same read. An opaque item alone has no displayable
+			// text and may be immediately followed by a tool written as prose.
+			if a.stream && (st.hasReasoningDelta || st.hasReasoningSnapshot) {
+				return newPrefixReplay(&buf, pump)
+			}
 			reasoned := st.encryptedBytes > 0 || st.hasReasoningDelta || st.hasReasoningSnapshot || st.reasoningTokens > 0
+			if reasoned && len(st.continuation.agentTools.pairs) == 0 {
+				return newPrefixReplay(&buf, pump)
+			}
 			if st.terminal || part.err != nil {
 				// A reasoning count cannot turn plain text into a function call.
 				// Keep the explicit zero requirement for ordinary promises.
@@ -133,11 +142,8 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 				}
 				return newPrefixReplay(&buf, pump)
 			}
-			if reasoned {
-				return newPrefixReplay(&buf, pump)
-			}
-			if !visible && st.hasVisibleText {
-				visible = true
+			if !shortWait && (st.hasVisibleText || reasoned) {
+				shortWait = true
 				timer.Reset(800 * time.Millisecond)
 			}
 		}
