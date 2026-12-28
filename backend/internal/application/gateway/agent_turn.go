@@ -59,13 +59,31 @@ var (
 	agentBlocker       = regexp.MustCompile("(?i)无法|不能|没法|未能|权限|批准|请确认|需要你|是否|可以吗|等你|确认|如果|建议|假如|例如|不改|不会|取消|拒绝|失败|还没|尚未|无需|没改|没有(?:对|改|修|执行|提交|写入|权限|工具|办法|完成|更新)|未改|未修改|暂时|不需要|请先|请提供|不建议|不打算|并未|[?？]|" + "`" + `|\b(?:blocked|denied|cannot|can't|if|example|permission|approval|unable|would|could|not|never|failed)\b`)
 )
 
-// An observed upstream serialization failure, e.g. "tool call edit with path is file.txt".
-// Match only a whole, single-line assertion about a declared function. Do not
-// extract arguments or convert the text into a client-executable tool call.
+type agentParameter struct{ tool, name string }
+
+// Keep only declared (function, parameter) pairs while the response is pending.
+func agentParameters(value any) map[agentParameter]bool {
+	tools, _ := value.([]any)
+	keys := make(map[agentParameter]bool, len(tools))
+	for _, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		name, _ := tool["name"].(string)
+		schema, _ := tool["parameters"].(map[string]any)
+		props, _ := schema["properties"].(map[string]any)
+		for k := range props {
+			keys[agentParameter{name, k}] = true
+		}
+	}
+	return keys
+}
+
+// "tool call", "tool request" and "invoke" vary between accounts. The
+// declared function and parameter are stable. Never execute or copy the value.
 var agentTextTool = regexp.MustCompile(
-	`^(?i:(?:tool|function)[_ \t-]+(?:call|request|invocation|use))[ \t]*:?[ \t]+` +
+	`^((?:[a-zA-Z][a-zA-Z_-]{0,23}:?[ \t]+){0,3})` +
 		`([a-zA-Z_][a-zA-Z_0-9.-]{0,127})[ \t]+(?i:with)[ \t]+` +
-		`[a-zA-Z_][a-zA-Z_0-9.-]*[ \t]+(?i:is)[ \t]+[^\r\n]+$`)
+		`([a-zA-Z_][a-zA-Z_0-9.-]*)[ \t]+(?i:is|as|=)[ \t]+[^\r\n]+$`)
+var agentTextContext = regexp.MustCompile(`(?i)\b(?:no|avoid|don't|without|skip|example|demo|sample|syntax|format|explain|before|instead|maybe|should|why|can|unless|suppose|usage|description)\b`)
 
 func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem) {
 	// The caller has verified a single completed assistant message.
@@ -85,7 +103,7 @@ func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem
 	if text == "" || utf8.RuneCountInString(text) >= 256 || agentBlocker.MatchString(text) {
 		return
 	}
-	if m := agentTextTool.FindStringSubmatch(text); m != nil && s.agentTools[m[1]] {
+	if m := agentTextTool.FindStringSubmatch(text); m != nil && !agentTextContext.MatchString(m[1]) && s.agentTools[agentParameter{m[2], m[3]}] {
 		s.textTool = true
 	}
 	s.missedAction = s.textTool || agentPromise.MatchString(text) || agentClaim.MatchString(text)

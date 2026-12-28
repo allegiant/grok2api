@@ -210,7 +210,7 @@ func TestAgentTurnTextTool(t *testing.T) {
 		"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{}}}},
 		{"type":"function","function":{"name":"apply_layout","parameters":{"type":"object","properties":{"layout":{"type":"string"}}}}}]}`
 	q := inspectConversationQuality([]byte(body), audit.OperationChat, "grok-4.7", 8)
-	if !q.agentAction || !q.agentTools["apply_layout"] {
+	if !q.agentAction || !q.agentTools[agentParameter{"apply_layout", "layout"}] {
 		t.Fatal("lost actionable follow-up")
 	}
 	const bad = "tool call apply_layout with layout is merge_table_v2"
@@ -220,6 +220,14 @@ func TestAgentTurnTextTool(t *testing.T) {
 	}{
 		{bad, true}, {"tool request apply_layout with layout is merge_table_v2", true},
 		{"Function call: apply_layout with layout is merge_table_v2", true},
+		{"invoke apply_layout with layout is merge_table_v2", true},
+		{"call apply_layout with layout is merge_table_v2", true},
+		{"apply_layout with layout is merge_table_v2", true},
+		{"call apply_layout with undeclared is merge_table_v2", false},
+		{"call read_file with layout is merge_table_v2", false},
+		{"avoid calling apply_layout with layout is merge_table_v2", false},
+		{"do not call apply_layout with layout is merge_table_v2", false},
+		{"example apply_layout with layout is merge_table_v2", false},
 		{"tool request apply_layout with layout is merge_table_v2\nnext line", false},
 		{"tool request Apply_Layout with layout is merge_table_v2", false},
 		{"tool request apply_layout with layout", false},
