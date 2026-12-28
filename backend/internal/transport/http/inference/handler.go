@@ -1347,6 +1347,16 @@ func (h *Handler) writeProtocolResult(c *gin.Context, result *gateway.Result, st
 		defer keepalive.stop()
 		metadata, copyErr := copyStreamWithFallbackModel(keepalive, result.Body, protocol, result.MarkFirstToken, fallbackModel)
 		usage, responseID, err = metadata.Usage, metadata.ResponseID, copyErr
+		if h != nil && h.logger != nil && (errors.Is(err, errUpstreamStreamRead) || errors.Is(err, neterror.ErrUpstreamStreamIncomplete)) {
+			// A successful local write does not guarantee downstream receipt.
+			h.logger.Warn("inference_stream_interrupted",
+				"request_id", c.GetString(middleware.RequestIDKey),
+				"error_code", classifyCopyError(c.Request.Context(), err),
+				"deadline_exceeded", errors.Is(err, context.DeadlineExceeded),
+				"received_bytes", metadata.receivedBytes,
+				"output_observed", metadata.Usage.OutputObserved,
+				"abort_event_written", metadata.abortWritten)
+		}
 		if metadata.StreamFailure != nil && result.RecordStreamFailure != nil {
 			result.RecordStreamFailure(*metadata.StreamFailure)
 		}
@@ -1417,6 +1427,8 @@ func peekNonEmptyJSONBody(source io.Reader) (io.Reader, error) {
 }
 
 type responseMetadata struct {
+	receivedBytes            int
+	abortWritten             bool
 	Usage                    gateway.Usage
 	cacheCreationInputTokens int64
 	ResponseID               string
@@ -1511,27 +1523,31 @@ func copyStreamWithFallbackModel(writer gin.ResponseWriter, source io.Reader, pr
 			if terminalErr == nil || errors.Is(terminalErr, errUpstreamStreamFailed) {
 				return inspector.Metadata(), terminalErr
 			}
+			meta := inspector.Metadata()
+			meta.receivedBytes = received
 			if errors.Is(readErr, io.EOF) {
-				writeStreamAbortTrailer(writer, protocol, terminalErr, inspector.Metadata(), &compat, transferred)
-				return inspector.Metadata(), terminalErr
+				meta.abortWritten = writeStreamAbortTrailer(writer, protocol, terminalErr, meta, &compat, transferred)
+				return meta, terminalErr
 			}
-			writeStreamAbortTrailer(writer, protocol, readErr, inspector.Metadata(), &compat, transferred)
-			return inspector.Metadata(), fmt.Errorf("%w: %w", errUpstreamStreamRead, readErr)
+			meta.abortWritten = writeStreamAbortTrailer(writer, protocol, readErr, meta, &compat, transferred)
+			return meta, fmt.Errorf("%w: %w", errUpstreamStreamRead, readErr)
 		}
 	}
 }
 
-func writeStreamAbortTrailer(writer gin.ResponseWriter, protocol streamProtocol, cause error, meta responseMetadata, compat *responsesCompatState, transferred int) {
+func writeStreamAbortTrailer(writer gin.ResponseWriter, protocol streamProtocol, cause error, meta responseMetadata, compat *responsesCompatState, transferred int) bool {
 	trailer := streamAbortTrailer(protocol, cause, meta, compat)
 	if len(trailer) == 0 || transferred+len(trailer) > maxStreamResponseTransferBytes {
-		return
+		return false
 	}
 	if err := setResponseWriteDeadline(writer); err != nil {
-		return
+		return false
 	}
-	if _, err := writer.Write(trailer); err == nil {
-		writer.Flush()
+	if n, err := writer.Write(trailer); err != nil || n != len(trailer) {
+		return false
 	}
+	writer.Flush()
+	return true
 }
 
 func streamAbortTrailer(protocol streamProtocol, cause error, meta responseMetadata, compat *responsesCompatState) []byte {

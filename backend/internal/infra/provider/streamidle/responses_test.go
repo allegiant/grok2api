@@ -1,4 +1,4 @@
-package cli
+package streamidle
 
 import (
 	"errors"
@@ -12,7 +12,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/pkg/neterror"
 )
 
-func TestBuildSemanticIdleIgnoresNonGeneratedEvents(t *testing.T) {
+func TestResponsesSemanticIdleIgnoresNonGeneratedEvents(t *testing.T) {
 	tests := []struct {
 		name  string
 		chunk string
@@ -25,7 +25,7 @@ func TestBuildSemanticIdleIgnoresNonGeneratedEvents(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			reader, writer := io.Pipe()
-			body := wrapBuildSemanticIdle(reader, 60*time.Millisecond)
+			body := WrapResponses(reader, 60*time.Millisecond, nil)
 			readDone := make(chan error, 1)
 			go func() {
 				_, err := io.Copy(io.Discard, body)
@@ -56,9 +56,9 @@ func TestBuildSemanticIdleIgnoresNonGeneratedEvents(t *testing.T) {
 	}
 }
 
-func TestBuildSemanticIdleResetsOnGeneratedDelta(t *testing.T) {
+func TestResponsesSemanticIdleResetsOnGeneratedDelta(t *testing.T) {
 	reader, writer := io.Pipe()
-	body := wrapBuildSemanticIdle(reader, 300*time.Millisecond)
+	body := WrapResponses(reader, 300*time.Millisecond, nil)
 	readDone := make(chan error, 1)
 	go func() {
 		_, err := io.Copy(io.Discard, body)
@@ -88,9 +88,9 @@ func TestBuildSemanticIdleResetsOnGeneratedDelta(t *testing.T) {
 	}
 }
 
-func TestBuildSemanticIdleResetsOnGeneratedOutputItem(t *testing.T) {
+func TestResponsesSemanticIdleResetsOnGeneratedOutputItem(t *testing.T) {
 	reader, writer := io.Pipe()
-	body := wrapBuildSemanticIdle(reader, 300*time.Millisecond)
+	body := WrapResponses(reader, 300*time.Millisecond, nil)
 	readDone := make(chan error, 1)
 	go func() {
 		_, err := io.Copy(io.Discard, body)
@@ -117,10 +117,10 @@ func TestBuildSemanticIdleResetsOnGeneratedOutputItem(t *testing.T) {
 	}
 }
 
-func TestBuildSSEActivityDetectorRecognizesSplitGeneratedEvents(t *testing.T) {
-	for kind := range buildGeneratedDeltaEvents {
+func TestResponsesSSEActivityDetectorRecognizesSplitGeneratedEvents(t *testing.T) {
+	for kind := range generatedDeltaEvents {
 		t.Run(kind, func(t *testing.T) {
-			var detector buildSSEActivityDetector
+			var detector sseActivityDetector
 			event := fmt.Sprintf("event: %s\r\ndata: {\"type\":%q,\"delta\":\"x\"}\r\n\r\n", kind, kind)
 			active := false
 			for index := range event {
@@ -133,8 +133,8 @@ func TestBuildSSEActivityDetectorRecognizesSplitGeneratedEvents(t *testing.T) {
 	}
 }
 
-func TestBuildSSEActivityDetectorRequiresJSONGeneratedEvent(t *testing.T) {
-	var detector buildSSEActivityDetector
+func TestResponsesSSEActivityDetectorRequiresJSONGeneratedEvent(t *testing.T) {
+	var detector sseActivityDetector
 	if detector.Observe([]byte("event: response.output_text.delta\ndata: not-json\n\n")) {
 		t.Fatal("malformed event unexpectedly counted as generated activity")
 	}
@@ -155,23 +155,23 @@ func TestBuildSSEActivityDetectorRequiresJSONGeneratedEvent(t *testing.T) {
 	}
 }
 
-func TestBuildSSEActivityDetectorRecognizesGeneratedOutputItems(t *testing.T) {
+func TestResponsesSSEActivityDetectorRecognizesGeneratedOutputItems(t *testing.T) {
 	tests := []string{
 		`{"type":"response.output_item.added","item":{"id":"ws_1","type":"web_search_call","status":"in_progress"}}`,
 		`{"type":"response.output_item.added","item":{"id":"reasoning_1","type":"reasoning"}}`,
 		`{"type":"response.output_item.done","item":{"call_id":"call_1","type":"function_call","name":"lookup","status":"completed"}}`,
 	}
 	for _, payload := range tests {
-		var detector buildSSEActivityDetector
+		var detector sseActivityDetector
 		if !detector.Observe([]byte("data: " + payload + "\n\n")) {
 			t.Fatalf("generated output item was not recognized: %s", payload)
 		}
 	}
 }
 
-func TestBuildSemanticIdlePausesWhileNotReading(t *testing.T) {
+func TestResponsesSemanticIdlePausesWhileNotReading(t *testing.T) {
 	reader, writer := io.Pipe()
-	body := wrapBuildSemanticIdle(reader, 60*time.Millisecond)
+	body := WrapResponses(reader, 60*time.Millisecond, nil)
 	chunk := "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"x\"}\n\n"
 	writeErr := make(chan error, 2)
 	go func() {
@@ -207,9 +207,9 @@ func TestBuildSemanticIdlePausesWhileNotReading(t *testing.T) {
 	}
 }
 
-func TestBuildSemanticIdleKeepalivesStillTimeoutWhileReading(t *testing.T) {
+func TestResponsesSemanticIdleKeepalivesStillTimeoutWhileReading(t *testing.T) {
 	reader, writer := io.Pipe()
-	body := wrapBuildSemanticIdle(reader, 60*time.Millisecond)
+	body := WrapResponses(reader, 60*time.Millisecond, nil)
 	readDone := make(chan error, 1)
 	go func() {
 		_, err := io.Copy(io.Discard, body)
@@ -234,9 +234,9 @@ func TestBuildSemanticIdleKeepalivesStillTimeoutWhileReading(t *testing.T) {
 	}
 }
 
-func TestBuildSemanticIdleIgnoresStaleTimerCallbackAfterActivityReset(t *testing.T) {
+func TestResponsesSemanticIdleIgnoresStaleTimerCallbackAfterActivityReset(t *testing.T) {
 	inner := &countingReadCloser{Reader: strings.NewReader("")}
-	body := wrapBuildSemanticIdle(inner, time.Second).(*semanticIdleReadCloser)
+	body := WrapResponses(inner, time.Second, nil).(*semanticIdleReadCloser)
 
 	body.mu.Lock()
 	body.readers = 1
@@ -264,10 +264,10 @@ func TestBuildSemanticIdleIgnoresStaleTimerCallbackAfterActivityReset(t *testing
 	}
 }
 
-func TestBuildSemanticIdleStopsAfterEOFOrClose(t *testing.T) {
+func TestResponsesSemanticIdleStopsAfterEOFOrClose(t *testing.T) {
 	t.Run("EOF", func(t *testing.T) {
 		inner := &countingReadCloser{Reader: strings.NewReader("done")}
-		body := wrapBuildSemanticIdle(inner, 20*time.Millisecond).(*semanticIdleReadCloser)
+		body := WrapResponses(inner, 20*time.Millisecond, nil).(*semanticIdleReadCloser)
 		if _, err := io.ReadAll(body); err != nil {
 			t.Fatal(err)
 		}
@@ -285,7 +285,7 @@ func TestBuildSemanticIdleStopsAfterEOFOrClose(t *testing.T) {
 
 	t.Run("Close", func(t *testing.T) {
 		inner := &countingReadCloser{Reader: strings.NewReader("")}
-		body := wrapBuildSemanticIdle(inner, 20*time.Millisecond).(*semanticIdleReadCloser)
+		body := WrapResponses(inner, 20*time.Millisecond, nil).(*semanticIdleReadCloser)
 		if err := body.Close(); err != nil {
 			t.Fatal(err)
 		}

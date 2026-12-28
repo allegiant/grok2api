@@ -204,7 +204,13 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		response.Body = request.ReasoningOrigins.Observe(response.Body, owner, request.Streaming)
 	}
 	if idleCancel != nil && response.StatusCode >= 200 && response.StatusCode < 300 && response.Body != nil {
-		response.Body = providerstreamidle.New(response.Body, time.Duration(cfg.StreamIdleTimeoutSeconds)*time.Second, idleCancel)
+		idle := time.Duration(cfg.StreamIdleTimeoutSeconds) * time.Second
+		if request.Streaming {
+			// Console sends Responses SSE before any downstream protocol conversion.
+			response.Body = providerstreamidle.WrapResponses(response.Body, idle, idleCancel)
+		} else {
+			response.Body = providerstreamidle.New(response.Body, idle, idleCancel)
+		}
 	}
 	responseBodyTruncated := false
 	var rateLimit *provider.RateLimitMetadata

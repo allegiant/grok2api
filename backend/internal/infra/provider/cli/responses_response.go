@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	providerstreamidle "github.com/chenyme/grok2api/backend/internal/infra/provider/streamidle"
 )
 
 const (
 	maxCompatibleResponseBytes        = 128 << 20
-	maxCompatibleSSEEventBytes        = 8 << 20
+	maxCompatibleSSEEventBytes        = providerstreamidle.MaxResponsesEventBytes
 	maxBufferedFunctionArgumentsBytes = 1 << 20
 	maxTotalBufferedFunctionArgsBytes = 4 << 20
 )

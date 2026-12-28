@@ -17,6 +17,7 @@ import (
 
 	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
+	providerstreamidle "github.com/chenyme/grok2api/backend/internal/infra/provider/streamidle"
 )
 
 const gatewayCompactionRetryDelay = 3 * time.Second
@@ -140,7 +141,7 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 			return result, nil
 		}
 
-		resp.Body = wrapBuildSemanticIdle(resp.Body, a.config().StreamIdleTimeout)
+		resp.Body = providerstreamidle.WrapResponses(resp.Body, a.config().StreamIdleTimeout, nil)
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCompatibleResponseBytes+1))
 		_ = resp.Body.Close()
 		if readErr != nil {

@@ -1,7 +1,8 @@
-package cli
+package streamidle
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"strings"
@@ -11,7 +12,10 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/pkg/neterror"
 )
 
-var buildGeneratedDeltaEvents = map[string]struct{}{
+// MaxResponsesEventBytes bounds the SSE detector and the Build response rewriter.
+const MaxResponsesEventBytes = 8 << 20
+
+var generatedDeltaEvents = map[string]struct{}{
 	"response.output_text.delta":             {},
 	"response.reasoning_summary_text.delta":  {},
 	"response.reasoning_text.delta":          {},
@@ -20,7 +24,7 @@ var buildGeneratedDeltaEvents = map[string]struct{}{
 	"response.custom_tool_call_input.delta":  {},
 }
 
-var buildGeneratedOutputItemTypes = map[string]struct{}{
+var generatedOutputItemTypes = map[string]struct{}{
 	"code_interpreter_call": {},
 	"custom_tool_call":      {},
 	"file_search_call":      {},
@@ -37,7 +41,7 @@ var buildGeneratedOutputItemTypes = map[string]struct{}{
 }
 
 // semanticIdleReadCloser measures useful generated output rather than raw
-// transport bytes, so SSE keepalives and Build control events cannot keep a
+// transport bytes, so SSE keepalives and control events cannot keep a
 // stalled generation alive indefinitely.
 //
 // The idle clock runs only while Read is waiting on upstream. Downstream
@@ -45,12 +49,13 @@ var buildGeneratedOutputItemTypes = map[string]struct{}{
 // io.Pipe write) must not look like an upstream stall; the client write
 // deadline covers that case.
 type semanticIdleReadCloser struct {
-	inner io.ReadCloser
-	idle  time.Duration
-	timer *time.Timer
+	inner  io.ReadCloser
+	cancel context.CancelCauseFunc
+	idle   time.Duration
+	timer  *time.Timer
 
 	mu         sync.Mutex
-	detector   buildSSEActivityDetector
+	detector   sseActivityDetector
 	finished   bool
 	timedOut   bool
 	readers    int
@@ -61,11 +66,13 @@ type semanticIdleReadCloser struct {
 	closeErr  error
 }
 
-func wrapBuildSemanticIdle(body io.ReadCloser, idle time.Duration) io.ReadCloser {
+// WrapResponses enforces a progress deadline while reading a Responses SSE
+// stream. A non-nil cancel interrupts any blocked transport read on timeout.
+func WrapResponses(body io.ReadCloser, idle time.Duration, cancel context.CancelCauseFunc) io.ReadCloser {
 	if body == nil || idle <= 0 {
 		return body
 	}
-	return &semanticIdleReadCloser{inner: body, idle: idle, remaining: idle}
+	return &semanticIdleReadCloser{inner: body, idle: idle, remaining: idle, cancel: cancel}
 }
 
 func (r *semanticIdleReadCloser) timeout() {
@@ -189,6 +196,9 @@ func (r *semanticIdleReadCloser) Close() error {
 
 func (r *semanticIdleReadCloser) closeInner() error {
 	r.closeOnce.Do(func() {
+		if r.cancel != nil && r.TimedOut() {
+			r.cancel(neterror.ErrUpstreamStreamIdleTimeout)
+		}
 		r.closeErr = r.inner.Close()
 	})
 	return r.closeErr
@@ -200,9 +210,9 @@ func (r *semanticIdleReadCloser) TimedOut() bool {
 	return r.timedOut
 }
 
-// buildSSEActivityDetector incrementally parses SSE framing without modifying
+// sseActivityDetector incrementally parses SSE framing without modifying
 // the bytes returned to downstream response wrappers.
-type buildSSEActivityDetector struct {
+type sseActivityDetector struct {
 	pending    []byte
 	eventName  string
 	data       []byte
@@ -211,7 +221,7 @@ type buildSSEActivityDetector struct {
 	firstLine  bool
 }
 
-func (d *buildSSEActivityDetector) Observe(chunk []byte) bool {
+func (d *sseActivityDetector) Observe(chunk []byte) bool {
 	if len(chunk) == 0 {
 		return false
 	}
@@ -235,16 +245,16 @@ func (d *buildSSEActivityDetector) Observe(chunk []byte) bool {
 		}
 		d.observeLine(line)
 	}
-	if len(d.pending)+d.eventBytes > maxCompatibleSSEEventBytes {
+	if len(d.pending)+d.eventBytes > MaxResponsesEventBytes {
 		d.pending = nil
 		d.overLimit = true
 	}
 	return active
 }
 
-func (d *buildSSEActivityDetector) observeLine(line []byte) {
+func (d *sseActivityDetector) observeLine(line []byte) {
 	d.eventBytes += len(line)
-	if d.eventBytes > maxCompatibleSSEEventBytes {
+	if d.eventBytes > MaxResponsesEventBytes {
 		d.overLimit = true
 		d.eventName = ""
 		d.data = nil
@@ -268,7 +278,7 @@ func (d *buildSSEActivityDetector) observeLine(line []byte) {
 	}
 }
 
-func (d *buildSSEActivityDetector) finishEvent() bool {
+func (d *sseActivityDetector) finishEvent() bool {
 	active := false
 	if !d.overLimit && len(d.data) > 0 {
 		var payload struct {
@@ -286,11 +296,11 @@ func (d *buildSSEActivityDetector) finishEvent() bool {
 			if kind == "" {
 				kind = strings.TrimSpace(d.eventName)
 			}
-			if _, generatedDelta := buildGeneratedDeltaEvents[kind]; generatedDelta {
+			if _, generatedDelta := generatedDeltaEvents[kind]; generatedDelta {
 				active = payload.Delta != ""
 			} else if kind == "response.output_item.added" || kind == "response.output_item.done" {
 				itemType := strings.TrimSpace(payload.Item.Type)
-				_, generatedItem := buildGeneratedOutputItemTypes[itemType]
+				_, generatedItem := generatedOutputItemTypes[itemType]
 				active = generatedItem && (strings.TrimSpace(payload.Item.ID) != "" ||
 					strings.TrimSpace(payload.Item.CallID) != "" || strings.TrimSpace(payload.Item.Name) != "")
 			}

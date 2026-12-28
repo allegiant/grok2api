@@ -1334,9 +1334,68 @@ func TestAdapterAppliesIdleTimeoutToConsoleTextResponses(t *testing.T) {
 			if !ok {
 				t.Fatalf("response body = %T, want *releaseBody", response.Body)
 			}
-			_, wrapped := released.ReadCloser.(*providerstreamidle.ReadCloser)
-			if !wrapped {
+			_, raw := released.ReadCloser.(*providerstreamidle.ReadCloser)
+			_, wrapped := released.ReadCloser.(interface{ TimedOut() bool })
+			if !wrapped || raw == streaming {
 				t.Fatalf("text response idle wrapper missing for streaming=%t", streaming)
+			}
+		})
+	}
+}
+
+func TestConsoleResponsesIdleRequiresGeneratedProgress(t *testing.T) {
+	for _, withProgress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("progress=%t", withProgress), func(t *testing.T) {
+			closed := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if serveTestDPoPToken(t, w, req) {
+					return
+				}
+				defer close(closed)
+				w.Header().Set("Content-Type", "text/event-stream")
+				tick := time.NewTicker(100 * time.Millisecond)
+				defer tick.Stop()
+				for i := 0; i < 18; i++ {
+					io.WriteString(w, ": heartbeat\n\ndata: {\"type\":\"response.in_progress\"}\n\n")
+					if withProgress {
+						io.WriteString(w, "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"x\"}\n\n")
+					}
+					w.(http.Flusher).Flush()
+					select {
+					case <-req.Context().Done():
+						return
+					case <-tick.C:
+					}
+				}
+				io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
+			}))
+			defer server.Close()
+			a, c := newConsoleTestAdapter(t, server.URL)
+			a.UpdateConfig(Config{BaseURL: server.URL, TimeoutSeconds: 5, StreamIdleTimeoutSeconds: 1})
+			res, err := a.ForwardResponse(t.Context(), provider.ResponseResourceRequest{
+				Credential: c, Method: http.MethodPost, Path: "/responses", Model: "grok-4.7",
+				Operation: conversation.OperationResponses, Streaming: true, NormalizeBody: true,
+				Body: []byte("{\"model\":\"grok-4.7\",\"input\":\"test\",\"stream\":true}"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			data, err := io.ReadAll(res.Body)
+			if !bytes.Contains(data, []byte(": heartbeat")) {
+				t.Fatal("missing heartbeat")
+			}
+			if withProgress {
+				if err != nil || !bytes.Contains(data, []byte("response.completed")) {
+					t.Fatalf("active function stream lost completion: %v", err)
+				}
+			} else if !errors.Is(err, neterror.ErrUpstreamStreamIdleTimeout) || bytes.Contains(data, []byte("response.completed")) {
+				t.Fatalf("heartbeat extended the idle timeout: %v", err)
+			}
+			select {
+			case <-closed:
+			case <-time.After(time.Second):
+				t.Fatal("upstream request still running")
 			}
 		})
 	}

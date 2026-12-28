@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -1062,6 +1063,30 @@ func TestClassifyCopyErrorDistinguishesClientFromUpstream(t *testing.T) {
 	}
 }
 
+func TestResponsesStreamLogsAbortWithoutContents(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	h := NewHandler(nil, nil, 1<<20)
+	var logs bytes.Buffer
+	h.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
+	const upstream = ": sensitive-heartbeat\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n"
+	var code string
+	h.writeResponsesResult(c, &gateway.Result{
+		StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+		Body:     io.NopCloser(io.MultiReader(strings.NewReader(upstream), idleErrorReader{})),
+		Finalize: func(_ gateway.Usage, _ string, result string) { code = result },
+	}, true, "grok-4.7")
+	if code != "upstream_stream_idle_timeout" || strings.Count(rec.Body.String(), "event: response.failed") != 1 || strings.Contains(rec.Body.String(), "response.completed") {
+		t.Fatalf("unexpected abort: %s %s", code, rec.Body.String())
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &fields); err != nil || fields["abort_event_written"] != true || fields["received_bytes"] != float64(len(upstream)) || fields["error_code"] != code || strings.Contains(logs.String(), "sensitive-heartbeat") {
+		t.Fatalf("unexpected diagnostics: %v %s", err, logs.String())
+	}
+}
+
 func TestCopyStreamWritesTerminalOnIdleTimeout(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tests := []struct {
@@ -1077,7 +1102,10 @@ func TestCopyStreamWritesTerminalOnIdleTimeout(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			context, _ := gin.CreateTestContext(recorder)
-			_, err := copyStreamWithFallbackModel(context.Writer, &idleErrorReader{}, test.protocol, nil, "grok-test")
+			meta, err := copyStreamWithFallbackModel(context.Writer, &idleErrorReader{}, test.protocol, nil, "grok-test")
+			if !meta.abortWritten || meta.receivedBytes != 0 {
+				t.Fatalf("missing abort diagnostics: %+v", meta)
+			}
 			if !errors.Is(err, errUpstreamStreamRead) || !errors.Is(err, neterror.ErrUpstreamStreamIdleTimeout) {
 				t.Fatalf("copy error = %v", err)
 			}
