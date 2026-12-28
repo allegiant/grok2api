@@ -86,8 +86,14 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 	var buf bytes.Buffer
 	timer := time.NewTimer(12 * time.Second)
 	defer timer.Stop()
+	limit, wait := agentPrefixLimit, 800*time.Millisecond
+	if st.continuation.agentTools.editFeedback {
+		// Long CLI sessions may echo the tool catalog in the SSE prefix.
+		// Keep the larger cap local to corrections after an edit.
+		limit, wait = 384<<10, 2*time.Second
+	}
 	shortWait := false
-	for buf.Len() < agentPrefixLimit {
+	for buf.Len() < limit {
 		select {
 		case <-a.ctx.Done():
 			return newPrefixReplay(&buf, pump)
@@ -99,7 +105,7 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 			}
 			buf.Write(part.data)
 			pump.finalErr = part.err
-			if part.err != nil && part.err != io.EOF || buf.Len() > agentPrefixLimit {
+			if part.err != nil && part.err != io.EOF || buf.Len() > limit {
 				return newPrefixReplay(&buf, pump)
 			}
 			if a.stream {
@@ -118,7 +124,7 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 				observeQualityResponses(st, append(event, '}'))
 			}
 			if st.continuation.invalid || st.toolCall || st.nonTextOutput || st.clientToolOutput || st.otherOutput ||
-				max(st.visibleRunes, st.aggregateRunes) >= 256 {
+				max(st.visibleRunes, st.aggregateRunes) >= st.continuation.agentTools.textLimit() {
 				return newPrefixReplay(&buf, pump)
 			}
 			// A summary is live output even if the terminal event happens to
@@ -128,7 +134,7 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 				return newPrefixReplay(&buf, pump)
 			}
 			reasoned := st.encryptedBytes > 0 || st.hasReasoningDelta || st.hasReasoningSnapshot || st.reasoningTokens > 0
-			if reasoned && len(st.continuation.agentTools.pairs) == 0 && !st.continuation.agentTools.namedAction {
+			if reasoned && (st.continuation.agentTools.editFeedback || len(st.continuation.agentTools.pairs) == 0 && !st.continuation.agentTools.namedAction) {
 				return newPrefixReplay(&buf, pump)
 			}
 			if st.terminal || part.err != nil {
@@ -144,7 +150,7 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 			}
 			if !shortWait && (st.hasVisibleText || reasoned) {
 				shortWait = true
-				timer.Reset(800 * time.Millisecond)
+				timer.Reset(wait)
 			}
 		}
 	}

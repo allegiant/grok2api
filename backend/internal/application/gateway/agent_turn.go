@@ -62,9 +62,10 @@ var (
 type agentParameter struct{ tool, name string }
 
 type agentToolSchema struct {
-	pairs       map[agentParameter]bool
-	shorthand   map[string]bool
-	namedAction bool
+	pairs        map[agentParameter]bool
+	shorthand    map[string]bool
+	namedAction  bool
+	editFeedback bool
 }
 
 var agentNamedCall = regexp.MustCompile(`(?:调用|(?i:\bcall|\binvoke)\s+)\s*([a-zA-Z_][a-zA-Z_0-9.-]{0,127})(?:$|[\s,，。;；:：!?！？])`)
@@ -89,7 +90,7 @@ func (s *continuationSample) unfulfilledCall() bool {
 // single required string parameter on that exact function.
 func agentParameters(value any, action string) agentToolSchema {
 	tools, _ := value.([]any)
-	keys := agentToolSchema{pairs: make(map[agentParameter]bool, len(tools))}
+	keys := agentToolSchema{pairs: make(map[agentParameter]bool, len(tools)), editFeedback: agentCorrection.MatchString(action)}
 	named := make(map[string]bool)
 	for _, call := range agentNamedCall.FindAllStringSubmatch(action, -1) {
 		if !agentReadTool(call[1]) {
@@ -146,22 +147,37 @@ func (tools agentToolSchema) matchesShorthand(text string) bool {
 	return m != nil && tools.shorthand[m[1]] && !agentBlocker.MatchString(m[2]) && !agentStatusValue.MatchString(m[2])
 }
 
+func (tools agentToolSchema) textLimit() int {
+	if tools.editFeedback {
+		return 512
+	}
+	return 256
+}
+
 func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem) {
 	// The caller has verified a single completed assistant message.
+	limit := s.agentTools.textLimit()
 	var b strings.Builder
 	for _, item := range items {
 		if item.Type != "message" {
 			continue
 		}
 		for _, p := range item.Content {
-			if b.Len()+len(p.Text) > 256*utf8.UTFMax {
+			if b.Len()+len(p.Text) > limit*utf8.UTFMax {
 				return
 			}
 			b.WriteString(p.Text)
 		}
 	}
 	text := strings.TrimSpace(b.String())
-	if text == "" || utf8.RuneCountInString(text) >= 256 {
+	if text == "" || utf8.RuneCountInString(text) >= limit {
+		return
+	}
+	if s.agentTools.editFeedback {
+		// A label like `Apply` isn't a code sample. Do not match promises
+		// inside quoted labels, code blocks, blockers or questions.
+		plain := agentInlineLabel.ReplaceAllString(text, " ")
+		s.missedAction = !agentBlocker.MatchString(plain) && (agentPromise.MatchString(plain) || agentClaim.MatchString(plain))
 		return
 	}
 	if s.agentTools.matchesShorthand(text) {
@@ -199,6 +215,45 @@ func agentUserText(item map[string]any) string {
 		text = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(text, "<user_query>"), "</user_query>"))
 	}
 	return text
+}
+
+var (
+	agentCorrection  = regexp.MustCompile(`^(?:还有问题|还是有问题|仍然有问题|还是不对|还是不行|还没修好|还是没解决)(?:呀|啊|呢)?[，,。！!：:\s]+\S.{2,240}$`)
+	agentDiscussion  = regexp.MustCompile(`能否|可否|可以吗|先说|先看|说说|讨论|思路|原因|分析|等一下|等等|哪[个里]|不动|别|不许|不允许|暂缓|暂停|是否|看看|算了|先这样|先停|不做|不再|不执行|暂时|之后再|稍后`)
+	agentInlineLabel = regexp.MustCompile("\x60" + `[\p{L}\p{N}_./ +:-]{1,72}` + "\x60")
+)
+
+// A complaint alone does not request an edit. Only observe a direct
+// correction after the preceding turn used a client file editor, got a
+// result and finished. Never reach through an intervening user message.
+func previousAgentEdit(items []any) bool {
+	finished := false
+	results := make(map[string]bool)
+	for i := len(items) - 1; i >= 0; i-- {
+		item, _ := items[i].(map[string]any)
+		id, _ := item["call_id"].(string)
+		switch item["type"] {
+		case "reasoning":
+			continue
+		case "function_call_output":
+			out, ok := item["output"].(string)
+			if !finished || !ok || strings.TrimSpace(out) == "" || agentToolError.MatchString(out) {
+				return false
+			}
+			results[id] = true
+		case "function_call":
+			switch jsonNodeString(item["name"]) {
+			case "strreplace", "edit", "edit_file", "write", "write_file", "apply_patch":
+				return id != "" && results[id]
+			}
+		default:
+			if item["role"] != "assistant" || item["refusal"] != nil {
+				return false
+			}
+			finished = true
+		}
+	}
+	return false
 }
 
 // A progress question alone is not an instruction to edit. It can only
@@ -258,7 +313,12 @@ func requestedAgentAction(p map[string]any, items []any) string {
 					continue
 				}
 				text = strings.ReplaceAll(text, "不需要我再确认", "")
-				if !agentReadOnly.MatchString(text) && agentActionRequest.MatchString(text) {
+				if agentReadOnly.MatchString(text) {
+					return ""
+				}
+				if agentActionRequest.MatchString(text) ||
+					i == len(items)-1 && !progress && agentCorrection.MatchString(text) &&
+						!agentDiscussion.MatchString(text) && previousAgentEdit(items[:i]) {
 					return text
 				}
 				return ""
