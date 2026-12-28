@@ -59,8 +59,9 @@ import {
   resetAllAccountQuota,
   refreshAccountsTokens,
   refreshAccountToken,
-  refreshAccountDashboardQuota,
-  refreshDashboardQuotas,
+  refreshAccountQuota,
+  refreshAccountQuotas,
+  type QuotaSyncSource,
   refreshAllAccountTokens,
   runWebAccountScripts,
   setWebAccountBirthDate,
@@ -84,6 +85,7 @@ import {
   type WebAccountScriptsInput,
   type DeviceSessionDTO,
 } from "@/features/accounts/accounts-api";
+import { hasReportedUsage, quotaForDisplay, requestProbeDue } from "@/features/accounts/quota-freshness";
 import { AccountQuota, ConsoleQuota, DashboardQuota, WebQuota } from "@/features/accounts/account-quota";
 import { AccountNameCell } from "@/features/accounts/account-name-cell";
 import { WebAccountScriptsDialog } from "@/features/accounts/web-account-scripts";
@@ -95,7 +97,7 @@ function isAbortError(error: unknown): boolean {
 }
 
 type WebConversionTarget = "build" | "console";
-type BuildQuotaTask = "sync" | "reset";
+type QuotaTask = QuotaSyncSource | "reset";
 type EgressConfigurationTask = "bind" | "unbind";
 type BuildDetectCounts = Record<BuildDetectItemDTO["outcome"], number>;
 
@@ -143,7 +145,7 @@ export function AccountsPage() {
   const [batchConcurrencyOpen, setBatchConcurrencyOpen] = useState(false);
   const [batchMaxConcurrent, setBatchMaxConcurrent] = useState("1");
   const [batchQuotaTaskOpen, setBatchQuotaTaskOpen] = useState(false);
-  const [batchQuotaTask, setBatchQuotaTask] = useState<BuildQuotaTask>("sync");
+  const [batchQuotaTask, setBatchQuotaTask] = useState<QuotaTask>("native");
   const [egressConfigurationOpen, setEgressConfigurationOpen] = useState(false);
   const [egressConfigurationTask, setEgressConfigurationTask] = useState<EgressConfigurationTask>("bind");
   const [egressNodeID, setEgressNodeID] = useState("");
@@ -164,7 +166,7 @@ export function AccountsPage() {
   const [syncAllOpen, setSyncAllOpen] = useState(false);
   const [detectDialogOpen, setDetectDialogOpen] = useState(false);
   const [detectMode, setDetectMode] = useState<"selected" | "all">("all");
-  const [allQuotaTask, setAllQuotaTask] = useState<BuildQuotaTask>("sync");
+  const [allQuotaTask, setAllQuotaTask] = useState<QuotaTask>("native");
   const [quotaSyncProgress, setQuotaSyncProgress] = useState<AccountTaskProgressDTO | null>(null);
   const [detectProgress, setDetectProgress] = useState<AccountTaskProgressDTO | null>(null);
   const [detectItems, setDetectItems] = useState<BuildDetectItemDTO[]>([]);
@@ -520,7 +522,7 @@ export function AccountsPage() {
   });
 
   const quotaMutation = useMutation({
-    mutationFn: refreshAccountDashboardQuota,
+    mutationFn: refreshAccountQuota,
     onSuccess: () => toast.success(t("dashboardQuota.synced")),
     onError: showError,
     onSettled: invalidateAccountData,
@@ -565,7 +567,7 @@ export function AccountsPage() {
       const controller = new AbortController();
       quotaSyncAbortRef.current = controller;
       setQuotaSyncProgress(null);
-      return refreshDashboardQuotas(targetProvider, undefined, setQuotaSyncProgress, controller.signal);
+      return refreshAccountQuotas(targetProvider, allQuotaTask === "dashboard" ? "dashboard" : "native", undefined, setQuotaSyncProgress, controller.signal);
     },
     onSuccess: (result) => {
       setSyncAllOpen(false);
@@ -743,8 +745,8 @@ export function AccountsPage() {
     onError: showError,
   });
 
-  const batchDashboardQuotaMutation = useMutation({
-    mutationFn: () => refreshDashboardQuotas(provider, [...selected]),
+  const batchQuotaSyncMutation = useMutation({
+    mutationFn: () => refreshAccountQuotas(provider, batchQuotaTask === "dashboard" ? "dashboard" : "native", [...selected]),
     onSuccess: (result) => {
       clearSelection();
       setBatchQuotaTaskOpen(false);
@@ -1256,7 +1258,7 @@ export function AccountsPage() {
     || batchUpdateMutation.isPending
     || batchClearCooldownMutation.isPending
     || batchConcurrencyMutation.isPending
-    || batchDashboardQuotaMutation.isPending
+    || batchQuotaSyncMutation.isPending
     || detectMutation.isPending
     || batchQuotaResetMutation.isPending
     || batchTokenMutation.isPending
@@ -1430,13 +1432,13 @@ export function AccountsPage() {
                 {provider === "grok_web" ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => setWebAccountScriptsTargets([...selected])}>{t("webAccountScripts.action")}</Button> : null}
                 {provider === "grok_build" ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => openDetectDialog("selected")}>{t("accountCredential.detectAction")}</Button> : null}
                 <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => {
-                  if (provider === "grok_build") {
-                    setBatchQuotaTask("sync");
+                  if (provider !== "grok_web") {
+                    setBatchQuotaTask("native");
                     setBatchQuotaTaskOpen(true);
                     return;
                   }
-                  batchDashboardQuotaMutation.mutate();
-                }}>{t(provider === "grok_build" ? "accountCredential.quotaSyncAction" : "dashboardQuota.sync")}</Button>
+                  batchQuotaSyncMutation.mutate();
+                }}>{t(provider === "grok_web" ? "dashboardQuota.sync" : "accountCredential.quotaSyncAction")}</Button>
                 {provider === "grok_build" ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => batchTokenMutation.mutate()}>{t("accountCredential.refreshAction")}</Button> : null}
                 <Button variant="secondary" size="sm" className="bg-destructive/10 text-destructive hover:bg-destructive/15 hover:text-destructive" disabled={bulkTaskPending} onClick={() => { resetLinkedDeleteState(); setBatchDeleteOpen(true); }}>{t("common.delete")}</Button>
               </div>
@@ -1445,7 +1447,7 @@ export function AccountsPage() {
                 {provider === "grok_web" && hasProviderAccounts ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => openWebConversion("all")}>{t("accountConversion.action")}</Button> : null}
                 {provider === "grok_web" && hasProviderAccounts ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => setWebAccountScriptsTargets("all")}>{t("webAccountScripts.action")}</Button> : null}
                 {hasProviderAccounts && provider === "grok_build" ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => openDetectDialog("all")}>{t("accountCredential.detectAction")}</Button> : null}
-                {hasProviderAccounts ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => { setAllQuotaTask("sync"); setSyncAllOpen(true); }}>{t(provider === "grok_build" ? "accountCredential.quotaSyncAction" : "dashboardQuota.sync")}</Button> : null}
+                {hasProviderAccounts ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => { setAllQuotaTask("native"); setSyncAllOpen(true); }}>{t(provider === "grok_web" ? "dashboardQuota.sync" : "accountCredential.quotaSyncAction")}</Button> : null}
                 {hasProviderAccounts && provider === "grok_build" ? <Button variant="secondary" size="sm" disabled={bulkTaskPending} onClick={() => setRenewAllOpen(true)}>{t("accountCredential.refreshAction")}</Button> : null}
                 {hasProviderAccounts ? <Button variant="secondary" size="sm" className="bg-destructive/10 text-destructive hover:bg-destructive/15 hover:text-destructive" disabled={bulkTaskPending} onClick={() => { resetCleanupState(); setCleanupOpen(true); }}><Trash2 />{t("accounts.cleanupAction")}</Button> : null}
               </div>
@@ -1487,16 +1489,18 @@ export function AccountsPage() {
                 items={result?.items ?? []}
                 colSpan={provider === "grok_build" ? 8 : 7}
                 rowHeight={56}
-                renderRow={(account) => (
+                renderRow={(account) => {
+                  const { planName, dashboard } = quotaForDisplay(account);
+                  return (
 	                  <TableRow className="group h-14 [&>td]:py-1.5" key={account.id} data-state={selected.has(account.id) ? "selected" : undefined}>
                     <TableCell className="px-2"><Checkbox checked={selected.has(account.id)} onCheckedChange={(checked) => toggleAccount(account.id, checked === true)} aria-label={t("common.selectItem", { name: account.name })} /></TableCell>
 	                    <TableCell className="min-w-0"><AccountNameCell account={account} /></TableCell>
                     <TableCell className="text-center">
-                      {account.dashboardQuota ? <span className="block truncate text-xs" title={account.dashboardQuota.planName}>{account.dashboardQuota.planName}</span> : provider === "grok_web" ? <WebAccountType tier={account.webTier} /> : provider === "grok_console" ? <AccountTypeText label={t("accountType.console")} variant="free" /> : <AccountType quota={account.quota} billing={account.billing} />}
+                      {planName ? <span className="block truncate text-xs" title={planName}>{planName}</span> : provider === "grok_web" ? <WebAccountType tier={account.webTier} /> : provider === "grok_console" ? <AccountTypeText label={t("accountType.console")} variant="free" /> : <AccountType quota={account.quota} billing={account.billing} />}
                     </TableCell>
                     <TableCell className="text-center whitespace-nowrap"><AccountStatus account={account} /></TableCell>
                     <TableCell className={provider === "grok_build" ? undefined : "px-6"}>
-                      {account.dashboardQuota ? <DashboardQuota quota={account.dashboardQuota} locale={i18n.language} /> : provider === "grok_web" ? <WebQuota windows={account.quotaWindows ?? []} locale={i18n.language} tier={account.webTier} /> : provider === "grok_console" ? <ConsoleQuota windows={account.quotaWindows ?? []} locale={i18n.language} /> : <AccountQuota quota={account.quota} billing={account.billing} locale={i18n.language} />}
+                      {dashboard ? <DashboardQuota quota={dashboard} locale={i18n.language} /> : provider === "grok_web" ? <WebQuota windows={account.quotaWindows ?? []} locale={i18n.language} tier={account.webTier} /> : provider === "grok_console" ? <ConsoleQuota windows={account.quotaWindows ?? []} locale={i18n.language} /> : <AccountQuota quota={account.quota} billing={account.billing} locale={i18n.language} />}
                     </TableCell>
                     {provider === "grok_build" ? <TableCell className="whitespace-nowrap pl-4 text-xs">
                       {account.refreshable ? (
@@ -1526,14 +1530,20 @@ export function AccountsPage() {
                               <TimerOff />{t("accounts.clearCooldown")}
                             </DropdownMenuItem>
                           ) : null}
-                          <DropdownMenuItem disabled={quotaMutation.isPending} onClick={() => quotaMutation.mutate(account.id)}><RefreshCw />{t("dashboardQuota.sync")}</DropdownMenuItem>
+                          {provider !== "grok_web" && (
+                            <DropdownMenuItem disabled={quotaMutation.isPending} onClick={() => quotaMutation.mutate({ id: account.id, provider, source: "native" })}>
+                              <RefreshCw />{t(provider === "grok_build" ? "dashboardQuota.buildSync" : "dashboardQuota.consoleSync")}
+                            </DropdownMenuItem>
+                          )}
+                          <DropdownMenuItem disabled={quotaMutation.isPending} onClick={() => quotaMutation.mutate({ id: account.id, provider, source: "dashboard" })}><RefreshCw />{t("dashboardQuota.sync")}</DropdownMenuItem>
                           <DropdownMenuSeparator />
                           <DropdownMenuItem className="text-destructive focus:text-destructive" onClick={() => { resetLinkedDeleteState(); setDeleting(account); }}><Trash2 />{t("common.delete")}</DropdownMenuItem>
                         </DropdownMenuContent>
                       </DropdownMenu>
                     </TableActionCell>
                   </TableRow>
-                )}
+                  );
+                }}
               />
             )}
           </Table>
@@ -1568,20 +1578,12 @@ export function AccountsPage() {
       }}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>{t(provider === "grok_build" ? "accountQuotaTask.allTitle" : "dashboardQuota.sync")}</AlertDialogTitle>
-            <AlertDialogDescription>{t(provider === "grok_build" ? "accountQuotaTask.allDescription" : "dashboardQuota.syncDescription")}</AlertDialogDescription>
+            <AlertDialogTitle>{t(provider === "grok_web" ? "dashboardQuota.sync" : "accountQuotaTask.allTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>{t(provider === "grok_web" ? "dashboardQuota.syncDescription" : provider === "grok_build" ? "accountQuotaTask.allDescription" : "dashboardQuota.chooseSource")}</AlertDialogDescription>
           </AlertDialogHeader>
-          {provider === "grok_build" ? (
-            <div className="space-y-3">
-              <Tabs value={allQuotaTask} onValueChange={(value) => setAllQuotaTask(value as BuildQuotaTask)}>
-                <TabsList className="grid h-10 w-full grid-cols-2 p-1">
-                  <TabsTrigger value="sync" className="h-8 font-normal" disabled={quotaSyncMutation.isPending || allQuotaResetMutation.isPending}>{t("dashboardQuota.sync")}</TabsTrigger>
-                  <TabsTrigger value="reset" className="h-8 font-normal" disabled={quotaSyncMutation.isPending || allQuotaResetMutation.isPending}>{t("accountQuotaReset.action")}</TabsTrigger>
-                </TabsList>
-              </Tabs>
-              <p className="min-h-10 text-xs leading-5 text-muted-foreground">{t(allQuotaTask === "sync" ? "dashboardQuota.syncDescription" : "accountQuotaTask.resetAllDescription")}</p>
-            </div>
-          ) : null}
+          {provider !== "grok_web" && (
+            <QuotaTaskOptions provider={provider} value={allQuotaTask} onChange={setAllQuotaTask} disabled={quotaSyncMutation.isPending || allQuotaResetMutation.isPending} all />
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
             <AlertDialogAction disabled={quotaSyncMutation.isPending || allQuotaResetMutation.isPending} onClick={(event) => {
@@ -2046,31 +2048,23 @@ export function AccountsPage() {
       </AlertDialog>
 
       <AlertDialog open={batchQuotaTaskOpen} onOpenChange={(open) => {
-        if (batchDashboardQuotaMutation.isPending || batchQuotaResetMutation.isPending) return;
+        if (batchQuotaSyncMutation.isPending || batchQuotaResetMutation.isPending) return;
         setBatchQuotaTaskOpen(open);
       }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("accountQuotaTask.title", { count: selected.size })}</AlertDialogTitle>
-            <AlertDialogDescription>{t("accountQuotaTask.description")}</AlertDialogDescription>
+            <AlertDialogDescription>{t(provider === "grok_build" ? "accountQuotaTask.description" : "dashboardQuota.chooseSource")}</AlertDialogDescription>
           </AlertDialogHeader>
-          <div className="space-y-3">
-            <Tabs value={batchQuotaTask} onValueChange={(value) => setBatchQuotaTask(value as BuildQuotaTask)}>
-              <TabsList className="grid h-10 w-full grid-cols-2 p-1">
-                <TabsTrigger value="sync" className="h-8 font-normal" disabled={batchDashboardQuotaMutation.isPending || batchQuotaResetMutation.isPending}>{t("dashboardQuota.sync")}</TabsTrigger>
-                <TabsTrigger value="reset" className="h-8 font-normal" disabled={batchDashboardQuotaMutation.isPending || batchQuotaResetMutation.isPending}>{t("accountQuotaReset.action")}</TabsTrigger>
-              </TabsList>
-            </Tabs>
-            <p className="min-h-10 text-xs leading-5 text-muted-foreground">{t(batchQuotaTask === "sync" ? "dashboardQuota.syncDescription" : "accountQuotaReset.description")}</p>
-          </div>
+          <QuotaTaskOptions provider={provider} value={batchQuotaTask} onChange={setBatchQuotaTask} disabled={batchQuotaSyncMutation.isPending || batchQuotaResetMutation.isPending} />
           <AlertDialogFooter>
             <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
-            <AlertDialogAction disabled={batchDashboardQuotaMutation.isPending || batchQuotaResetMutation.isPending} onClick={(event) => {
+            <AlertDialogAction disabled={batchQuotaSyncMutation.isPending || batchQuotaResetMutation.isPending} onClick={(event) => {
               event.preventDefault();
-              if (batchQuotaTask === "reset") batchQuotaResetMutation.mutate();
-              else batchDashboardQuotaMutation.mutate();
+              if (provider === "grok_build" && batchQuotaTask === "reset") batchQuotaResetMutation.mutate();
+              else batchQuotaSyncMutation.mutate();
             }}>
-              {batchDashboardQuotaMutation.isPending || batchQuotaResetMutation.isPending ? <Spinner /> : null}
+              {batchQuotaSyncMutation.isPending || batchQuotaResetMutation.isPending ? <Spinner /> : null}
               {t("accountQuotaTask.execute")}
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -2321,6 +2315,32 @@ function AccountMetricPanel({ icon, label, value, detailItems, loading, tone }: 
 }
 
 
+function QuotaTaskOptions({ provider, value, onChange, disabled, all }: {
+  provider: AccountProvider;
+  value: QuotaTask;
+  onChange: (task: QuotaTask) => void;
+  disabled: boolean;
+  all?: boolean;
+}) {
+  const { t } = useTranslation();
+  const build = provider === "grok_build";
+  const description = value === "dashboard" ? "dashboardQuota.syncDescription"
+    : value === "reset" ? (all ? "accountQuotaTask.resetAllDescription" : "accountQuotaReset.description")
+    : build ? "accountQuotaTask.syncDescription" : "dashboardQuota.consoleDescription";
+  return (
+    <div className="space-y-3">
+      <Tabs value={value} onValueChange={(task) => onChange(task as QuotaTask)}>
+        <TabsList className={cn("grid h-10 w-full p-1", build ? "grid-cols-3" : "grid-cols-2")}>
+          <TabsTrigger value="native" className="h-8 font-normal" disabled={disabled}>{build ? "Build" : "Console"}</TabsTrigger>
+          <TabsTrigger value="dashboard" className="h-8 font-normal" disabled={disabled}>Dashboard</TabsTrigger>
+          {build && <TabsTrigger value="reset" className="h-8 font-normal" disabled={disabled}>{t("accountQuotaReset.action")}</TabsTrigger>}
+        </TabsList>
+      </Tabs>
+      <p className="min-h-10 text-xs leading-5 text-muted-foreground">{t(description)}</p>
+    </div>
+  );
+}
+
 function WebAccountType({ tier }: { tier?: AccountDTO["webTier"] }) {
   const { t } = useTranslation();
   const label = tier === "basic" ? t("accountType.free") : tier === "super" ? t("accountType.super") : tier === "heavy" ? t("accountType.heavy") : t("accountType.auto");
@@ -2329,10 +2349,11 @@ function WebAccountType({ tier }: { tier?: AccountDTO["webTier"] }) {
 
 function AccountType({ quota, billing }: Pick<AccountDTO, "quota" | "billing">) {
   const { t } = useTranslation();
-  if (quota.type === "unknown") {
+  const inferred = quota.type === "free" && quota.source === "billingProfile" && !billing?.planName && !billing?.planCode;
+  if (quota.type === "unknown" || (inferred && (!billing || !hasReportedUsage(billing)))) {
     return <AccountTypeText label={t(billing ? "accountType.pending" : "dashboardQuota.pending")} title={t(billing ? "accountType.pendingDescription" : "accounts.quotaNotSynced")} variant="muted" />;
   }
-  if (quota.type === "free" && quota.source === "billingProfile" && !billing?.planName && !billing?.planCode) {
+  if (inferred) {
     return <AccountTypeText label={t("dashboardQuota.inferredFree")} title={t("dashboardQuota.inferredDescription")} variant="muted" />;
   }
   const isFree = quota.type === "free";
@@ -2366,13 +2387,14 @@ function AccountStatus({ account }: { account: AccountDTO }) {
   const state = account.availability;
   if (!state) return <span className="text-muted-foreground">—</span>;
   const reason = state.available ? "active" : state.reason || "outsidePool";
+  const awaitingRequest = requestProbeDue(reason, account.quota.source, state.until);
   const time = state.until && formatCompactDateTime(state.until, i18n.language).slice(5, 16);
   const status = (
     <span className="inline-flex max-w-full flex-col items-center gap-0.5 whitespace-normal">
       <Badge variant="secondary" className={accountStatusTone(reason)}>
         {t(`accounts.blockReason.${reason}`, { defaultValue: t("accounts.blockReason.outsidePool") })}
       </Badge>
-      {time && <time dateTime={state.until} className="text-[11px] leading-4 tabular-nums text-muted-foreground">
+      {awaitingRequest ? <span className="text-[11px] leading-4 text-muted-foreground">{t("dashboardQuota.probeDue")}</span> : time && <time dateTime={state.until} className="text-[11px] leading-4 tabular-nums text-muted-foreground">
         {reason === "continuationCooldown" ? t("accounts.reviewAt", { time }) : time}
       </time>}
     </span>
@@ -2394,6 +2416,7 @@ function AccountStatus({ account }: { account: AccountDTO }) {
       </StatusTooltip>
     );
   }
+  if (awaitingRequest) return <StatusTooltip content={t("dashboardQuota.probeHint")}>{status}</StatusTooltip>;
   if (!state.until) return status;
   const detailKey = reason === "continuationCooldown" ? "accounts.nextReview"
     : reason === "waitingReset" ? "accounts.quotaCheck" : "accounts.cooldownDeadline";

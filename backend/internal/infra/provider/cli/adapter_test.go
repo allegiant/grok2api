@@ -916,6 +916,8 @@ func TestGetBillingUsesCreditsAndLiveSubscriptionTier(t *testing.T) {
 				t.Fatalf("billing request = %s", request.URL.String())
 			}
 			body = `{"config":{"creditUsagePercent":0,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-07-01T00:00:00Z","end":"2026-07-08T00:00:00Z"}}}`
+		case "/v1/settings":
+			return jsonResponse(http.StatusNotFound, "{}", request), nil
 		case "/v1/user":
 			if request.URL.Query().Get("include") != "subscription" {
 				t.Fatalf("subscription request = %s", request.URL.String())
@@ -930,8 +932,51 @@ func TestGetBillingUsesCreditsAndLiveSubscriptionTier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 || billing.AccountID != 7 || billing.CreditUsagePercent != 0 || billing.UsagePeriodType != "USAGE_PERIOD_TYPE_WEEKLY" || billing.PlanName != "SuperGrokPro" || !billing.IsPaid() || billing.SyncedAt.IsZero() {
+	if calls != 3 || billing.AccountID != 7 || billing.CreditUsagePercent != 0 || billing.UsagePeriodType != "USAGE_PERIOD_TYPE_WEEKLY" || billing.PlanName != "SuperGrokPro" || !billing.IsPaid() || billing.SyncedAt.IsZero() {
 		t.Fatalf("calls=%d billing=%#v", calls, billing)
+	}
+}
+
+func TestBuildBillingUsesSettingsIndependentlyOfWeeklyUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name, billing, settings, want string
+		status                        int
+		used                          float64
+		reported, legacy              bool
+	}{
+		{"free usage omitted", `{"config":{"isUnifiedBillingUser":true}}`, `{"subscription_tier_display":"Free","allow_access":true}`, "Free", 200, 0, false, false},
+		{"free usage 25", `{"config":{"creditUsagePercent":25}}`, `{"subscription_tier_display":"Free"}`, "Free", 200, 25, true, false},
+		{"display before code", `{"config":{"creditUsagePercent":0}}`, `{"subscription_tier":"supergrok","subscription_tier_display":" SuperGrok Heavy "}`, "SuperGrok Heavy", 200, 0, true, false},
+		{"code only", `{}`, `{"subscription_tier_display":null,"subscription_tier":"supergrok"}`, "supergrok", 200, 0, false, false},
+		{"empty settings and null user", `{"config":{"creditUsagePercent":25}}`, `{"allow_access":true}`, "", 200, 25, true, true},
+		{"rate limited", `{"config":{"creditUsagePercent":25}}`, `{}`, "", 429, 25, true, false},
+		{"billing paid preserved", `{"planName":"SuperGrok Heavy"}`, `{"subscription_tier_display":"Free"}`, "SuperGrok Heavy", 200, 0, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter, encrypted := newFallbackTestAdapter(t)
+			var settingsCalls, userCalls int
+			adapter.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodGet || r.URL.Host != "primary.test" || r.Header.Get("Authorization") != "Bearer access-token" {
+					t.Fatal("unexpected billing endpoint or missing authentication")
+				}
+				switch r.URL.RequestURI() {
+				case "/v1/billing?format=credits":
+					return jsonResponse(http.StatusOK, tc.billing, r), nil
+				case "/v1/settings":
+					settingsCalls++
+					return jsonResponse(tc.status, tc.settings, r), nil
+				case "/v1/user?include=subscription":
+					userCalls++
+					return jsonResponse(http.StatusOK, `{"subscriptionTier":null}`, r), nil
+				}
+				t.Fatalf("unexpected path: %s", r.URL.Path)
+				return nil, nil
+			})
+			got, err := adapter.GetBilling(context.Background(), account.Credential{ID: 1, EncryptedAccessToken: encrypted})
+			if err != nil || got.PlanName != tc.want || got.CreditUsagePercent != tc.used || got.CreditUsageReported == nil || *got.CreditUsageReported != tc.reported || settingsCalls != 1 || (userCalls == 1) != tc.legacy || userCalls > 1 {
+				t.Fatalf("billing=%+v settings=%d user=%d err=%v", got, settingsCalls, userCalls, err)
+			}
+		})
 	}
 }
 

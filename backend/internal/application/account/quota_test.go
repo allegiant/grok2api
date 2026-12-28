@@ -80,8 +80,15 @@ func TestNewQuotaViewEstimatesFreeFromObservedZeroBillingProfile(t *testing.T) {
 }
 
 func TestNewQuotaViewInfersFreeFromSuccessfulZeroBillingSnapshot(t *testing.T) {
+	reported, missing := true, false
+	for _, field := range []*bool{nil, &missing} {
+		quota := newQuotaView(&accountdomain.Billing{SyncedAt: time.Now().UTC(), CreditUsageReported: field, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY"}, 100, nil, "", false)
+		if quota.Type != QuotaTypeUnknown {
+			t.Fatalf("missing weekly usage should not imply Free: %#v", quota)
+		}
+	}
 	quota := newQuotaView(&accountdomain.Billing{
-		IsUnifiedBillingUser: true, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY", SyncedAt: time.Now().UTC(),
+		CreditUsageReported: &reported, IsUnifiedBillingUser: true, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY", SyncedAt: time.Now().UTC(),
 	}, 100, nil, "", false)
 	if quota.Type != QuotaTypeFree || quota.Source != "billingProfile" || quota.Confidence != "estimated" {
 		t.Fatalf("quota = %#v", quota)

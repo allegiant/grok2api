@@ -20,6 +20,7 @@ export type BillingDTO = {
   onDemandUsed: number;
   prepaidBalance: number;
   creditUsagePercent: number;
+  creditUsageReported?: boolean;
   isUnifiedBillingUser: boolean;
   onDemandEnabled?: boolean;
   topUpMethod?: string;
@@ -179,7 +180,7 @@ const billingHistoryValidator = hasShape({
 });
 const billingValidator = hasShape({
   planCode: isOptional(isString), planName: isOptional(isString), monthlyLimit: isNumber, used: isNumber, remaining: isNumber,
-  onDemandCap: isNumber, onDemandUsed: isNumber, prepaidBalance: isNumber, creditUsagePercent: isNumber,
+  onDemandCap: isNumber, onDemandUsed: isNumber, prepaidBalance: isNumber, creditUsagePercent: isNumber, creditUsageReported: isOptional(isBoolean),
   isUnifiedBillingUser: isBoolean, onDemandEnabled: isOptional(isBoolean), topUpMethod: isOptional(isString), usagePeriodType: isOptional(isString),
   usagePeriodStart: isOptional(isString), usagePeriodEnd: isOptional(isString), billingPeriodStart: isOptional(isString),
   billingPeriodEnd: isOptional(isString), history: isOptional(isArrayOf(billingHistoryValidator)), syncedAt: isString,
@@ -472,7 +473,17 @@ async function runAccountTask<T>(path: string, body: BodyInit | object | undefin
   return result;
 }
 
-export function refreshDashboardQuotas(provider: AccountProvider, ids?: string[], onProgress?: (value: AccountTaskProgressDTO) => void, signal?: AbortSignal): Promise<AccountBatchResultDTO> {
+export type QuotaSyncSource = "native" | "dashboard";
+
+export function refreshAccountQuotas(provider: AccountProvider, source: QuotaSyncSource, ids?: string[], onProgress?: (value: AccountTaskProgressDTO) => void, signal?: AbortSignal): Promise<AccountBatchResultDTO> {
+  if (source === "native" && provider !== "grok_web") {
+    if (ids) {
+      return apiRequest("/api/admin/v1/accounts/batch/refresh-quotas", { method: "POST", body: { provider, ids }, signal },
+        createObjectDecoder<AccountBatchResultDTO>("account quota batch", { succeeded: isNumber, failed: isNumber }));
+    }
+    const path = provider === "grok_build" ? "refresh-billing" : "console/refresh-quotas";
+    return runAccountTask("/api/admin/v1/accounts/" + path, undefined, ["succeeded", "failed"], { onProgress, signal });
+  }
   const input = ids ? { provider, ids } : { provider, all: true };
   return runAccountTask("/api/admin/v1/accounts/dashboard/refresh-quotas", input, ["succeeded", "failed"], { onProgress, signal });
 }
@@ -565,8 +576,14 @@ export function importConsoleAccounts(files: readonly File[], onProgress?: (valu
   return runAccountTask("/api/admin/v1/accounts/console/import", body, ["created", "updated", "skipped", "failed", "synced", "syncFailed"], { onProgress, signal, phases: importSyncPhases });
 }
 
-export function refreshAccountDashboardQuota(id: string): Promise<AccountDTO> {
-  return apiRequest(`/api/admin/v1/accounts/${id}/refresh-dashboard-quota`, { method: "POST" }, decodeAccount);
+export async function refreshAccountQuota({ id, provider, source }: { id: string; provider: AccountProvider; source: QuotaSyncSource }): Promise<void> {
+  const path = "/api/admin/v1/accounts/" + id;
+  if (source === "native" && provider === "grok_build") {
+    await apiRequest(path + "/refresh-billing", { method: "POST" }, createValidatedDecoder<BillingDTO>("billing", billingValidator));
+    return;
+  }
+  const action = source === "native" && provider === "grok_console" ? "/refresh-quota" : "/refresh-dashboard-quota";
+  await apiRequest(path + action, { method: "POST" }, decodeAccount);
 }
 
 export type AccountExportBatch = {

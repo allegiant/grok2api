@@ -176,7 +176,7 @@ func TestBuildQuotaCatchupRefreshesExpiredWeekAndSkipsCurrentBilling(t *testing.
 	s, value, adapter := newCredentialRefreshTestService(t, now)
 	s.now = func() time.Time { return now }
 	b := accountdomain.Billing{AccountID: value.ID, SyncedAt: now.Add(-time.Hour),
-		UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY", UsagePeriodEnd: now.Format(time.RFC3339), CreditUsagePercent: 81}
+		UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY", UsagePeriodEnd: now.Format(time.RFC3339), CreditUsagePercent: 100}
 	if err := s.accounts.SaveBilling(ctx, b); err != nil {
 		t.Fatal(err)
 	}
@@ -226,14 +226,30 @@ func TestDashboardBlockedRetainsSnapshotAndFallsBackOnlyForBuild(t *testing.T) {
 	if err = s.RefreshDashboardQuota(ctx, value.ID); err != nil || source.source != web.ID {
 		t.Fatalf("missing link source=%d err=%v", source.source, err)
 	}
+	// Even a current shared snapshot cannot renew Build's routing balance.
+	stale := accountdomain.Billing{AccountID: value.ID, SyncedAt: now.Add(-time.Hour),
+		UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY", UsagePeriodEnd: now.Add(-time.Minute).Format(time.RFC3339), CreditUsagePercent: 100}
+	if err = repo.SaveBilling(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	source.source = 0
+	adapter.billing = accountdomain.Billing{AccountID: value.ID, SyncedAt: now, PlanName: "Free",
+		UsagePeriodType: stale.UsagePeriodType, UsagePeriodEnd: now.Add(time.Hour).Format(time.RFC3339), CreditUsagePercent: 25}
+	if _, attempted, err := s.refreshNextBuildQuota(ctx, 0); err != nil || !attempted || source.source != 0 || adapter.billingCount.Load() != 1 {
+		t.Fatalf("expected one native refresh, attempted=%v dashboard=%d calls=%d err=%v", attempted, source.source, adapter.billingCount.Load(), err)
+	}
+	saved, err := repo.GetBilling(ctx, value.ID)
+	if err != nil || saved.IsExhausted(0) || saved.CreditUsagePercent != 25 {
+		t.Fatalf("expired exhaustion was not replaced: %+v err=%v", saved, err)
+	}
 	if _, attempted, err := s.refreshNextBuildQuota(ctx, 0); err != nil || attempted {
-		t.Fatalf("fresh dashboard was retried: %v", err)
+		t.Fatalf("fresh billing was retried: %v", err)
 	}
 	source.err = provider.ErrEgressBlocked
 	if err = s.RefreshDashboardQuota(ctx, web.ID); !errors.Is(err, provider.ErrEgressBlocked) {
 		t.Fatalf("web error=%v", err)
 	}
-	if err = s.RefreshDashboardQuota(ctx, value.ID); err != nil || adapter.billingCount.Load() != 1 {
+	if err = s.RefreshDashboardQuota(ctx, value.ID); err != nil || adapter.billingCount.Load() != 2 {
 		t.Fatalf("independent billing calls=%d err=%v", adapter.billingCount.Load(), err)
 	}
 	snaps, err := repo.GetDashboardQuotas(ctx, []uint64{web.ID})

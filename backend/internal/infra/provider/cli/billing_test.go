@@ -73,3 +73,26 @@ func TestParseSubscriptionTierAndJWTFallback(t *testing.T) {
 		t.Fatalf("JWT tier = %q", got)
 	}
 }
+
+func TestWeeklyUsagePresenceIndependentOfNullSubscription(t *testing.T) {
+	if tier, err := parseSubscriptionTier([]byte(`{"subscriptionTier":null}`)); err != nil || tier != "" {
+		t.Fatalf("unexpected subscription %q, %v", tier, err)
+	}
+	for _, tt := range []struct {
+		body     string
+		want     float64
+		reported bool
+	}{
+		{`{"config":{"isUnifiedBillingUser":true}}`, 0, false},
+		{`{"config":{"creditUsagePercent":null}}`, 0, false},
+		{`{"config":{"creditUsagePercent":"NaN"}}`, 0, false},
+		{`{"config":{"creditUsagePercent":0}}`, 0, true},
+		{`{"config":{"creditUsagePercent":25}}`, 25, true},
+		{`{"config":{"credit_usage_percent":{"val":"0"}}}`, 0, true},
+	} {
+		b, err := parseBilling([]byte(tt.body))
+		if err != nil || b.CreditUsageReported == nil || *b.CreditUsageReported != tt.reported || b.CreditUsagePercent != tt.want {
+			t.Errorf("payload %s: %v err=%v", tt.body, b, err)
+		}
+	}
+}

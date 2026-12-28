@@ -38,10 +38,14 @@ func TestBillingIsPaidMatchesSQLSignals(t *testing.T) {
 		t.Fatal("known restricted tiers should be recognized as free/basic")
 	}
 	now := time.Now().UTC()
-	if !(Billing{SyncedAt: now, IsUnifiedBillingUser: true, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY"}).HasInferredFreeProfileSignal() {
+	reported := true
+	if !(Billing{SyncedAt: now, CreditUsageReported: &reported, IsUnifiedBillingUser: true, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY"}).HasInferredFreeProfileSignal() {
 		t.Fatal("a successful zero-value billing snapshot should be inferred as free")
 	}
+	missing := false
 	for _, billing := range []Billing{
+		{SyncedAt: now, IsUnifiedBillingUser: true, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY"},
+		{SyncedAt: now, CreditUsageReported: &missing, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY"},
 		{IsUnifiedBillingUser: true, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY"},
 		{SyncedAt: now, MonthlyLimit: 1},
 		{SyncedAt: now, CreditUsagePercent: 1},
@@ -84,7 +88,8 @@ func TestIsBuildSuper(t *testing.T) {
 }
 
 func TestRoutingCandidateIsKnownFreeBuild(t *testing.T) {
-	freeBilling := Billing{PlanName: "Free"}
+	reported, missing := true, false
+	freeBilling := Billing{PlanName: "Free", CreditUsageReported: &missing}
 	paidBilling := Billing{PlanName: "SuperGrok"}
 	freeRecovery := QuotaRecovery{Kind: QuotaRecoveryKindFree}
 	tests := []struct {
@@ -93,7 +98,8 @@ func TestRoutingCandidateIsKnownFreeBuild(t *testing.T) {
 		want      bool
 	}{
 		{name: "billing profile", candidate: RoutingCandidate{Credential: Credential{Provider: ProviderBuild}, Billing: &freeBilling}, want: true},
-		{name: "inferred zero billing profile", candidate: RoutingCandidate{Credential: Credential{Provider: ProviderBuild}, Billing: &Billing{SyncedAt: time.Now().UTC(), IsUnifiedBillingUser: true, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY"}}, want: true},
+		{name: "inferred zero billing profile", candidate: RoutingCandidate{Credential: Credential{Provider: ProviderBuild}, Billing: &Billing{SyncedAt: time.Now().UTC(), CreditUsageReported: &reported, IsUnifiedBillingUser: true, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY"}}, want: true},
+		{name: "omitted weekly usage", candidate: RoutingCandidate{Credential: Credential{Provider: ProviderBuild}, Billing: &Billing{SyncedAt: time.Now().UTC(), CreditUsageReported: &missing, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY"}}},
 		{name: "ambiguous weekly profile", candidate: RoutingCandidate{Credential: Credential{Provider: ProviderBuild}, Billing: &Billing{IsUnifiedBillingUser: true, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY"}}},
 		{name: "observed response model", candidate: RoutingCandidate{Credential: Credential{Provider: ProviderBuild, ObservedModel: "grok-4.5-build-free"}}, want: true},
 		{name: "quota recovery", candidate: RoutingCandidate{Credential: Credential{Provider: ProviderBuild}, QuotaRecovery: &freeRecovery}, want: true},

@@ -1149,11 +1149,14 @@ func (a *Adapter) GetBilling(ctx context.Context, credential account.Credential)
 	if err != nil {
 		return account.Billing{}, err
 	}
-	// A weekly quota at 0% usage cannot distinguish Free from a newly activated paid plan.
-	// The official CLI uses /user?include=subscription for the live subscription tier, then falls back to the JWT tier.
+	// The CLI enriches the billing response with the plan from remote settings.
+	// A missing /user tier or a zero weekly usage does not establish a plan.
 	tier, tierErr := a.getSubscriptionTier(ctx, credential, accessToken)
 	if tierErr == nil && tier != "" {
-		billing.PlanName = tier
+		// A generic Free label must not replace explicit paid billing evidence.
+		if !billing.IsPaid() || !(account.Billing{PlanName: tier}).HasFreeProfileSignal() {
+			billing.PlanName = tier
+		}
 	} else if billing.PlanCode == "" && billing.PlanName == "" {
 		billing.PlanName = subscriptionTierFromJWT(accessToken)
 		if billing.PlanName == "" && a.logger != nil {
@@ -1482,51 +1485,48 @@ func (a *Adapter) getBilling(ctx context.Context, credential account.Credential,
 }
 
 func (a *Adapter) getSubscriptionTier(ctx context.Context, credential account.Credential, accessToken string) (string, error) {
-	endpoint := a.url("/user") + "?include=subscription"
+	// Keep both lookups within the old timeout. The normal path makes only
+	// one subscription request and never needs the legacy user endpoint.
 	requestCtx, cancel := context.WithTimeout(infraegress.WithCredential(ctx, credential), subscriptionTierTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint, nil)
+	body, err := a.readTierPayload(requestCtx, credential, accessToken, "/settings")
+	if err == nil {
+		if tier, parseErr := parseSettingsTier(body); parseErr == nil && tier != "" {
+			return tier, nil
+		}
+	} else if status := provider.ErrorHTTPStatusOrZero(err); status != http.StatusNotFound && status != http.StatusMethodNotAllowed {
+		return "", err
+	}
+	body, err = a.readTierPayload(requestCtx, credential, accessToken, "/user?include=subscription")
 	if err != nil {
 		return "", err
 	}
+	return parseSubscriptionTier(body)
+}
+
+func (a *Adapter) readTierPayload(requestCtx context.Context, credential account.Credential, accessToken, path string) ([]byte, error) {
+	endpoint := a.url(path)
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
 	if err := a.applyHeaders(req, credential, accessToken, "", "", false); err != nil {
-		return "", err
+		return nil, err
 	}
 	resp, err := a.http.Do(req)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := normalizeGzipResponse(resp); err != nil {
-		return "", err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", billingHTTPError{"订阅", resp.StatusCode}
+		return nil, billingHTTPError{"订阅", resp.StatusCode}
 	}
-	tier, err := parseSubscriptionTier(body)
-	if err == nil && tier == "" && a.logger != nil {
-		// Log only fixed schema categories, never the user payload or arbitrary keys.
-		var data map[string]any
-		_ = json.Unmarshal(body, &data)
-		user, _ := data["user"].(map[string]any)
-		a.logger.Info("build_subscription_tier_missing",
-			"root", tierFieldState(data), "user", tierFieldState(user))
-	}
-	return tier, err
-}
-
-func tierFieldState(fields map[string]any) string {
-	if fields == nil {
-		return "absent"
-	}
-	for _, key := range []string{"subscriptionTier", "subscription_tier", "subscription", "tier", "plan", "planName", "plan_name", "subscriptions"} {
-		if v, exists := fields[key]; exists {
-			return fmt.Sprintf("%s:%T", key, v)
-		}
-	}
-	return "no_field"
+	return body, nil
 }

@@ -389,6 +389,7 @@ type Billing struct {
 	OnDemandCap          float64
 	OnDemandUsed         float64
 	PrepaidBalance       float64
+	CreditUsageReported  *bool // nil for snapshots predating presence tracking
 	CreditUsagePercent   float64
 	IsUnifiedBillingUser bool
 	OnDemandEnabled      *bool
@@ -567,11 +568,12 @@ func (b Billing) HasFreeProfileSignal() bool {
 	return isFreeBillingPlan(b.PlanCode) || isFreeBillingPlan(b.PlanName)
 }
 
-// HasInferredFreeProfileSignal accepts a successful zero-value billing snapshot
-// with no plan name. The upstream omits the Free plan name in this response.
-// A non-zero usage or paid balance remains unknown unless another Free signal
-// is available, preventing ordinary weekly billing from being misclassified.
+// A zero bill without a plan is weak evidence for Free only when usage was
+// explicitly reported. Historical zeroes and omitted usage are ambiguous.
 func (b Billing) HasInferredFreeProfileSignal() bool {
+	if b.CreditUsageReported == nil || !*b.CreditUsageReported {
+		return false
+	}
 	if b.SyncedAt.IsZero() || strings.TrimSpace(b.PlanCode) != "" || strings.TrimSpace(b.PlanName) != "" {
 		return false
 	}

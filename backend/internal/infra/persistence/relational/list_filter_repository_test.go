@@ -304,8 +304,9 @@ func TestListFiltersRecognizesInferredFreeBilling(t *testing.T) {
 	if err := database.db.WithContext(ctx).Create(&value).Error; err != nil {
 		t.Fatal(err)
 	}
+	reported := true
 	if err := database.db.WithContext(ctx).Create(&billingModel{
-		AccountID: value.ID, IsUnifiedBillingUser: true, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY", SyncedAt: now,
+		AccountID: value.ID, CreditUsageReported: &reported, IsUnifiedBillingUser: true, UsagePeriodType: "USAGE_PERIOD_TYPE_WEEKLY", SyncedAt: now,
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -313,6 +314,13 @@ func TestListFiltersRecognizesInferredFreeBilling(t *testing.T) {
 	assertAccountFilterCount(t, ctx, accounts, repository.AccountListFilter{QuotaType: "free", Now: now}, 1)
 	assertAccountFilterCount(t, ctx, accounts, repository.AccountListFilter{QuotaType: "paid", Now: now}, 0)
 	assertAccountFilterCount(t, ctx, accounts, repository.AccountListFilter{QuotaType: "unknown", Now: now}, 0)
+	for _, field := range []any{false, nil} {
+		if err := database.db.WithContext(ctx).Model(&billingModel{}).Where("account_id = ?", value.ID).Update("credit_usage_reported", field).Error; err != nil {
+			t.Fatal(err)
+		}
+		assertAccountFilterCount(t, ctx, accounts, repository.AccountListFilter{QuotaType: "free", Now: now}, 0)
+		assertAccountFilterCount(t, ctx, accounts, repository.AccountListFilter{QuotaType: "unknown", Now: now}, 1)
+	}
 }
 
 func TestListFiltersRecognizesSuperGrokPlusAsPaid(t *testing.T) {

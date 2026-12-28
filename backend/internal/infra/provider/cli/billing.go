@@ -3,11 +3,28 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 )
+
+// GET /v1/settings supplies the same display name used by Grok Build's
+// billing extension. Decode only the two tier fields, never persist settings.
+func parseSettingsTier(data []byte) (string, error) {
+	var settings struct {
+		Display string `json:"subscription_tier_display"`
+		Tier    string `json:"subscription_tier"`
+	}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		return "", err
+	}
+	if display := strings.TrimSpace(settings.Display); display != "" {
+		return display, nil
+	}
+	return strings.TrimSpace(settings.Tier), nil
+}
 
 func parseSubscriptionTier(data []byte) (string, error) {
 	var payload map[string]any
@@ -92,6 +109,7 @@ func parseBilling(data []byte) (account.Billing, error) {
 	if onDemandEnabled == nil {
 		onDemandEnabled = optionalBool(firstValue(original, "onDemandEnabled", "on_demand_enabled"))
 	}
+	usage, reported := reportedPercent(firstValue(root, "creditUsagePercent", "credit_usage_percent"))
 	result := account.Billing{
 		PlanCode:             planCode,
 		PlanName:             planName,
@@ -100,7 +118,8 @@ func parseBilling(data []byte) (account.Billing, error) {
 		OnDemandCap:          numberValue(firstValue(root, "onDemandCap", "on_demand_cap", "maxAmountPerMonth")),
 		OnDemandUsed:         numberValue(firstValue(root, "onDemandUsed", "on_demand_used")),
 		PrepaidBalance:       numberValue(firstValue(root, "prepaidBalance", "prepaid_balance")),
-		CreditUsagePercent:   numberValue(firstValue(root, "creditUsagePercent", "credit_usage_percent")),
+		CreditUsagePercent:   usage,
+		CreditUsageReported:  &reported,
 		IsUnifiedBillingUser: boolValue(firstValue(root, "isUnifiedBillingUser", "is_unified_billing_user")),
 		OnDemandEnabled:      onDemandEnabled,
 		TopUpMethod:          stringValue(firstValue(root, "topUpMethod", "top_up_method")),
@@ -189,6 +208,29 @@ func firstValue(values map[string]any, keys ...string) any {
 		}
 	}
 	return nil
+}
+
+// Unlike a local estimate, an explicit zero is a usable upstream reading.
+func reportedPercent(value any) (float64, bool) {
+	var n float64
+	switch v := value.(type) {
+	case float64:
+		n = v
+	case string:
+		parsed, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return 0, false
+		}
+		n = parsed
+	case map[string]any:
+		return reportedPercent(v["val"])
+	default:
+		return 0, false
+	}
+	if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func numberValue(value any) float64 {

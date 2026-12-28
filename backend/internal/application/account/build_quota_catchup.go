@@ -83,22 +83,18 @@ func (s *Service) refreshNextBuildQuota(ctx context.Context, afterID uint64) (ui
 	if err != nil {
 		return afterID, false, err
 	}
-	dashboards, err := s.loadDashboardQuotas(ctx, rows)
-	if err != nil {
-		return afterID, false, err
-	}
 	now := s.now()
 	for _, row := range rows {
 		if !row.Enabled || row.AuthStatus != accountdomain.AuthStatusActive {
 			continue
 		}
-		if d := currentDashboardQuota(row, dashboards, now); d != nil && d.SyncedAt.After(now.Add(-24*time.Hour)) {
-			continue
-		}
+		// Routing uses Build billing, even when a linked Web account has
+		// a current Dashboard snapshot. Refresh only the routing source.
 		if freshBuildBilling(billings[row.ID], now) {
 			continue
 		}
-		return row.ID, true, s.RefreshDashboardQuota(ctx, row.ID)
+		_, err := s.RefreshBilling(ctx, row.ID)
+		return row.ID, true, err
 	}
 	if len(rows) < pageSize {
 		return 0, false, nil
