@@ -139,7 +139,7 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		return
 	case (st.continuation.shortFollowup && st.continuation.eligible || st.continuation.missedAction) &&
 		st.continuation.textRunes > 0 && st.continuation.textRunes < 256 &&
-		(zero || st.continuation.textTool) && !st.nonTextOutput && !st.toolCall && !st.clientToolOutput && !st.awaitToolChoice:
+		(zero || st.continuation.unfulfilledCall()) && !st.nonTextOutput && !st.toolCall && !st.clientToolOutput && !st.awaitToolChoice:
 		// A short status answer can be legitimate. The background check
 		// uses independent data and never runs the user's tools.
 		signal = shortFollowupStop

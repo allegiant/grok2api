@@ -62,11 +62,27 @@ var (
 type agentParameter struct{ tool, name string }
 
 type agentToolSchema struct {
-	pairs     map[agentParameter]bool
-	shorthand map[string]bool
+	pairs       map[agentParameter]bool
+	shorthand   map[string]bool
+	namedAction bool
 }
 
 var agentNamedCall = regexp.MustCompile(`(?:调用|(?i:\bcall|\binvoke)\s+)\s*([a-zA-Z_][a-zA-Z_0-9.-]{0,127})(?:$|[\s,，。;；:：!?！？])`)
+var agentNamedClaim = regexp.MustCompile(`已(?:经)?(?:按(?:照)?|根据|依照)[^\n。！？；，]{1,32}(?:修改|改成|调整|更新|修复|提交|写入|替换|实现|应用|对齐)`)
+
+func agentReadTool(name string) bool {
+	switch strings.ToLower(name) {
+	case "read", "read_file", "readfile", "glob", "grep", "ls", "list_dir", "list_directory", "search", "codebase_search":
+		return true
+	}
+	return false
+}
+
+// The history gate has already ruled out prior edits. A promise or claim
+// cannot satisfy an explicitly requested client call, regardless of usage.
+func (s *continuationSample) unfulfilledCall() bool {
+	return s.textTool || s.agentTools.namedAction && s.missedAction
+}
 
 // Keep only names, never the user's text or argument values. A shorthand
 // without a parameter name needs both an explicit call instruction and a
@@ -76,12 +92,15 @@ func agentParameters(value any, action string) agentToolSchema {
 	keys := agentToolSchema{pairs: make(map[agentParameter]bool, len(tools))}
 	named := make(map[string]bool)
 	for _, call := range agentNamedCall.FindAllStringSubmatch(action, -1) {
-		named[call[1]] = true
+		if !agentReadTool(call[1]) {
+			named[call[1]] = true
+		}
 	}
 	keys.shorthand = make(map[string]bool, len(named))
 	for _, raw := range tools {
 		tool, _ := raw.(map[string]any)
 		name, _ := tool["name"].(string)
+		keys.namedAction = keys.namedAction || named[name]
 		schema, _ := tool["parameters"].(map[string]any)
 		props, _ := schema["properties"].(map[string]any)
 		for k := range props {
@@ -155,7 +174,8 @@ func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem
 	if m := agentTextTool.FindStringSubmatch(text); m != nil && !agentTextContext.MatchString(m[1]) && s.agentTools.pairs[agentParameter{m[2], m[3]}] {
 		s.textTool = true
 	}
-	s.missedAction = s.textTool || agentPromise.MatchString(text) || agentClaim.MatchString(text)
+	s.missedAction = s.textTool || agentPromise.MatchString(text) || agentClaim.MatchString(text) ||
+		s.agentTools.namedAction && agentNamedClaim.MatchString(text)
 }
 
 func agentUserText(item map[string]any) string {
@@ -212,9 +232,7 @@ func requestedAgentAction(p map[string]any, items []any) string {
 		item, _ := items[i].(map[string]any)
 		switch item["type"] {
 		case "function_call":
-			switch jsonNodeString(item["name"]) {
-			case "read", "read_file", "readfile", "glob", "grep", "ls", "list_dir", "list_directory", "search", "codebase_search":
-			default:
+			if !agentReadTool(jsonNodeString(item["name"])) {
 				return ""
 			}
 		case "function_call_output":

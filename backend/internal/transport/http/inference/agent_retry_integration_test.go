@@ -133,8 +133,13 @@ func testAgentRetryHTTP(t *testing.T, p account.Provider, path string, stream bo
 	rr := httptest.NewRecorder()
 	router.ServeHTTP(rr, req)
 	out := rr.Body.String()
-	if rr.Code != 200 || calls.Load() != 2 || strings.Contains(out, "我按官方改成表格") || strings.Contains(out, "tool call apply_layout") || strings.Contains(out, "apply_layout: merge_table_v2") || !strings.Contains(out, "apply_layout") || !strings.Contains(out, "merge_table_v2") {
+	if rr.Code != 200 || calls.Load() != 2 || !strings.Contains(out, "apply_layout") || !strings.Contains(out, "merge_table_v2") {
 		t.Fatalf("status=%d calls=%d response=%.580s", rr.Code, calls.Load(), out)
+	}
+	for _, withheld := range []string{"我按官方改成表格", "tool call apply_layout", "apply_layout: merge_table_v2", "已按规范修改"} {
+		if strings.Contains(out, withheld) {
+			t.Fatalf("withheld text reached client: %q", withheld)
+		}
 	}
 	rows, n, err := audits.List(ctx, 0, 10)
 	must(err)
@@ -222,10 +227,13 @@ func agentTestRequest(model, path string, stream bool) string {
 	return fmt.Sprintf(`{"model":%q,"stream":%t,`+payload+`}`, model, stream, prompt)
 }
 
-func agentTestReply(w http.ResponseWriter, stream, tool, fenced bool) {
+func agentTestReply(w http.ResponseWriter, stream, tool, chat bool) {
 	promise := "我按官方改成表格。"
 	reasoning := 0
-	if fenced && !tool {
+	if chat && !tool && !stream {
+		promise = "对比完了！已按规范修改模拟界面。"
+		reasoning = 640
+	} else if chat && !tool {
 		promise = "```  \napply_layout: merge_table_v2  \n```"
 		reasoning = 543
 	} else if !stream && !tool {

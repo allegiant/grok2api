@@ -225,6 +225,37 @@ func TestAgentTurnTextTool(t *testing.T) {
 			t.Fatal("shorthand must require an explicit named call with a single required string")
 		}
 	}
+	const noEdit = "对比完了！已按规范修改模拟界面：按钮在页脚，branch status列正确，使用 merge_table_v2 布局。 \n\n调用结果："
+	for _, tc := range []struct {
+		action, reply string
+		want          bool
+	}{
+		{"调用 apply_layout", noEdit, true},
+		{"调用 apply_layout", "已修改布局。", true},
+		{"调用 apply_layout", "布局已提交！", true},
+		{"调整布局", "布局已提交！", false},
+		{"调用 apply_layout", "我按官方改成表格。", true},
+		{"调用 apply_layout", "对比完了，按钮位置不同。", false},
+		{"调用 apply_layout", "权限不足，无法修改。", false},
+		{"调用 apply_layout", "如果已按规范修改，就可以继续。", false},
+		{"调用 apply_layout", "我没有修改文件。", false},
+		{"调用 read_file", noEdit, false},
+		{"调用 missing_tool", "已修改布局。", false},
+		{"调整布局", "我按官方改成表格。", false},
+	} {
+		shape := inspectConversationQuality([]byte(strings.Replace(body, "调用 apply_layout", tc.action, 1)), audit.OperationChat, "grok-4.7", 8)
+		for _, stream := range []bool{true, false} {
+			quoted, _ := json.Marshal(tc.reply)
+			wire := agentWire(t, stream, "claim", strings.Replace(continuationText, `"done"`, string(quoted), 1), 640)
+			a := &agentInspection{ctx: t.Context(), stream: stream, peek: shape.agentAction, sample: continuationSample{agentAction: shape.agentAction, agentTools: shape.agentTools}}
+			out := a.wrap(io.NopCloser(strings.NewReader(wire)))
+			raw, err := io.ReadAll(out)
+			out.Close()
+			if err != nil || string(raw) != wire || a.missed != tc.want || a.textTool {
+				t.Errorf("action=%q reply=%q stream=%t retry=%v want=%v", tc.action, tc.reply, stream, a.missed, tc.want)
+			}
+		}
+	}
 	const bad = "tool call apply_layout with layout is merge_table_v2"
 	for _, tc := range []struct {
 		text string
@@ -272,7 +303,6 @@ func TestAgentTurnTextTool(t *testing.T) {
 		{"tool request apply_layout with layout is merge_table_v2?", false},
 		{"Example: " + bad, false}, {"tool call unknown with layout is merge_table_v2", false},
 		{bad + "?", false}, {"I will explain the tool call apply_layout with layout is merge_table_v2", false},
-		{"布局已提交！", false},
 	} {
 		for _, stream := range []bool{true, false} {
 			quoted, err := json.Marshal(tc.text)

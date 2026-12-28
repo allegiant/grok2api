@@ -128,14 +128,14 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 				return newPrefixReplay(&buf, pump)
 			}
 			reasoned := st.encryptedBytes > 0 || st.hasReasoningDelta || st.hasReasoningSnapshot || st.reasoningTokens > 0
-			if reasoned && len(st.continuation.agentTools.pairs) == 0 {
+			if reasoned && len(st.continuation.agentTools.pairs) == 0 && !st.continuation.agentTools.namedAction {
 				return newPrefixReplay(&buf, pump)
 			}
 			if st.terminal || part.err != nil {
 				// A reasoning count cannot turn plain text into a function call.
 				// Keep the explicit zero requirement for ordinary promises.
 				if a.peek && st.completed && st.continuation.missedAction &&
-					(st.continuation.textTool || !reasoned && st.finalZeroReasoningOutput != nil) &&
+					(st.continuation.unfulfilledCall() || !reasoned && st.finalZeroReasoningOutput != nil) &&
 					st.responseID != "" && len(st.responseID) <= 256 && len(bytes.TrimSpace(st.pending)) == 0 {
 					a.missed, a.usage, a.responseID = true, st.usage, st.responseID
 					a.textTool = st.continuation.textTool
