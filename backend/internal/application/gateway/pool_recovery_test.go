@@ -129,6 +129,9 @@ func TestPoolInspectionRecoveryRateLimit(t *testing.T) {
 	if err != nil || used != 0 || pause.Before(now.Add(40*time.Minute)) {
 		t.Fatalf("pause %v used %d err %v", pause, used, err)
 	}
+	if n, err := f.accounts.PendingContinuationRecoveries(ctx, thinkingRecoveryModel, pause.Add(time.Minute)); err != nil || n != 1 {
+		t.Fatalf("limited account should still be deferred at restart: %d %v", n, err)
+	}
 	if s.recoverContinuation(ctx, now) {
 		t.Fatal("dedicated worker ignored local pause")
 	}

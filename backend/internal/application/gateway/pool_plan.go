@@ -118,6 +118,8 @@ const (
 	inspectionFreshExcellent = 3
 	inspectionConfirmed      = 4
 	inspectionSampleStride   = 8
+	// One active coding session, a parallel tool branch and a spare.
+	consoleReserveTarget = 3
 )
 
 func inspectionLifetime(c settings.PoolInspectionConfig, r account.PoolInspection) time.Duration {
@@ -194,6 +196,7 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 	status.Target = (status.Eligible*c.TargetPercent + 99) / 100
 	status.UpdatedAt = &now
 	var queues, samples [2][]account.PoolInspection
+	freshConsole := 0
 	for _, r := range candidates {
 		if prev, ok := byID[r.AccountID]; ok && prev.Provider == r.Provider {
 			r = prev
@@ -224,6 +227,9 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 			ranks[r.AccountID] = inspectionPassRank(r, reviewDue)
 			if ranks[r.AccountID] >= inspectionFresh {
 				status.Fresh++
+				if r.Provider == account.ProviderConsole {
+					freshConsole++
+				}
 			}
 			// At most one early sample per pass. A drop enters the priority
 			// queue even if there is no sample slot in the next batch.
@@ -271,11 +277,11 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 			}
 		}
 	}
-	// During the single-slot restart window a large suspect backlog can
-	// otherwise consume every probe before another limit. Validate a prior
-	// Console pass on the long task before granting any new routing bonus.
-	if resuming && status.Mode == "cooldown" && status.Fresh == 0 {
-		if r, ok := resumeConsoleSample(samples[1]); ok {
+	// A single pass can be spent by concurrent requests. Give an eligible
+	// Console recheck the first slot during restart, then only at stride
+	// boundaries. Keep the ordinary queue and all admission limits intact.
+	if status.Mode == "cooldown" && freshConsole < consoleReserveTarget && (resuming || status.Used%inspectionSampleStride == 0) {
+		if r, ok := reserveConsoleSample(samples[1]); ok {
 			due = append([]account.PoolInspection{r}, due...)
 			status.Due = len(due)
 			return due, ranks
@@ -286,7 +292,7 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 	return due, ranks
 }
 
-func resumeConsoleSample(samples []account.PoolInspection) (account.PoolInspection, bool) {
+func reserveConsoleSample(samples []account.PoolInspection) (account.PoolInspection, bool) {
 	var best account.PoolInspection
 	for _, r := range samples {
 		if r.Signal == account.InspectionLow {

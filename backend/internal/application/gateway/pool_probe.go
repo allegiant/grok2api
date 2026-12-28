@@ -38,7 +38,7 @@ func (p *poolInspector) pause(until time.Time) {
 	}
 }
 
-func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection, cfg settings.PoolInspectionConfig, parallel int, resuming bool) {
+func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection, cfg settings.PoolInspectionConfig, parallel int, longSample bool) {
 	p := s.pool
 	t := continuationTarget{provider: item.Provider, id: item.AccountID, quota: s.providers.QuotaMode(item.Provider, thinkingRecoveryModel)}
 	adapter, ok := s.providers.Responses(item.Provider)
@@ -75,7 +75,7 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 		return
 	}
 	confirmFailure := item.Failures > 0
-	long := confirmFailure || resuming && item.Passes > 0
+	long := confirmFailure || longSample && item.Passes > 0
 	rows, minimum := 48, int64(1000)
 	if long {
 		rows, minimum = 650, 25000

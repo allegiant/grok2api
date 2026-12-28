@@ -281,6 +281,7 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 		n := min(st.Concurrency-len(p.running), c.DailyBudget-used, len(due))
 		for i := 0; i < n; i++ {
 			item := due[i]
+			longSample := resuming || i == 0 && used%inspectionSampleStride == 0 && st.Mode == "cooldown" && item.Provider == account.ProviderConsole
 			job, cancelJob := context.WithTimeout(ctx, thinkingRecoveryTimeout)
 			p.running[item.AccountID] = cancelJob
 			p.workers.Go(func() {
@@ -294,7 +295,7 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 						p.fail()
 					}
 				}()
-				s.runPoolProbe(job, item, c, parallel, resuming)
+				s.runPoolProbe(job, item, c, parallel, longSample)
 			})
 		}
 	}

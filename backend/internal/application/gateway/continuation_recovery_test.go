@@ -55,6 +55,7 @@ func TestContinuationRecoveryProgression(t *testing.T) {
 	}{
 		{probeWrongTool, 2, 6 * time.Hour},
 		{probeInconclusive, 2, 15 * time.Minute},
+		{probeRecoveryLimited, 2, time.Hour},
 		{probeWrongTool, 3, 24 * time.Hour},
 		{probeWrongTool, 3, 24 * time.Hour},
 	} {

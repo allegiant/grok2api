@@ -117,3 +117,38 @@ func TestPoolInspectionExactReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestConsoleReserveAfterConcurrentExhaustion(t *testing.T) {
+	now := time.Now().UTC()
+	cfg := config.DefaultPoolInspectionConfig()
+	cfg.Enabled = true
+	var cs []account.PoolInspection
+	add := func(p account.Provider, passes int, age time.Duration, signal account.InspectionSignal) {
+		at := now.Add(-age)
+		cs = append(cs, account.PoolInspection{Provider: p, AccountID: uint64(len(cs) + 1), Passes: passes, LastProbe: at, LastPass: at, Signal: signal})
+	}
+	for range 3 {
+		add(account.ProviderBuild, 2, time.Minute, "")
+	}
+	add(account.ProviderConsole, 1, time.Minute, "")
+	add(account.ProviderConsole, 2, time.Minute, "")
+	add(account.ProviderConsole, 4, 19*time.Hour, "")
+	add(account.ProviderConsole, 3, 18*time.Hour, "")
+	add(account.ProviderConsole, 7, 20*time.Hour, account.InspectionLow)
+	cs = append(cs, account.PoolInspection{AccountID: 9, Provider: account.ProviderBuild})
+	check := func(mode string, restart bool, used int, skip map[uint64]time.Time, want uint64) {
+		t.Helper()
+		st := PoolInspectionStatus{Mode: mode, Used: used}
+		due, ranks := inspectionPlan(cfg, now, cs, nil, skip, &st, restart)
+		if len(due) == 0 || due[0].AccountID != want || st.Due != len(due) || ranks[7] != inspectionValid {
+			t.Fatalf("mode=%s restart=%v used=%d want=%d due=%v ranks=%v", mode, restart, used, want, due, ranks)
+		}
+	}
+	check("cooldown", true, 1, nil, 6)
+	check("cooldown", true, 1, map[uint64]time.Time{6: now.Add(time.Minute)}, 7)
+	check("cooldown", false, inspectionSampleStride, nil, 6)
+	check("cooldown", false, 1, nil, 9)
+	check("verify", true, 1, nil, 9)
+	cs[5].LastPass, cs[5].LastProbe = now, now
+	check("cooldown", true, 1, nil, 9)
+}
