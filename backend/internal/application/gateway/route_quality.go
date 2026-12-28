@@ -105,8 +105,15 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 		}
 		if operation == audit.OperationResponses && input.Streaming && !request.hosted && !request.store &&
 			input.PreviousResponseID == "" && route.UpstreamModel == thinkingRecoveryModel {
-			if lease := s.reserveStallAlternative(ctx, session, input.Body); lease != nil {
-				return route, session, lease, nil
+			if turn, bound := s.matchingStall(ctx, session, input.Body); bound != 0 {
+				if shared && route.Provider == account.ProviderConsole && len(ranks) > 0 && portableStalledMessages(input.Body) {
+					if alt, lease := s.reserveBuildAfterConsoleStall(ctx, input, routes, affinityKey, turn, bound); lease != nil {
+						return alt.route, alt.session, lease, nil
+					}
+				}
+				if lease := s.reserveStallAlternative(ctx, session, turn, bound, route.Provider); lease != nil {
+					return route, session, lease, nil
+				}
 			}
 		}
 		if len(ranks) == 0 && !shared {

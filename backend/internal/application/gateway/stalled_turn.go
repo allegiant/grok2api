@@ -6,7 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
+
+	"github.com/chenyme/grok2api/backend/internal/domain/account"
+	"github.com/chenyme/grok2api/backend/internal/domain/model"
 )
 
 // A successful inventory check says nothing about retrying this particular
@@ -52,36 +56,111 @@ func (m *continuationMonitor) rememberStall(session *selectionSession, body []by
 	m.stalls.Set(session.stickyKey, old, now)
 }
 
-// Only displace a matching sticky account after claiming a verified, free
-// alternative on this same route. If none is available, normal affinity wins.
-// No replay, extra upstream attempt or cross-provider fallback is introduced.
-func (s *Service) reserveStallAlternative(ctx context.Context, session *selectionSession, body []byte) *accountLease {
+// Only react to a client retry while the stalled account is still bound.
+func (s *Service) matchingStall(ctx context.Context, session *selectionSession, body []byte) (stalledTurn, uint64) {
 	m := s.continuationCheck
-	if m == nil || !m.cooldown || m.stalls == nil || session.stickyKey == "" || s.selector.sticky == nil || len(session.normalCandidates) < 2 {
-		return nil
+	if m == nil || !m.cooldown || m.stalls == nil || session.stickyKey == "" || s.selector.sticky == nil || len(session.normalCandidates) == 0 {
+		return stalledTurn{}, 0
 	}
 	now := time.Now().UTC()
 	turn, ok := m.stalls.Get(session.stickyKey, now)
 	if !ok {
-		return nil
+		return stalledTurn{}, 0
 	}
 	digest, ok := stallInput(body)
 	if !ok || digest != turn.input {
-		return nil
+		return stalledTurn{}, 0
 	}
 	bound, ok, err := s.selector.sticky.Get(ctx, session.stickyKey, now)
 	if err != nil || !ok || !slices.Contains(turn.accounts, bound) {
-		return nil
+		return stalledTurn{}, 0
 	}
 	if _, present := routingCandidateByID(session.values, session.normalCandidates, bound); !present {
-		return nil
+		return stalledTurn{}, 0
 	}
+	return turn, bound
+}
+
+// stallInput already excludes server-side conversation and previous-response
+// references. Only self-contained messages may change providers. Tool results,
+// encrypted reasoning and file references stay on their original route.
+func portableStalledMessages(body []byte) bool {
+	var req struct {
+		Input any `json:"input"`
+	}
+	if json.Unmarshal(body, &req) != nil {
+		return false
+	}
+	if text, ok := req.Input.(string); ok {
+		return strings.TrimSpace(text) != ""
+	}
+	items, _ := req.Input.([]any)
+	user := false
+	for _, raw := range items {
+		item, ok := raw.(map[string]any)
+		if !ok || item["type"] != nil && item["type"] != "message" {
+			return false
+		}
+		switch item["role"] {
+		case "user":
+			user = true
+		case "system", "developer", "assistant":
+		default:
+			return false
+		}
+		if _, ok := item["content"].(string); ok {
+			continue
+		}
+		parts, _ := item["content"].([]any)
+		if len(parts) == 0 {
+			return false
+		}
+		for _, part := range parts {
+			p, _ := part.(map[string]any)
+			if p["type"] != "input_text" && p["type"] != "output_text" && p["type"] != "text" {
+				return false
+			}
+			if _, ok := p["text"].(string); !ok {
+				return false
+			}
+		}
+	}
+	return user
+}
+
+// This is a preselection on already authorized routes. Never send a second
+// request, transfer a partial stream or borrow another client's account scope.
+func (s *Service) reserveBuildAfterConsoleStall(ctx context.Context, input Input, routes []model.Route, affinityKey string, turn stalledTurn, bound uint64) (conversationChoice, *accountLease) {
+	for _, route := range routes {
+		if route.Provider != account.ProviderBuild {
+			continue
+		}
+		session, err := s.selector.beginSelectionSessionForKey(ctx, route.Provider, route.ID, route.UpstreamModel,
+			s.providers.QuotaMode(route.Provider, route.UpstreamModel), affinityKey, nil, true, input.ClientKey.AccountScope())
+		if err != nil {
+			continue
+		}
+		if lease := s.reserveStallAlternative(ctx, session, turn, bound, account.ProviderConsole); lease != nil {
+			return conversationChoice{route, session}, lease
+		}
+	}
+	return conversationChoice{}, nil
+}
+
+func (s *Service) reserveStallAlternative(ctx context.Context, session *selectionSession, turn stalledTurn, bound uint64, previous account.Provider) *accountLease {
+	now := time.Now().UTC()
 	ctx = s.pool.rankTools(ctx)
 	ranks, _ := ctx.Value(inspectionRanksKey{}).(inspectionRanks)
+	crossProvider := session.provider != previous
+	minRank := inspectionValid
+	if crossProvider {
+		minRank = inspectionFresh
+	}
 	stalled := func(index int) bool { return slices.Contains(turn.accounts, session.values[index].Credential.ID) }
 	var verified []int
 	for _, idx := range session.normalCandidates {
-		if !stalled(idx) && ranks[session.values[idx].Credential.ID] > 0 {
+		credential := session.values[idx].Credential
+		if !stalled(idx) && ranks[credential.ID] >= minRank && (!crossProvider || continuationAccount(credential)) {
 			verified = append(verified, idx)
 		}
 	}
@@ -108,7 +187,8 @@ func (s *Service) reserveStallAlternative(ctx context.Context, session *selectio
 		// Bind may otherwise undo the selection by reclaiming the stalled ID.
 		session.normalCandidates = slices.DeleteFunc(session.normalCandidates, stalled)
 		lease.routingCandidate = &candidate
-		s.logger.Info("reasoning_stall_rerouted", "provider", session.provider, "account_id", candidate.Credential.ID, "previous_account_id", bound)
+		s.logger.Info("reasoning_stall_rerouted", "provider", session.provider, "account_id", candidate.Credential.ID,
+			"previous_provider", previous, "previous_account_id", bound, "cross_provider", crossProvider)
 		return lease
 	}
 	return nil

@@ -36,7 +36,8 @@ func TestSameTurnRetryAfterStall(t *testing.T) {
 	}
 }
 
-func TestStallRetryConsole(t *testing.T) {
+func newStallRetryFixture(t *testing.T) (qualityAttemptFixture, []uint64) {
+	t.Helper()
 	ctx := t.Context()
 	ok := scriptedBuildResponse{status: 200, body: "data: {}\n\n"}
 	f := newQualityAttemptFixture(t, ok)
@@ -65,6 +66,13 @@ func TestStallRetryConsole(t *testing.T) {
 	s.ConfigureContinuationCheck("cooldown")
 	now := time.Now()
 	s.pool = &poolInspector{status: PoolInspectionStatus{Mode: "cooldown", Enabled: true, Fresh: 3, UpdatedAt: &now}}
+	return f, ids
+}
+
+func TestStallRetryConsole(t *testing.T) {
+	ctx := t.Context()
+	f, ids := newStallRetryFixture(t)
+	s := f.service
 	prompt := `{"model":"grok-4.7","store":false,"input":[{"role":"user","content":"work"}],"stream":true}`
 	alternatives := true
 	run := func(body, code string, want uint64) {
@@ -95,6 +103,60 @@ func TestStallRetryConsole(t *testing.T) {
 	run(prompt, neterror.ReasoningStallCode, ids[2])
 	// No untried, verified alternative left on this route.
 	run(prompt, "", ids[2])
+}
+
+func TestStalledConsoleClientRetryRoute(t *testing.T) {
+	const plain = `[{"type":"message","role":"developer","content":"rules"},{"type":"message","role":"user","content":[{"type":"input_text","text":"work"}]}]`
+	for _, tc := range []struct {
+		name, model, input string
+		buildRank          int
+		toBuild            bool
+	}{
+		{"verified Build", "grok-4.7", plain, inspectionFresh, true},
+		{"busy Build", "grok-4.7", plain, inspectionConfirmed, false},
+		{"stale Build", "grok-4.7", plain, inspectionValid, false},
+		{"explicit Console", "Console/grok-4.7", plain, inspectionConfirmed, false},
+		{"tool history", "grok-4.7", `[{"type":"function_call_output","call_id":"c","output":"done"}]`, inspectionConfirmed, false},
+		{"reasoning history", "grok-4.7", `[{"type":"reasoning","encrypted_content":"opaque"},{"role":"user","content":"work"}]`, inspectionConfirmed, false},
+		{"file reference", "grok-4.7", `[{"role":"user","content":[{"type":"input_file","file_id":"f"}]}]`, inspectionConfirmed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, ids := newStallRetryFixture(t)
+			s := f.service
+			b := f.credentials[0].ID
+			if tc.name == "busy Build" {
+				release, acquired, err := s.selector.concurrency.Acquire(t.Context(), accountConcurrencyKey(b), 1)
+				if err != nil || !acquired {
+					t.Fatalf("occupy Build: %v", err)
+				}
+				defer release()
+			}
+			body := fmt.Sprintf(`{"model":"%s","store":false,"stream":true,"reasoning":{"effort":"xhigh","summary":"concise"},"input":%s,"tools":[{"type":"function","name":"read_file"}]}`, tc.model, tc.input)
+			in := Input{ClientKey: f.key, PublicModel: tc.model, RequestID: "same-turn", PromptCacheSeed: "session-1", Streaming: true, Body: []byte(body)}
+			// Simulate successful account-level reviews between client retries.
+			for i, code := range []string{neterror.ReasoningStallCode, "", ""} {
+				s.pool.ranks = inspectionRanks{ids[0]: inspectionConfirmed, ids[1]: inspectionFreshExcellent, b: tc.buildRank}
+				r, err := s.CreateResponse(t.Context(), in)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = io.ReadAll(r.Body)
+				r.Finalize(Usage{OutputObserved: true}, "", code)
+				r.Body.Close()
+				got := f.adapter.Attempts()
+				want := ids[0]
+				if i > 0 {
+					want = ids[1]
+					if tc.toBuild {
+						want = b
+					}
+				}
+				if len(got) != i+1 || got[i] != want {
+					t.Fatalf("attempts %v, want account %d at step %d", got, want, i+1)
+				}
+			}
+		})
+	}
 }
 
 func TestStallRetryExcludesStoredReferences(t *testing.T) {
