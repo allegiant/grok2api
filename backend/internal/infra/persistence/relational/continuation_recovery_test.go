@@ -125,14 +125,14 @@ func TestSharedContinuationRecoveryPoolSlots(t *testing.T) {
 	}
 	shared := func(at time.Time, parallel int, want bool) {
 		t.Helper()
-		_, ok, err := peer.ClaimSharedContinuationRecovery(ctx, model, at, at.Add(3*time.Minute), parallel)
+		_, ok, err := peer.ClaimPoolContinuationRecovery(ctx, model, at, at.Add(3*time.Minute), parallel)
 		if ok != want || err != nil {
 			t.Fatalf("shared claim at %s, parallel %d: got %v, want %v: %v", at, parallel, ok, want, err)
 		}
 	}
 	shared(now, 1, false)
 	claims := concurrentRecoveryClaims(t, []*AccountRepository{r, peer}, func(repo *AccountRepository) (account.ContinuationRecovery, bool, error) {
-		return repo.ClaimSharedContinuationRecovery(ctx, model, now, until, 3)
+		return repo.ClaimPoolContinuationRecovery(ctx, model, now, until, 3)
 	})
 	if len(claims) != 2 {
 		t.Fatalf("got %d shared claims, want 2", len(claims))
@@ -173,7 +173,12 @@ func TestSharedContinuationRecoveryPoolSlots(t *testing.T) {
 		t.Fatal(err)
 	}
 	shared(pause.Add(-time.Second), 3, false)
-	shared(pause, 3, true) // Daily inspection budget is exhausted.
+	shared(pause, 3, false)
+	shared(now, 0, false)
+	resume := pause.Add(account.InspectionResumeWindow)
+	shared(resume.Add(-time.Nanosecond), 0, false)
+	shared(resume, 0, true) // Dedicated slot, no inspection budget left.
+	shared(resume, 3, true)
 	shared(until.Add(-time.Second), 3, false)
 	shared(until, 3, true)
 	if _, used, paused, err := r.PoolInspections(ctx, until); err != nil || used != 2 || !paused.Equal(pause) {

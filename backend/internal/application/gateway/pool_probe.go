@@ -38,7 +38,7 @@ func (p *poolInspector) pause(until time.Time) {
 	}
 }
 
-func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection, cfg settings.PoolInspectionConfig, parallel int) {
+func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection, cfg settings.PoolInspectionConfig, parallel int, resuming bool) {
 	p := s.pool
 	t := continuationTarget{provider: item.Provider, id: item.AccountID, quota: s.providers.QuotaMode(item.Provider, thinkingRecoveryModel)}
 	adapter, ok := s.providers.Responses(item.Provider)
@@ -74,7 +74,8 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 	if h.pending != nil || h.retryAt.After(time.Now()) || ctx.Err() != nil || !p.canStart(cfg) {
 		return
 	}
-	long := item.Failures > 0
+	confirmFailure := item.Failures > 0
+	long := confirmFailure || resuming && item.Passes > 0
 	rows, minimum := 48, int64(1000)
 	if long {
 		rows, minimum = 650, 25000
@@ -86,7 +87,7 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 	early := false
 	if previousPasses > 0 && !item.LastPass.IsZero() {
 		previousAge = int64(now.Sub(item.LastPass) / time.Second)
-		early = !long && now.Before(item.LastPass.Add(inspectionLifetime(cfg, item)))
+		early = !confirmFailure && now.Before(item.LastPass.Add(inspectionLifetime(cfg, item)))
 	}
 	until := now.Add(thinkingRecoveryTimeout + time.Minute)
 	claimed, err := p.store.ClaimPoolInspection(ctx, item, now, until, cfg.DailyBudget, parallel)
@@ -132,7 +133,7 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 				"current", changed, "passes", item.Passes, "failures", item.Failures, "paused", !pause.IsZero(),
 				"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
 		}
-		if changed && ctx.Err() == nil && m.cooldown && long && outcome == probeWrongTool {
+		if changed && ctx.Err() == nil && m.cooldown && confirmFailure && outcome == probeWrongTool {
 			s.coolContinuation(final, t)
 		}
 	}()

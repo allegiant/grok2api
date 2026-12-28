@@ -26,7 +26,7 @@ func TestPoolInspectionPlan(t *testing.T) {
 		cs = append(cs, account.PoolInspection{AccountID: uint64(i), Provider: p})
 	}
 	st := PoolInspectionStatus{}
-	due, _ := inspectionPlan(c, now, cs, nil, nil, &st)
+	due, _ := inspectionPlan(c, now, cs, nil, nil, &st, false)
 	if st.Target != 619 || st.Due != 2062 || st.Unknown != 2062 || st.Eligible != 2062 {
 		t.Fatalf("pool: %+v", st)
 	}
@@ -52,7 +52,7 @@ func TestPoolInspectionPlan(t *testing.T) {
 	rs[3].Failures, rs[4].Failures = 1, 1
 	rs[5].LeaseUntil = now.Add(time.Minute)
 	st = PoolInspectionStatus{}
-	due, ranks := inspectionPlan(c, now, cs[:8], rs, map[uint64]time.Time{7: now.Add(time.Hour)}, &st)
+	due, ranks := inspectionPlan(c, now, cs[:8], rs, map[uint64]time.Time{7: now.Add(time.Hour)}, &st, false)
 	if st.Excellent != 1 || st.Healthy != 2 || st.Suspect != 2 || st.Unknown != 4 || len(due) != 3 ||
 		due[0].AccountID != 5 || due[1].AccountID != 8 || due[2].AccountID != 3 ||
 		ranks[2] != 1 || ranks[3] != 0 || ranks[4] != -1 {

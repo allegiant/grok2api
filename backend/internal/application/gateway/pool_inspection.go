@@ -16,7 +16,7 @@ type poolInspectionStore interface {
 	FinishPoolInspection(context.Context, account.PoolInspection, time.Time) (bool, error)
 	RecordPoolInspectionPass(context.Context, uint64, account.Provider, time.Time, account.InspectionSignal) error
 	PendingContinuationRecoveries(context.Context, string, time.Time) (int, error)
-	ClaimSharedContinuationRecovery(context.Context, string, time.Time, time.Time, int) (account.ContinuationRecovery, bool, error)
+	ClaimPoolContinuationRecovery(context.Context, string, time.Time, time.Time, int) (account.ContinuationRecovery, bool, error)
 	PausePoolInspections(context.Context, time.Time) error
 }
 
@@ -241,7 +241,8 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 		}
 		st.RecoveryDue = &pending
 	}
-	due, ranks := inspectionPlan(c, now, cs, records, skip, &st)
+	resuming := !pause.IsZero() && !pause.After(now) && now.Before(pause.Add(account.InspectionResumeWindow))
+	due, ranks := inspectionPlan(c, now, cs, records, skip, &st, resuming)
 	ranks.withholdPending(pendingReviews, &st)
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -258,7 +259,9 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	// Recovery remains independent of the proactive budget. Lend idle
 	// slots before starting new probes, never preempt work already in flight.
 	limit := inspectionLoadLimit(c, st.Load)
-	if st.PausedUntil == nil && st.RecoveryDue != nil && *st.RecoveryDue > 0 {
+	if resuming {
+		limit = min(limit, 1)
+	} else if st.PausedUntil == nil && st.RecoveryDue != nil && *st.RecoveryDue > 0 {
 		s.lendInspectionSlots(ctx, limit, *st.RecoveryDue)
 	}
 	switch {
@@ -291,7 +294,7 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 						p.fail()
 					}
 				}()
-				s.runPoolProbe(job, item, c, parallel)
+				s.runPoolProbe(job, item, c, parallel, resuming)
 			})
 		}
 	}

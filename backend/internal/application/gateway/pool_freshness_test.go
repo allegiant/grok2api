@@ -24,7 +24,7 @@ func TestPoolInspectionFreshness(t *testing.T) {
 	}
 	records[6].Failures = 1
 	st := PoolInspectionStatus{}
-	due, ranks := inspectionPlan(cfg, now, records, records, nil, &st)
+	due, ranks := inspectionPlan(cfg, now, records, records, nil, &st, false)
 	if len(due) != 2 || st.Healthy != 4 || st.Excellent != 2 || st.Fresh != 2 || st.Suspect != 1 ||
 		ranks[4] <= ranks[1] || ranks[1] <= ranks[2] || ranks[5] != ranks[2] || ranks[3] != 0 || ranks[6] != 0 {
 		t.Fatalf("unexpected plan %+v ranks %v", st, ranks)
@@ -35,7 +35,7 @@ func TestPoolInspectionFreshness(t *testing.T) {
 	}
 	cfg.HealthyHours = 8
 	st = PoolInspectionStatus{}
-	_, ranks = inspectionPlan(cfg, now, records, records, nil, &st)
+	_, ranks = inspectionPlan(cfg, now, records, records, nil, &st, false)
 	if ranks[1] != inspectionValid || st.Fresh != 1 || st.Reviewing != 0 {
 		t.Fatalf("custom windows/resolved review: %+v ranks %v", st, ranks)
 	}
@@ -62,7 +62,7 @@ func TestPoolInspectionPassSampling(t *testing.T) {
 	records[7].LastProbe = now.Add(-time.Hour) // previous early sample was inconclusive
 	skip := map[uint64]time.Time{9: now.Add(time.Minute)}
 	st := PoolInspectionStatus{}
-	due, _ := inspectionPlan(cfg, now, records, records, skip, &st)
+	due, _ := inspectionPlan(cfg, now, records, records, skip, &st, false)
 	if st.Due != 38 || st.Healthy != 10 || len(due) != st.Due {
 		t.Fatalf("counts: %+v", st)
 	}
@@ -79,7 +79,7 @@ func TestPoolInspectionPassSampling(t *testing.T) {
 	cfg.IdleConcurrency = 1
 	for used := 0; used < 32; used++ {
 		st = PoolInspectionStatus{Used: used}
-		due, _ = inspectionPlan(cfg, now, records, records, skip, &st)
+		due, _ = inspectionPlan(cfg, now, records, records, skip, &st, false)
 		if (due[0].Passes > 0) != (used%8 == 7) || used == 15 && due[0].Provider != account.ProviderConsole {
 			t.Fatalf("single worker slot %d: %v", used, due[0])
 		}

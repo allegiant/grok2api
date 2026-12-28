@@ -2,6 +2,10 @@ package account
 
 import "time"
 
+// InspectionResumeWindow lets a single probe run before scheduled recovery
+// resumes after a shared upstream limit. Both workers use the stored deadline.
+const InspectionResumeWindow = time.Minute
+
 // InspectionSignal describes only the metering of our generated inventory
 // checks. Empty includes pre-upgrade records and uncalibrated token counts.
 type InspectionSignal string

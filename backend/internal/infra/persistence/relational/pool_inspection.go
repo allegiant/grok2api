@@ -91,15 +91,27 @@ func (r *AccountRepository) PausePoolInspections(ctx context.Context, until time
 		Where("id = ? AND pause_until < ?", 1, pause).Update("pause_until", pause).Error
 }
 
-// SQLite 使用 IMMEDIATE 事务，PostgreSQL 锁同一预算行。额外复核至少留一个名额
-// 给主动巡检，独立复核不占名额。调用方在同一事务内写入租约，事务外发起请求。
-func lockPoolSlot(tx *gorm.DB, now time.Time, parallel int, recovery bool) (*poolInspectionBudgetModel, error) {
+// Serialize a pause with every scheduled claim, including the dedicated
+// worker, before locking a recovery row. This also works before the first scan.
+func lockPoolBudget(tx *gorm.DB, now time.Time, recovery bool) (*poolInspectionBudgetModel, error) {
 	var budget poolInspectionBudgetModel
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&budget, 1).Error; err != nil {
 		return nil, err
 	}
+	if recovery && budget.PauseUntil > 0 {
+		now = now.Add(-account.InspectionResumeWindow)
+	}
 	if budget.PauseUntil > now.UnixNano() {
 		return nil, nil
+	}
+	return &budget, nil
+}
+
+// 额外复核至少留一个名额给主动巡检，独立复核不占名额。
+func lockPoolSlot(tx *gorm.DB, now time.Time, parallel int, recovery bool) (*poolInspectionBudgetModel, error) {
+	budget, err := lockPoolBudget(tx, now, recovery)
+	if err != nil || budget == nil {
+		return nil, err
 	}
 	var probes, shared int64
 	if err := tx.Model(&poolInspectionModel{}).Where("lease_until > ?", now.UnixNano()).Count(&probes).Error; err != nil || probes >= int64(parallel) {
@@ -112,7 +124,7 @@ func lockPoolSlot(tx *gorm.DB, now time.Time, parallel int, recovery bool) (*poo
 	if probes+shared >= int64(parallel) || recovery && shared >= int64(parallel-1) {
 		return nil, nil
 	}
-	return &budget, nil
+	return budget, nil
 }
 
 // 进程崩溃时保留已预扣的次数，过期租约不再占用并发名额。

@@ -129,10 +129,65 @@ func TestPoolInspectionRecoveryRateLimit(t *testing.T) {
 	if err != nil || used != 0 || pause.Before(now.Add(40*time.Minute)) {
 		t.Fatalf("pause %v used %d err %v", pause, used, err)
 	}
+	if s.recoverContinuation(ctx, now) {
+		t.Fatal("dedicated worker ignored local pause")
+	}
 	s.ConfigurePoolInspection(cfg, func() int { return 0 })
+	if s.recoverContinuation(ctx, now) || s.recoverContinuation(ctx, pause) {
+		t.Fatal("dedicated worker ignored shared pause or restart window before first scan")
+	}
 	s.inspectPool(ctx, now)
 	s.pool.workers.Wait()
 	if s.PoolInspectionStatus().Reason != "paused" || len(f.adapter.Attempts()) != 1 {
 		t.Fatal("paused worker borrowed another slot")
+	}
+	if !s.recoverContinuation(ctx, pause.Add(account.InspectionResumeWindow)) {
+		t.Fatal("dedicated worker did not resume")
+	}
+}
+
+func TestPoolInspectionRestartWithNoFreshPass(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	wrong := scriptedBuildResponse{status: 200, body: continuationSSE("wrong", continuationText, 0)}
+	f := newQualityAttemptFixture(t, wrong, wrong, wrong)
+	s := f.service
+	s.providers = provider.NewRegistry(f.adapter, inspectionConsoleAdapter{f.adapter})
+	s.ConfigureContinuationCheck("cooldown")
+	cfg := config.DefaultPoolInspectionConfig()
+	cfg.Enabled = true
+	s.ConfigurePoolInspection(cfg, func() int { return 0 })
+	c, _, err := f.accounts.UpsertByIdentity(ctx, account.Credential{
+		Provider: account.ProviderConsole, Name: "stale", SourceKey: "stale", ConsoleAPIKeyID: "key",
+		EncryptedAccessToken: "fixture", Enabled: true, AuthStatus: account.AuthStatusActive, MaxConcurrent: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.adapter.responses[c.ID] = []scriptedBuildResponse{wrong}
+	if err := f.accounts.RecordPoolInspectionPass(ctx, c.ID, c.Provider, now.Add(-18*time.Hour), ""); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.accounts.StartContinuationRecovery(ctx, account.ContinuationRecovery{
+		AccountID: f.credentials[0].ID, Provider: account.ProviderBuild, UpstreamModel: thinkingRecoveryModel, NextProbeAt: now,
+	}); !ok || err != nil {
+		t.Fatal(err)
+	}
+	if err := f.accounts.PausePoolInspections(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	s.inspectPool(ctx, now)
+	s.pool.workers.Wait()
+	st := s.PoolInspectionStatus()
+	if a := f.adapter.Attempts(); len(a) != 1 || a[0] != c.ID || st.Concurrency != 1 || st.Used != 1 || st.Fresh != 0 {
+		t.Fatalf("unexpected restart: %+v attempts=%v", st, a)
+	}
+	short, _ := inventoryProbeWithRows(42, 48)
+	rows, used, _, err := f.accounts.PoolInspections(ctx, now)
+	if err != nil || used != 1 || len(f.adapter.requestBodies[0]) < 5*len(short) || len(rows) != 1 || rows[0].Failures != 1 {
+		t.Fatalf("missing long recheck: %v used=%d err=%v", rows, used, err)
+	}
+	if n, err := f.accounts.PendingContinuationRecoveries(ctx, thinkingRecoveryModel, now.Add(2*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("a first wrong sample must not create a hold: %d %v", n, err)
 	}
 }

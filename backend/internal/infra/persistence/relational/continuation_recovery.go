@@ -65,22 +65,23 @@ func (r *AccountRepository) PendingContinuationRecoveries(ctx context.Context, m
 
 // The dedicated recovery worker operates independently of pool inspections.
 func (r *AccountRepository) ClaimContinuationRecovery(ctx context.Context, model string, now, leaseUntil time.Time) (account.ContinuationRecovery, bool, error) {
-	return r.claimContinuationRecovery(ctx, model, now, leaseUntil, 0)
+	return r.claimContinuationRecovery(ctx, model, now, leaseUntil, 0, false)
 }
 
 const sharedRecoveryPrefix = "pool:"
 
-// Additional recovery workers borrow pool slots but never consume its daily budget.
-func (r *AccountRepository) ClaimSharedContinuationRecovery(ctx context.Context, model string, now, leaseUntil time.Time, parallel int) (account.ContinuationRecovery, bool, error) {
-	if parallel <= 1 {
+// With inspection enabled, zero selects the dedicated worker. Other workers
+// borrow slots. Both respect pauses and neither consumes the inspection budget.
+func (r *AccountRepository) ClaimPoolContinuationRecovery(ctx context.Context, model string, now, leaseUntil time.Time, parallel int) (account.ContinuationRecovery, bool, error) {
+	if parallel < 0 || parallel == 1 {
 		return account.ContinuationRecovery{}, false, nil
 	}
-	return r.claimContinuationRecovery(ctx, model, now, leaseUntil, parallel)
+	return r.claimContinuationRecovery(ctx, model, now, leaseUntil, parallel, true)
 }
 
 // Move the due date to the end of a short lease. A crashed worker leaves
 // the model blocked, and another worker can take over after lease expiry.
-func (r *AccountRepository) claimContinuationRecovery(ctx context.Context, model string, now, leaseUntil time.Time, sharedParallel int) (account.ContinuationRecovery, bool, error) {
+func (r *AccountRepository) claimContinuationRecovery(ctx context.Context, model string, now, leaseUntil time.Time, sharedParallel int, inspect bool) (account.ContinuationRecovery, bool, error) {
 	var h account.ContinuationRecovery
 	if model == "" || !leaseUntil.After(now) {
 		return h, false, repository.ErrConflict
@@ -90,6 +91,10 @@ func (r *AccountRepository) claimContinuationRecovery(ctx context.Context, model
 		if sharedParallel > 0 {
 			budget, err := lockPoolSlot(tx, now, sharedParallel, true)
 			if err != nil || budget == nil {
+				return err
+			}
+		} else if inspect {
+			if budget, err := lockPoolBudget(tx, now, true); err != nil || budget == nil {
 				return err
 			}
 		}

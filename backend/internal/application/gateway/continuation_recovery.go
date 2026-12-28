@@ -97,14 +97,27 @@ func (s *Service) lendInspectionSlots(ctx context.Context, limit, pending int) {
 }
 
 func (s *Service) recoverContinuationSlot(ctx context.Context, now time.Time, parallel int) bool {
+	inspect := s.pool.inspectionEnabled()
+	if parallel > 0 && !inspect {
+		return false
+	}
+	if inspect {
+		p := s.pool
+		p.mu.Lock()
+		until := p.status.PausedUntil
+		p.mu.Unlock()
+		if until != nil && now.Before(until.Add(account.InspectionResumeWindow)) {
+			return false
+		}
+	}
 	claimCtx, cancel := context.WithTimeout(ctx, finalizationTimeout)
 	// Keep the claim through both full probe windows and the final database write.
 	leaseUntil := now.Add(2*thinkingRecoveryTimeout + time.Minute)
 	var h account.ContinuationRecovery
 	var claimed bool
 	var err error
-	if parallel > 0 {
-		h, claimed, err = s.pool.store.ClaimSharedContinuationRecovery(claimCtx, thinkingRecoveryModel, now, leaseUntil, parallel)
+	if inspect {
+		h, claimed, err = s.pool.store.ClaimPoolContinuationRecovery(claimCtx, thinkingRecoveryModel, now, leaseUntil, parallel)
 	} else {
 		h, claimed, err = s.selector.accounts.ClaimContinuationRecovery(claimCtx, thinkingRecoveryModel, now, leaseUntil)
 	}

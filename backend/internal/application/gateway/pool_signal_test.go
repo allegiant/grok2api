@@ -43,7 +43,7 @@ func TestPoolInspectionSignalTransitions(t *testing.T) {
 		check := func(age time.Duration, rank int, due bool) {
 			t.Helper()
 			st := PoolInspectionStatus{}
-			items, ranks := inspectionPlan(cfg, r.LastProbe.Add(age), []account.PoolInspection{r}, nil, nil, &st)
+			items, ranks := inspectionPlan(cfg, r.LastProbe.Add(age), []account.PoolInspection{r}, nil, nil, &st, false)
 			if ranks[1] != rank || (len(items) > 0) != due || (st.Fresh == 1) != (rank >= inspectionFresh) || (st.Healthy == 1) != (r.Passes > 0) {
 				t.Fatalf("age=%s rank=%d due=%v record=%+v status=%+v", age, ranks[1], items, r, st)
 			}
@@ -113,7 +113,7 @@ func TestPoolInspectionDropPriority(t *testing.T) {
 	cs[6].LeaseUntil = now.Add(time.Minute)
 	cs[9].Signal = account.InspectionRepeatedHigh
 	st := PoolInspectionStatus{}
-	due, ranks := inspectionPlan(cfg, now, cs, nil, map[uint64]time.Time{8: now.Add(time.Minute)}, &st)
+	due, ranks := inspectionPlan(cfg, now, cs, nil, map[uint64]time.Time{8: now.Add(time.Minute)}, &st, false)
 	if len(due) != 7 || due[0].AccountID != 9 || due[1].AccountID != 1 || ranks[10] != inspectionConfirmed {
 		t.Fatalf("due=%v ranks=%v", due, ranks)
 	}
@@ -140,7 +140,7 @@ func TestPoolInspectionConfirmationSlots(t *testing.T) {
 	}
 	for i, id := range []uint64{3, 6, 1, 4} {
 		st := PoolInspectionStatus{Used: 7 + i*8}
-		due, _ := inspectionPlan(cfg, now, cs, nil, nil, &st)
+		due, _ := inspectionPlan(cfg, now, cs, nil, nil, &st, false)
 		if len(due) != 1 || due[0].AccountID != id {
 			t.Fatalf("used=%d got %v want %d", st.Used, due, id)
 		}

@@ -184,7 +184,7 @@ func (p *poolInspector) rankTools(ctx context.Context) context.Context {
 	return context.WithValue(ctx, inspectionRanksKey{}, p.ranks)
 }
 
-func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, records []account.PoolInspection, skip map[uint64]time.Time, status *PoolInspectionStatus) ([]account.PoolInspection, inspectionRanks) {
+func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, records []account.PoolInspection, skip map[uint64]time.Time, status *PoolInspectionStatus, resuming bool) ([]account.PoolInspection, inspectionRanks) {
 	ranks := make(inspectionRanks, len(records))
 	byID := make(map[uint64]account.PoolInspection, len(records))
 	for _, r := range records {
@@ -271,9 +271,32 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 			}
 		}
 	}
+	// During the single-slot restart window a large suspect backlog can
+	// otherwise consume every probe before another limit. Validate a prior
+	// Console pass on the long task before granting any new routing bonus.
+	if resuming && status.Mode == "cooldown" && status.Fresh == 0 {
+		if r, ok := resumeConsoleSample(samples[1]); ok {
+			due = append([]account.PoolInspection{r}, due...)
+			status.Due = len(due)
+			return due, ranks
+		}
+	}
 	due = interleavePassSamples(due, samples, status.Used, c.IdleConcurrency, now)
 	status.Due = len(due)
 	return due, ranks
+}
+
+func resumeConsoleSample(samples []account.PoolInspection) (account.PoolInspection, bool) {
+	var best account.PoolInspection
+	for _, r := range samples {
+		if r.Signal == account.InspectionLow {
+			continue
+		}
+		if r.Passes > best.Passes || r.Passes == best.Passes && r.LastPass.After(best.LastPass) {
+			best = r
+		}
+	}
+	return best, best.Passes > 0
 }
 
 // Reserve occasional positions in the existing budget, not a new worker.

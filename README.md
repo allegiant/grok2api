@@ -266,7 +266,9 @@ When the normal candidate pool includes a healthy account and only free-quota pr
 
 The default scheduler samples every 15 seconds. At 0, 1–3, 4–9 and 10+ active client requests it allows up to 5, 3, 1 and 0 concurrent probes respectively. It checks more frequently below 10% healthy coverage, halves concurrency at the 30% reserve target and caps it at one at 50% or a higher configured target.
 
-Active probes consume upstream quota. Instances share a default budget of 1,200 calls per UTC day and pause for at least 15 minutes on 402 or 429, respecting longer Retry-After values. Request-triggered checks and cooldown recovery have independent schedules. Administrators can read the latest snapshot at `GET /api/admin/v1/settings/pool-inspection`.
+Active probes consume upstream quota. Instances share a default budget of 1,200 calls per UTC day and pause for at least 15 minutes on 402 or 429, respecting longer Retry-After values. Request-triggered checks run independently. Neither these checks nor cooldown recovery consume the proactive budget. Administrators can read the latest snapshot at `GET /api/admin/v1/settings/pool-inspection`.
+
+With inspection enabled, both dedicated and borrowed recovery workers observe the shared pause across restarts. Only one proactive probe can run at a time during the first minute after the pause. In cooldown mode, if no pass is fresh, a long probe prioritizes a Console account due for early sampling. A first wrong answer still requires confirmation.
 
 Cooldown recovery keeps a dedicated worker. While inspection is enabled, overdue checks can borrow up to four available inspection slots, leaving at least one for routine sampling. Borrowing stops during high load or rate-limit pauses. The inspection page shows the number of unclaimed checks due at the last scan and live local recovery workers.
 
