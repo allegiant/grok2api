@@ -1163,7 +1163,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
 			monitor = &qualityTail{ReadCloser: response.Body, state: &qualityScanState{
 				protocol: qualityProtocolResponses, awaitToolChoice: qualityInput.requireFunction,
-				continuation: &continuationSample{firstTurn: !qualityInput.afterToolResult,
+				continuation: &continuationSample{firstTurn: !qualityInput.afterToolResult, shortFollowup: qualityInput.shortFollowup,
 					buildRequired: buildRequired, requiredOnly: !checkSummary},
 			}}
 			body.ReadCloser = monitor
@@ -1440,7 +1440,7 @@ attemptLoop:
 					route.Provider == accountdomain.ProviderBuild && qualityInput.declaresFunction) &&
 					!qualityInput.store && ownership == nil && !input.ThinkingRecovery && operation != audit.OperationCompaction
 				if (qualityInput.afterToolResult || rankNew) && !qualityInput.hosted && route.UpstreamModel == thinkingRecoveryModel {
-					selectionCtx = s.pool.rankTools(ctx)
+					selectionCtx = s.pool.rankToolHistory(ctx, qualityInput.longToolHistory)
 				}
 				lease, err = selection.Acquire(selectionCtx, excluded, !quotaProbeAttempted)
 			}

@@ -81,7 +81,7 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 	var ranks inspectionRanks
 	shared := comparableRoutes(input, routes, request, operation)
 	if shared {
-		ctx = s.pool.rankTools(ctx)
+		ctx = s.pool.rankToolHistory(ctx, request.longToolHistory)
 		ranks, _ = ctx.Value(inspectionRanksKey{}).(inspectionRanks)
 	}
 	fallback := conversationChoice{route: routes[0]}
@@ -219,7 +219,7 @@ func bestConversationChoice(choices []conversationChoice) *conversationChoice {
 			continue
 		}
 		score := plan.scores[0].toolReliability
-		if best != nil && choice.freshConsole() != best.freshConsole() {
+		if best != nil && max(rank, score) < inspectionRepeated && choice.freshConsole() != best.freshConsole() {
 			if choice.freshConsole() {
 				best, rank = choice, score
 			}

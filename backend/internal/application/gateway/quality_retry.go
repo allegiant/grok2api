@@ -488,6 +488,8 @@ type qualityRequest struct {
 	revision         *toolRevision
 	localShell       bool
 	hostedShell      bool
+	longToolHistory  bool
+	shortFollowup    bool
 	hasToolResult    bool
 	afterToolResult  bool
 	previousReply    string
@@ -538,6 +540,7 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	// Responses Tool Search can load declarations later in the request. Only
 	// inspect additional_tools items; arbitrary user/schema objects may also
 	// contain a field named "tools" and must not affect the retry policy.
+	results := 0
 	for _, rawItem := range items {
 		item, _ := rawItem.(map[string]any)
 		kind := jsonNodeString(item["type"])
@@ -547,7 +550,21 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 		}
 		// A later user message starts a new turn, even with tools in the history.
 		request.afterToolResult = isQualityToolResult(kind)
-		request.hasToolResult = request.hasToolResult || request.afterToolResult
+		if request.afterToolResult {
+			results++
+		}
+	}
+	request.hasToolResult = results > 0
+	// Heavily tool-driven conversations are especially sensitive to early
+	// text-only stops. Count actual result items, never text inside a message.
+	if results >= 64 && request.declaresFunction && !request.hosted && !request.store &&
+		payload["previous_response_id"] == nil && payload["conversation"] == nil {
+		request.longToolHistory = true
+		if choice := payload["tool_choice"]; (choice == nil || choice == "auto") && !request.afterToolResult {
+			// A new user turn following another short assistant message. No
+			// intervening tool execution, no text retained by the monitor.
+			request.shortFollowup = strings.TrimSpace(previousShortReply(items, 64)) != ""
+		}
 	}
 	if request.afterToolResult && !request.hosted {
 		request.revision = inspectToolRevision(payload, items)

@@ -362,3 +362,71 @@ func TestContinuationBackground(t *testing.T) {
 		})
 	}
 }
+
+func toolFollowupBody(count int) string {
+	var items strings.Builder
+	for i := range count {
+		fmt.Fprintf(&items, `{"type":"function_call","name":"lookup","call_id":"id%d","arguments":"{}"},{"type":"function_call_output","call_id":"id%d","output":"ok"},`, i, i)
+	}
+	return `{"model":"grok-4.7","store":false,"stream":true,"reasoning":{"effort":"xhigh","summary":"concise"},"tools":[{"type":"function","name":"lookup"}],"tool_choice":"auto","input":[{"role":"user","content":"check the layout"},` + items.String() + `{"role":"assistant","content":"I will update the table."},{"role":"user","content":"Did you compare them?"}]}`
+}
+
+func TestToolFollowupReview(t *testing.T) {
+	body := toolFollowupBody(497)
+	zero := strings.Replace(continuationSSE("followup", continuationText, 0), "32200", "169336", 1)
+	for _, tc := range []struct {
+		name, body, reply string
+		review            bool
+	}{
+		{"short stop", body, zero, true},
+		{"implicit auto", strings.Replace(body, `"tool_choice":"auto",`, "", 1), zero, true},
+		{"short history", toolFollowupBody(63), zero, false},
+		{"opt out", strings.Replace(body, `"tool_choice":"auto"`, `"tool_choice":"none"`, 1), zero, false},
+		{"store", strings.Replace(body, `"store":false`, `"store":true`, 1), zero, false},
+		{"no earlier answer", strings.Replace(body, `{"role":"assistant","content":"I will update the table."},`, "", 1), zero, false},
+		{"small input", body, strings.Replace(zero, "169336", "24999", 1), false},
+		{"no reported reasoning", body, strings.Replace(zero, "reasoning_tokens", "absent", 1), false},
+		{"positive", body, continuationSSE("reason", continuationText, 9), false},
+		{"summary", body, referenceDelta + zero, false},
+		{"encrypted", body, continuationSSE("e", `{"type":"reasoning","encrypted_content":"opaque"},`+continuationText, 0), false},
+		{"tool", body, continuationSSE("call", continuationText+","+continuationCall, 0), false},
+		{"refusal", body, strings.Replace(zero, "output_text", "refusal", 1), false},
+		{"incomplete", body, strings.ReplaceAll(zero, "completed", "incomplete"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := inspectQualityRequest([]byte(tc.body), 8)
+			for _, p := range []account.Provider{account.ProviderBuild, account.ProviderConsole} {
+				s := NewService(nil, nil, nil, nil, nil, nil, nil, 1)
+				s.ConfigureContinuationCheck("cooldown")
+				state := &qualityScanState{protocol: qualityProtocolResponses, continuation: &continuationSample{firstTurn: !request.afterToolResult, shortFollowup: request.shortFollowup}}
+				ObserveQualityChunk(state, []byte(tc.reply))
+				for range 2 {
+					s.observeContinuation(&qualityTail{state: state}, account.Credential{ID: 42, Provider: p}, 1, "", clientkey.AccountScope{})
+				}
+				queue := s.continuationCheck.queue
+				if (len(queue) > 0) != tc.review || len(queue) > 1 {
+					t.Fatalf("%s: review count %d", p, len(queue))
+				}
+				if tc.review && (<-queue).signal != shortFollowupStop {
+					t.Fatal("wrong review reason")
+				}
+			}
+		})
+	}
+}
+
+func TestToolFollowupStreamsOnce(t *testing.T) {
+	reply := continuationSSE("stopped", continuationText, 0)
+	f := newQualityAttemptFixture(t, scriptedBuildResponse{status: 200, body: reply})
+	f.service.ConfigureContinuationCheck("cooldown")
+	result, err := f.service.CreateResponse(t.Context(), Input{RequestID: "deep", ClientKey: f.key, PublicModel: "grok-4.7", Streaming: true, Body: []byte(toolFollowupBody(497))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(result.Body)
+	result.Finalize(Usage{Reported: true, InputTokens: 32200, OutputTokens: 350}, "stopped", "")
+	result.Body.Close()
+	if err != nil || string(got) != reply || len(f.adapter.Attempts()) != 1 || len(f.service.continuationCheck.queue) != 1 {
+		t.Fatalf("read=%v attempts=%v checks=%d", err, f.adapter.Attempts(), len(f.service.continuationCheck.queue))
+	}
+}

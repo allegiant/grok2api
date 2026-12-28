@@ -64,6 +64,15 @@ func TestConversationQualityRouting(t *testing.T) {
 	}
 	run("tie", "grok-4.7", plain, c.ID)
 	run("followup", "grok-4.7", followup, c.ID)
+	// A fresh repeat pass wins only on deep tool histories. Existing
+	// affinity and explicit routing must take precedence over this preference.
+	s.pool.historyRanks = s.pool.ranks.forToolHistory([]account.PoolInspection{{AccountID: b2, Passes: 2}})
+	run("deep-bound", "grok-4.7", plain, c.ID)
+	run("deep-bound", "grok-4.7", toolFollowupBody(497), c.ID)
+	run("deep-new", "grok-4.7", toolFollowupBody(497), b2)
+	run("ordinary-new", "grok-4.7", toolFollowupBody(2), c.ID)
+	run("deep-explicit", "Console/grok-4.7", toolFollowupBody(497), c.ID)
+	s.pool.historyRanks = nil
 	s.pool.ranks = inspectionRanks{b1: inspectionValid, b2: inspectionFresh, c.ID: inspectionFresh}
 	run("tie", "grok-4.7", followup, c.ID)
 	run("new-console", "grok-4.7", plain, c.ID)
@@ -171,5 +180,23 @@ func TestStandaloneUserPrompt(t *testing.T) {
 		if got := inspectQualityRequest([]byte(tc.body), 0).standalone; got != tc.want {
 			t.Errorf("standalone = %v for %s, want %v", got, tc.body, tc.want)
 		}
+	}
+}
+
+func TestToolHistoryUsesOnlyFreshVerifiedRanks(t *testing.T) {
+	ranks := inspectionRanks{1: inspectionFresh, 2: inspectionValid, 3: inspectionFresh, 5: -1}
+	records := []account.PoolInspection{
+		{AccountID: 1, Passes: 2}, {AccountID: 2, Passes: 3}, {AccountID: 3, Passes: 1},
+		{AccountID: 4, Passes: 3}, {AccountID: 5, Passes: 3, Failures: 1},
+	}
+	p := &poolInspector{ranks: ranks, historyRanks: ranks.forToolHistory(records)}
+	p.status.Mode, p.status.Enabled = "cooldown", true
+	h := p.historyRanks
+	if h[1] != inspectionRepeated || h[2] != inspectionValid || h[3] != inspectionFresh || h[4] != 0 || h[5] != -1 || ranks[1] != inspectionFresh {
+		t.Fatalf("history=%v normal=%v", h, ranks)
+	}
+	p.flagReasoningStall(1, time.Now())
+	if p.ranks[1] != 0 || p.historyRanks[1] != 0 || h[1] != inspectionRepeated || ranks[1] != inspectionFresh {
+		t.Fatal("stall should revoke both bonuses without mutating published rankings")
 	}
 }

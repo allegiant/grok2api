@@ -20,7 +20,7 @@ const continuationWindow = 15 * time.Minute
 
 type continuationSample struct {
 	invalid, tool, incomplete, eligible, firstTurn bool
-	metered, streamedSummary                       bool
+	metered, streamedSummary, shortFollowup        bool
 	buildRequired, requiredOnly, outputLimit       bool
 	textRunes                                      int
 	finalInputTokens                               int64
@@ -31,6 +31,7 @@ type continuationSignal string
 const (
 	withSummary            continuationSignal = "summary"
 	withoutSummary         continuationSignal = "no_summary"
+	shortFollowupStop      continuationSignal = "short_tool_followup_stop"
 	zeroTool               continuationSignal = "zero_reasoning_tool"
 	missingFunction        continuationSignal = "missing_required_function"
 	cappedFunction         continuationSignal = "required_function_output_limit"
@@ -39,6 +40,10 @@ const (
 	textWithSummary        continuationSignal = "text_summary"
 	repeatedMissingSummary continuationSignal = "repeated_missing_summary"
 )
+
+func (signal continuationSignal) needsCorroboration() bool {
+	return signal == repeatedMissingSummary || signal == shortFollowupStop
+}
 
 type continuationTarget struct {
 	provider  account.Provider
@@ -127,6 +132,14 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		signal = missingFunction
 	case st.continuation.requiredOnly:
 		return
+	case st.continuation.shortFollowup && st.continuation.eligible &&
+		st.continuation.textRunes > 0 && st.continuation.textRunes < 256 &&
+		st.finalZeroReasoningOutput != nil && st.reasoningTokens == 0 && st.encryptedBytes == 0 &&
+		!st.hasReasoningDelta && !st.hasReasoningSnapshot && !st.continuation.streamedSummary &&
+		!st.nonTextOutput && !st.toolCall && !st.clientToolOutput && !st.awaitToolChoice:
+		// A short status answer can be legitimate. Check the account with
+		// independent data, never replay the user's work or force a tool.
+		signal = shortFollowupStop
 	case st.continuation.streamedSummary && st.continuation.firstTurn:
 		signal = textWithSummary
 	case !st.awaitToolChoice && st.continuation.textRunes >= 256 && !st.nonTextOutput &&
@@ -170,7 +183,7 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 		if exists {
 			// A first-turn answer can invalidate weak evidence, never a
 			// missing required call or a confirmed zero-reasoning trigger.
-			if signal == textWithSummary && h.pending != nil && h.pending.signal != repeatedMissingSummary {
+			if signal == textWithSummary && h.pending != nil && !h.pending.signal.needsCorroboration() {
 				return false
 			}
 			m.history[t.id] = continuationHistory{retryAt: h.retryAt}
@@ -188,7 +201,7 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 		signal == zeroTool && (t.provider == account.ProviderConsole || repeat)
 	if now.Before(h.retryAt) {
 		// Upgrade a waiting job in place without consuming a second probe.
-		if j := h.pending; strong && j != nil && !j.started && j.signal == repeatedMissingSummary {
+		if j := h.pending; strong && j != nil && !j.started && j.signal.needsCorroboration() {
 			j.signal, j.target = signal, t
 		}
 		return false
@@ -205,7 +218,7 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 	// Console is stateless and consecutive turns can land on different accounts.
 	// Never borrow a previous turn's evidence from another account.
 	// Reserve half of the bounded queue for explicit failures.
-	if (strong || signal == repeatedMissingSummary && len(m.queue) < cap(m.queue)/2) && h.pending == nil {
+	if (strong || signal.needsCorroboration() && len(m.queue) < cap(m.queue)/2) && h.pending == nil {
 		j := &continuationJob{target: t, at: now, signal: signal}
 		select {
 		case m.queue <- j:

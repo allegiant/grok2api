@@ -23,20 +23,21 @@ type poolInspectionStore interface {
 }
 
 type poolInspector struct {
-	store       poolInspectionStore
-	load        func() int
-	wake        chan struct{}
-	workers     sync.WaitGroup
-	mu          sync.Mutex
-	cfg         settings.PoolInspectionConfig
-	status      PoolInspectionStatus
-	ranks       inspectionRanks
-	running     map[uint64]context.CancelFunc
-	borrowed    int // reserved, including claims currently in progress
-	recovering  int // claimed jobs, including the independent recovery worker
-	recent      map[uint64]time.Time
-	unavailable map[uint64]time.Time
-	stalled     map[uint64]time.Time
+	store        poolInspectionStore
+	load         func() int
+	wake         chan struct{}
+	workers      sync.WaitGroup
+	mu           sync.Mutex
+	cfg          settings.PoolInspectionConfig
+	status       PoolInspectionStatus
+	ranks        inspectionRanks
+	historyRanks inspectionRanks
+	running      map[uint64]context.CancelFunc
+	borrowed     int // reserved, including claims currently in progress
+	recovering   int // claimed jobs, including the independent recovery worker
+	recent       map[uint64]time.Time
+	unavailable  map[uint64]time.Time
+	stalled      map[uint64]time.Time
 }
 
 // ConfigurePoolInspection is startup-only. Routing and admission need no
@@ -62,6 +63,7 @@ func (s *Service) UpdatePoolInspection(cfg settings.PoolInspectionConfig) {
 	}
 	p.cfg = cfg
 	p.ranks = nil
+	p.historyRanks = nil
 	mode := "off"
 	if s.continuationCheck != nil {
 		mode = "verify"
@@ -103,6 +105,8 @@ func (p *poolInspector) flagReasoningStall(id uint64, now time.Time) {
 	if p.ranks[id] > 0 {
 		p.ranks = maps.Clone(p.ranks)
 		p.ranks.withholdPending([]uint64{id}, &p.status)
+		p.historyRanks = maps.Clone(p.historyRanks)
+		delete(p.historyRanks, id)
 	}
 }
 
@@ -357,6 +361,7 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	}
 	p.status = st
 	p.ranks = ranks
+	p.historyRanks = ranks.forToolHistory(records)
 	// Refill more often while the reserve is critically low, without
 	// exceeding the load cap or holding any client response.
 	if st.Reason == "ready" && st.Healthy*100 < c.LowPercent*st.Eligible {

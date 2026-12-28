@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"maps"
 	"sort"
 	"time"
 
@@ -116,6 +117,7 @@ type inspectionRanks map[uint64]int
 const (
 	inspectionValid        = 1
 	inspectionFresh        = 2
+	inspectionRepeated     = 3
 	inspectionSampleStride = 8
 	// One active coding session, a parallel tool branch and a spare.
 	consoleReserveTarget = 3
@@ -165,9 +167,25 @@ func (ranks inspectionRanks) withholdPending(pending []uint64, status *PoolInspe
 	}
 }
 
+// Only recently verified candidates already eligible for a routing bonus
+// can receive the extra preference. Failures reset the consecutive pass count.
+func (ranks inspectionRanks) forToolHistory(records []account.PoolInspection) inspectionRanks {
+	out := maps.Clone(ranks)
+	for _, row := range records {
+		if row.Passes >= 2 && row.Failures == 0 && ranks[row.AccountID] == inspectionFresh {
+			out[row.AccountID] = inspectionRepeated
+		}
+	}
+	return out
+}
+
+func (p *poolInspector) rankTools(ctx context.Context) context.Context {
+	return p.rankToolHistory(ctx, false)
+}
+
 // The published map is immutable. Do not use a stale snapshot indefinitely
 // if scanning stops because of a database error or sustained high load.
-func (p *poolInspector) rankTools(ctx context.Context) context.Context {
+func (p *poolInspector) rankToolHistory(ctx context.Context, long bool) context.Context {
 	if p == nil {
 		return ctx
 	}
@@ -177,7 +195,11 @@ func (p *poolInspector) rankTools(ctx context.Context) context.Context {
 		time.Since(*p.status.UpdatedAt) > max(continuationWindow, 2*time.Duration(p.cfg.TickSeconds)*time.Second) {
 		return ctx
 	}
-	return context.WithValue(ctx, inspectionRanksKey{}, p.ranks)
+	ranks := p.ranks
+	if long && p.historyRanks != nil {
+		ranks = p.historyRanks
+	}
+	return context.WithValue(ctx, inspectionRanksKey{}, ranks)
 }
 
 func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, records []account.PoolInspection, skip map[uint64]time.Time, status *PoolInspectionStatus, resuming bool) ([]account.PoolInspection, inspectionRanks) {
