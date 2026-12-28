@@ -328,3 +328,28 @@ func TestConvertResponsesStreamDoomLoopCountersResetAndStaySeparate(t *testing.T
 		t.Fatalf("stream did not complete: %s", converted)
 	}
 }
+
+func TestNativeDeltaGuardKeepsChangingSummariesAndToolArguments(t *testing.T) {
+	for _, operation := range []string{OperationResponses, ""} {
+		guard := NativeDeltaGuard(operation)
+		for i := 0; i < 627; i++ {
+			if err := guard("response.reasoning_summary_text.delta", fmt.Sprintf("Continuing with example %d", i)); err != nil {
+				t.Fatalf("different summaries stopped at %d: %v", i, err)
+			}
+			if err := guard("response.function_call_arguments.delta", "0"); err != nil {
+				t.Fatalf("argument fragment must pass: %v", err)
+			}
+		}
+		for i := 0; i < contentDoomLoopThreshold; i++ {
+			if err := guard("response.output_text.delta", "-"); err != nil {
+				t.Fatalf("early rejection at %d: %v", i, err)
+			}
+		}
+		if guard("response.output_text.delta", "-") == nil {
+			t.Fatal("missing content guard")
+		}
+	}
+	if NativeDeltaGuard(OperationChat) != nil || NativeDeltaGuard(OperationMessages) != nil {
+		t.Fatal("converters already guard their streams")
+	}
+}

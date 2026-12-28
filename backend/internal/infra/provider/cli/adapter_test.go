@@ -145,6 +145,35 @@ func TestAdapterDefaultsStreamIdleTimeout(t *testing.T) {
 	}
 }
 
+func TestNativeResponsesRejectsRepeatedSummaryBeforeTerminal(t *testing.T) {
+	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := cipher.Encrypt("access-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const chunk = "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"repeated summary\"}\n\n"
+	input := strings.Repeat(chunk, 257) + "data: {\"type\":\"response.completed\"}\n\n"
+	adapter := NewAdapter(Config{BaseURL: "https://build.example/v1", StreamIdleTimeout: time.Second}, cipher)
+	adapter.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Status: "200 OK", Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(input)), Request: req}, nil
+	})
+	res, err := adapter.ForwardResponse(t.Context(), provider.ResponseResourceRequest{
+		Credential: account.Credential{ID: 7, Provider: account.ProviderBuild, EncryptedAccessToken: encrypted}, Method: http.MethodPost, Path: "/responses", Model: "grok-4.7", RequestID: "test-loop",
+		Operation: conversation.OperationResponses, Streaming: true, NormalizeBody: true, Body: []byte("{\"model\":\"grok-4.7\",\"input\":\"test\",\"stream\":true}"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	out, err := io.ReadAll(res.Body)
+	if !errors.Is(err, neterror.ErrUpstreamOutputLoop) || bytes.Contains(out, []byte("response.completed")) {
+		t.Fatalf("expected loop error before completion, got %v, %d bytes", err, len(out))
+	}
+}
+
 func TestNonStreamingConversationResponseHealthBoundaries(t *testing.T) {
 	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	if err != nil {

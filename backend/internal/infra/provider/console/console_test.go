@@ -1344,6 +1344,32 @@ func TestAdapterAppliesIdleTimeoutToConsoleTextResponses(t *testing.T) {
 	}
 }
 
+func TestNativeResponsesRejectsRepeatedSummaryBeforeTerminal(t *testing.T) {
+	const chunk = "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"repeated summary\"}\n\n"
+	input := strings.Repeat(chunk, 257) + "data: {\"type\":\"response.completed\"}\n\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveTestDPoPToken(t, w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, input)
+	}))
+	defer server.Close()
+	a, cred := newConsoleTestAdapter(t, server.URL)
+	res, err := a.ForwardResponse(t.Context(), provider.ResponseResourceRequest{
+		Credential: cred, Method: http.MethodPost, Path: "/responses", Model: "grok-4.7", RequestID: "test-loop",
+		Operation: conversation.OperationResponses, Streaming: true, NormalizeBody: true, Body: []byte("{\"model\":\"grok-4.7\",\"input\":\"test\",\"stream\":true}"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	out, err := io.ReadAll(res.Body)
+	if !errors.Is(err, neterror.ErrUpstreamOutputLoop) || bytes.Contains(out, []byte("response.completed")) {
+		t.Fatalf("expected loop error before completion, got %v, %d bytes", err, len(out))
+	}
+}
+
 func TestConsoleResponsesIdleRequiresGeneratedProgress(t *testing.T) {
 	for _, withProgress := range []bool{false, true} {
 		t.Run(fmt.Sprintf("progress=%t", withProgress), func(t *testing.T) {

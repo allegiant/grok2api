@@ -214,7 +214,9 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 					log.Info("console_stream_progress", "state", state, "progress", progress)
 				}
 			}
-			response.Body = providerstreamidle.WrapResponsesWithProgress(response.Body, idle, idleCancel, report)
+			response.Body = providerstreamidle.WrapResponsesWithOptions(response.Body, idle, idleCancel, providerstreamidle.ResponsesOptions{
+				Report: report, CheckDelta: conversation.NativeDeltaGuard(request.Operation),
+			})
 		} else {
 			response.Body = providerstreamidle.New(response.Body, idle, idleCancel)
 		}

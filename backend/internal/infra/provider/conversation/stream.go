@@ -984,17 +984,31 @@ func parseSSEEvent(event string, data []byte) (string, map[string]json.RawMessag
 	return typeName, root, true
 }
 
+// NativeDeltaGuard connects native Responses streams to the same limits as
+// protocol conversion. The caller already decodes SSE for idle detection.
+func NativeDeltaGuard(operation string) func(string, string) error {
+	if operation != "" && operation != OperationResponses {
+		return nil
+	}
+	return (&streamRepeatTracker{}).trackDelta
+}
+
 func (t *streamRepeatTracker) trackEvent(typeName string, root map[string]json.RawMessage) error {
 	var delta string
 	switch typeName {
-	case "response.output_text.delta":
+	case "response.output_text.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		_ = json.Unmarshal(root["delta"], &delta)
+	}
+	return t.trackDelta(typeName, delta)
+}
+
+func (t *streamRepeatTracker) trackDelta(typeName, delta string) error {
+	switch typeName {
+	case "response.output_text.delta":
 		return t.trackContent(delta)
 	case "response.reasoning_summary_text.delta":
-		_ = json.Unmarshal(root["delta"], &delta)
 		return t.trackReasoning(delta, "model reasoning summary loop detected")
 	case "response.reasoning_text.delta":
-		_ = json.Unmarshal(root["delta"], &delta)
 		return t.trackReasoning(delta, "model reasoning loop detected")
 	default:
 		return nil

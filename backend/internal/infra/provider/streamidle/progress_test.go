@@ -33,10 +33,10 @@ func TestResponsesProgressSplitEvents(t *testing.T) {
 	}, "\r\n\r\n")
 	var reports []ResponsesProgress
 	var states []string
-	body := WrapResponsesWithProgress(io.NopCloser(iotest.OneByteReader(strings.NewReader(input))), time.Minute, nil, func(state string, p ResponsesProgress) {
+	body := WrapResponsesWithOptions(io.NopCloser(iotest.OneByteReader(strings.NewReader(input))), time.Minute, nil, ResponsesOptions{Report: func(state string, p ResponsesProgress) {
 		states = append(states, state)
 		reports = append(reports, p)
-	})
+	}})
 	body.(*semanticIdleReadCloser).detector.progress.start = time.Now().Add(-61 * time.Second)
 	data, err := io.ReadAll(body)
 	body.Close()
@@ -62,10 +62,10 @@ func TestResponsesProgressDistinguishesActiveDeadlineAndIdle(t *testing.T) {
 			reader, writer := io.Pipe()
 			var reports []ResponsesProgress
 			var states []string
-			body := WrapResponsesWithProgress(reader, 300*time.Millisecond, nil, func(state string, p ResponsesProgress) {
+			body := WrapResponsesWithOptions(reader, 300*time.Millisecond, nil, ResponsesOptions{Report: func(state string, p ResponsesProgress) {
 				states = append(states, state)
 				reports = append(reports, p)
-			})
+			}})
 			defer body.Close()
 			go func() {
 				defer writer.CloseWithError(context.DeadlineExceeded)
@@ -94,5 +94,52 @@ func TestResponsesProgressDistinguishesActiveDeadlineAndIdle(t *testing.T) {
 				t.Fatalf("expected idle: %v %v %+v", err, states, reports)
 			}
 		})
+	}
+}
+
+func TestSummaryRepeatsAcrossChunksAreDiagnosticOnly(t *testing.T) {
+	const first = "Long private example about correcting the price formula"
+	const second = "这是另一段仅用于测试的文字，不能被记录到日志"
+	var progress progressTracker
+	progress.start = time.Now()
+	for _, delta := range []string{first[:10], first[10:] + ". " + second, "。ok!\n" + first + ".", second + "。", first + " changed."} {
+		progress.event("response.reasoning_summary_text.delta", "", delta, true)
+	}
+	if progress.SummarySentences != 5 || progress.RepeatedSentences != 2 || progress.MaxRepeatedRun != 2 || progress.Summary.Count != 5 {
+		t.Fatalf("unexpected snapshot: %+v", progress.ResponsesProgress)
+	}
+	raw, err := json.Marshal(progress.ResponsesProgress)
+	if err != nil || strings.Contains(string(raw), "private") || strings.Contains(string(raw), "测试") || strings.Contains(string(raw), "hash") {
+		t.Fatal("summary text or fingerprint leaked")
+	}
+	for i := 0; i < 256; i++ {
+		progress.event("response.reasoning_summary_text.delta", "", fmt.Sprintf("A long enough sentence with unique ending %d.", i), true)
+	}
+	progress.event("response.reasoning_summary_text.delta", "", first+".", true)
+	if progress.RepeatedSentences != 2 {
+		t.Fatal("old fingerprint was not evicted")
+	}
+}
+
+func TestResponsesLoopTruncatesCoalescedTerminalAndStaysFailed(t *testing.T) {
+	const chunk = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n"
+	const tail = "data: {\"type\":\"response.completed\"}\n\n"
+	var states []string
+	body := WrapResponsesWithOptions(io.NopCloser(strings.NewReader(chunk+tail)), time.Minute, nil, ResponsesOptions{
+		CheckDelta: func(kind, delta string) error { return neterror.ErrUpstreamOutputLoop },
+		Report:     func(state string, p ResponsesProgress) { states = append(states, state) },
+	})
+	defer body.Close()
+	buf := make([]byte, 1024)
+	n, err := body.Read(buf)
+	if string(buf[:n]) != chunk || !errors.Is(err, neterror.ErrUpstreamOutputLoop) {
+		t.Fatalf("read %d: %v", n, err)
+	}
+	if n, err = body.Read(buf); n != 0 || !errors.Is(err, neterror.ErrUpstreamOutputLoop) {
+		t.Fatalf("retry read %d: %v", n, err)
+	}
+	body.Close()
+	if strings.Join(states, ",") != "output_loop" {
+		t.Fatalf("states %v", states)
 	}
 }

@@ -3,36 +3,42 @@ package streamidle
 import (
 	"context"
 	"errors"
+	"hash/maphash"
 	"io"
 	"strings"
 	"time"
+
+	"github.com/chenyme/grok2api/backend/internal/pkg/neterror"
 )
 
 // ResponsesProgress is a cumulative snapshot of the upstream SSE stream.
 // Only fixed categories, counters and offsets from the response headers leave
 // the detector. Never retain event IDs, arguments, text or upstream errors.
 type ResponsesProgress struct {
-	ElapsedMS       int64       `json:"elapsed_ms"`
-	ReadMS          int64       `json:"read_ms"`
-	Bytes           int64       `json:"bytes"`
-	Comments        int         `json:"comments"`
-	DataEvents      int         `json:"data_events"`
-	Skipped         int         `json:"skipped"`
-	ProgressEvents  int         `json:"progress_events"`
-	FirstProgressMS int64       `json:"first_progress_ms"`
-	LastProgressMS  int64       `json:"last_progress_ms"`
-	LastProgress    string      `json:"last_progress"`
-	Summary         DeltaCounts `json:"summary"`
-	Reasoning       DeltaCounts `json:"reasoning"`
-	Text            DeltaCounts `json:"text"`
-	Tool            DeltaCounts `json:"tool"`
-	Refusal         DeltaCounts `json:"refusal"`
-	ReasoningItems  int         `json:"reasoning_items"`
-	ToolItems       int         `json:"tool_items"`
-	OtherItems      int         `json:"other_items"`
-	ItemsDone       int         `json:"items_done"`
-	Terminal        string      `json:"terminal"`
-	Done            bool        `json:"done"`
+	ElapsedMS         int64       `json:"elapsed_ms"`
+	ReadMS            int64       `json:"read_ms"`
+	Bytes             int64       `json:"bytes"`
+	Comments          int         `json:"comments"`
+	DataEvents        int         `json:"data_events"`
+	Skipped           int         `json:"skipped"`
+	ProgressEvents    int         `json:"progress_events"`
+	FirstProgressMS   int64       `json:"first_progress_ms"`
+	LastProgressMS    int64       `json:"last_progress_ms"`
+	LastProgress      string      `json:"last_progress"`
+	SummarySentences  int         `json:"summary_sentences"`
+	RepeatedSentences int         `json:"repeated_sentences"`
+	MaxRepeatedRun    int         `json:"max_repeated_run"`
+	Summary           DeltaCounts `json:"summary"`
+	Reasoning         DeltaCounts `json:"reasoning"`
+	Text              DeltaCounts `json:"text"`
+	Tool              DeltaCounts `json:"tool"`
+	Refusal           DeltaCounts `json:"refusal"`
+	ReasoningItems    int         `json:"reasoning_items"`
+	ToolItems         int         `json:"tool_items"`
+	OtherItems        int         `json:"other_items"`
+	ItemsDone         int         `json:"items_done"`
+	Terminal          string      `json:"terminal"`
+	Done              bool        `json:"done"`
 }
 
 type DeltaCounts struct {
@@ -45,10 +51,11 @@ type DeltaCounts struct {
 
 type progressTracker struct {
 	ResponsesProgress
-	start    time.Time
-	readWait time.Duration
-	next     time.Duration
-	report   func(string, ResponsesProgress)
+	start     time.Time
+	sentences *summaryRepeats
+	readWait  time.Duration
+	next      time.Duration
+	report    func(string, ResponsesProgress)
 }
 
 func (p *progressTracker) event(kind, item, delta string, active bool) {
@@ -82,6 +89,10 @@ func (p *progressTracker) event(kind, item, delta string, active bool) {
 	switch kind {
 	case "response.reasoning_summary_text.delta":
 		d = &p.Summary
+		if p.sentences == nil {
+			p.sentences = &summaryRepeats{}
+		}
+		p.sentences.observe(delta, &p.ResponsesProgress)
 	case "response.reasoning_text.delta":
 		d = &p.Reasoning
 	case "response.output_text.delta":
@@ -104,6 +115,56 @@ func (p *progressTracker) event(kind, item, delta string, active bool) {
 	}
 }
 
+// Compare complete summary sentences across SSE boundaries. Keep only
+// process-local fingerprints for the last 256 long sentences. These counts
+// are diagnostic: boilerplate, quotations and lists can legitimately recur.
+type summaryRepeats struct {
+	hash      maphash.Hash
+	size, run int
+	recent    [256]uint64
+}
+
+func (s *summaryRepeats) add(text string) {
+	if s.size == 0 {
+		text = strings.TrimLeft(text, " \t\r")
+	}
+	s.hash.WriteString(text)
+	s.size += len(text)
+}
+
+func (s *summaryRepeats) observe(delta string, p *ResponsesProgress) {
+	start := 0
+	for i, ch := range delta {
+		switch ch {
+		case '.', '!', '?', '。', '！', '？', '\n':
+			s.add(delta[start:i])
+			start = i + len(string(ch))
+			if s.size >= 32 {
+				key := s.hash.Sum64()
+				seen := false
+				for _, k := range s.recent[:min(p.SummarySentences, len(s.recent))] {
+					if k == key {
+						seen = true
+						break
+					}
+				}
+				s.recent[p.SummarySentences%len(s.recent)] = key
+				p.SummarySentences++
+				if seen {
+					p.RepeatedSentences++
+					s.run++
+					p.MaxRepeatedRun = max(p.MaxRepeatedRun, s.run)
+				} else {
+					s.run = 0
+				}
+			}
+			s.hash.Reset()
+			s.size = 0
+		}
+	}
+	s.add(delta[start:])
+}
+
 // Take an immutable snapshot under the reader lock. Emit it after unlocking,
 // on the next read per minute and once at end, without a reporting goroutine.
 func (p *progressTracker) snapshot(err error, timeout, closed bool) func() {
@@ -115,6 +176,8 @@ func (p *progressTracker) snapshot(err error, timeout, closed bool) func() {
 	switch {
 	case timeout:
 		state = "idle_timeout"
+	case neterror.IsUpstreamOutputLoop(err):
+		state = "output_loop"
 	case errors.Is(err, context.DeadlineExceeded):
 		state = "deadline"
 	case errors.Is(err, context.Canceled):

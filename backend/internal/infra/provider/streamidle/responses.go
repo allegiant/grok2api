@@ -69,17 +69,23 @@ type semanticIdleReadCloser struct {
 // WrapResponses enforces a progress deadline while reading a Responses SSE
 // stream. A non-nil cancel interrupts any blocked transport read on timeout.
 func WrapResponses(body io.ReadCloser, idle time.Duration, cancel context.CancelCauseFunc) io.ReadCloser {
-	return WrapResponsesWithProgress(body, idle, cancel, nil)
+	return WrapResponsesWithOptions(body, idle, cancel, ResponsesOptions{})
 }
 
-// WrapResponsesWithProgress uses the same SSE parser and deadline as WrapResponses.
-func WrapResponsesWithProgress(body io.ReadCloser, idle time.Duration, cancel context.CancelCauseFunc, report func(string, ResponsesProgress)) io.ReadCloser {
+type ResponsesOptions struct {
+	Report     func(string, ResponsesProgress)
+	CheckDelta func(kind, delta string) error
+}
+
+// WrapResponsesWithOptions shares one parser for progress, idle and loop detection.
+func WrapResponsesWithOptions(body io.ReadCloser, idle time.Duration, cancel context.CancelCauseFunc, opts ResponsesOptions) io.ReadCloser {
 	if body == nil || idle <= 0 {
 		return body
 	}
 	r := &semanticIdleReadCloser{inner: body, idle: idle, remaining: idle, cancel: cancel}
-	if report != nil {
-		r.detector.progress = &progressTracker{start: time.Now(), next: time.Minute, report: report}
+	r.detector.checkDelta = opts.CheckDelta
+	if opts.Report != nil {
+		r.detector.progress = &progressTracker{start: time.Now(), next: time.Minute, report: opts.Report}
 	}
 	return r
 }
@@ -150,6 +156,10 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 		r.mu.Unlock()
 		return 0, neterror.ErrUpstreamStreamIdleTimeout
 	}
+	if err := r.detector.loopErr; err != nil {
+		r.mu.Unlock()
+		return 0, err
+	}
 	r.readers++
 	if r.readers == 1 {
 		r.startClockLocked()
@@ -183,6 +193,14 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 			}
 		}
 	}
+	loopErr := r.detector.loopErr
+	if loopErr != nil {
+		// Discard events after the offending delta, including any terminal
+		// event coalesced into this read. Earlier chunks are already forwarded.
+		n -= len(r.detector.pending)
+		r.detector.pending = nil
+		err = loopErr
+	}
 	if err != nil && !r.finished {
 		r.finished = true
 		r.stopClockLocked()
@@ -196,6 +214,9 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 	timedOut := r.timedOut
 	emit := p.snapshot(err, timedOut, false)
 	r.mu.Unlock()
+	if loopErr != nil {
+		_ = r.closeInner()
+	}
 	if emit != nil {
 		emit()
 	}
@@ -240,6 +261,8 @@ func (r *semanticIdleReadCloser) TimedOut() bool {
 // sseActivityDetector incrementally parses SSE framing without modifying
 // the bytes returned to downstream response wrappers.
 type sseActivityDetector struct {
+	checkDelta func(string, string) error
+	loopErr    error
 	progress   *progressTracker
 	pending    []byte
 	eventName  string
@@ -269,6 +292,9 @@ func (d *sseActivityDetector) Observe(chunk []byte) bool {
 		}
 		if len(line) == 0 {
 			active = d.finishEvent() || active
+			if d.loopErr != nil {
+				return false
+			}
 			continue
 		}
 		d.observeLine(line)
@@ -340,6 +366,9 @@ func (d *sseActivityDetector) finishEvent() bool {
 			}
 			if _, generatedDelta := generatedDeltaEvents[kind]; generatedDelta {
 				active = payload.Delta != ""
+				if active && d.checkDelta != nil {
+					d.loopErr = d.checkDelta(kind, payload.Delta)
+				}
 			} else if kind == "response.output_item.added" || kind == "response.output_item.done" {
 				itemType := strings.TrimSpace(payload.Item.Type)
 				_, generatedItem := generatedOutputItemTypes[itemType]
