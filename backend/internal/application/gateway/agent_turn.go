@@ -62,7 +62,10 @@ var (
 // An observed upstream serialization failure, e.g. "tool call edit with path is file.txt".
 // Match only a whole, single-line assertion about a declared function. Do not
 // extract arguments or convert the text into a client-executable tool call.
-var agentTextTool = regexp.MustCompile(`^(?i:tool call) ([a-zA-Z_][a-zA-Z_0-9.-]{0,127}) (?i:with) [a-zA-Z_][a-zA-Z_0-9.-]* (?i:is) [^\r\n]+$`)
+var agentTextTool = regexp.MustCompile(
+	`^(?i:(?:tool|function)[_ \t-]+(?:call|request|invocation|use))[ \t]*:?[ \t]+` +
+		`([a-zA-Z_][a-zA-Z_0-9.-]{0,127})[ \t]+(?i:with)[ \t]+` +
+		`[a-zA-Z_][a-zA-Z_0-9.-]*[ \t]+(?i:is)[ \t]+[^\r\n]+$`)
 
 func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem) {
 	// The caller has verified a single completed assistant message.

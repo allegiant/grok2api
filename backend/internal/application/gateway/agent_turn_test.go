@@ -218,12 +218,22 @@ func TestAgentTurnTextTool(t *testing.T) {
 		text string
 		want bool
 	}{
-		{bad, true}, {"Example: " + bad, false}, {"tool call unknown with layout is merge_table_v2", false},
+		{bad, true}, {"tool request apply_layout with layout is merge_table_v2", true},
+		{"Function call: apply_layout with layout is merge_table_v2", true},
+		{"tool request apply_layout with layout is merge_table_v2\nnext line", false},
+		{"tool request Apply_Layout with layout is merge_table_v2", false},
+		{"tool request apply_layout with layout", false},
+		{"tool request apply_layout with layout is merge_table_v2?", false},
+		{"Example: " + bad, false}, {"tool call unknown with layout is merge_table_v2", false},
 		{bad + "?", false}, {"I will explain the tool call apply_layout with layout is merge_table_v2", false},
 		{"布局已提交！", false},
 	} {
 		for _, stream := range []bool{true, false} {
-			wire := agentWire(t, stream, "tc", strings.Replace(continuationText, "done", tc.text, 1), 350)
+			quoted, err := json.Marshal(tc.text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire := agentWire(t, stream, "tc", strings.Replace(continuationText, `"done"`, string(quoted), 1), 350)
 			a := &agentInspection{ctx: t.Context(), peek: true, stream: stream, sample: continuationSample{agentAction: true, agentTools: q.agentTools}}
 			out := a.wrap(io.NopCloser(strings.NewReader(wire)))
 			data, err := io.ReadAll(out)
