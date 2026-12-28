@@ -1764,6 +1764,25 @@ func TestWriteProtocolResultDoesNotRemapOtherJSON4xxAsServerError(t *testing.T) 
 	}
 }
 
+func TestReasoningStallWritesSingleFailure(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	r, w := io.Pipe()
+	prefix := "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"test\"}\n\n"
+	go func() {
+		_, _ = io.WriteString(w, prefix)
+		_ = w.CloseWithError(neterror.ErrReasoningStall)
+	}()
+	defer r.Close()
+	meta, err := copyStreamWithFallbackModel(ctx.Writer, r, streamProtocolResponses, nil, "grok-4.7")
+	body := recorder.Body.String()
+	if !meta.abortWritten || classifyCopyError(t.Context(), err) != neterror.ReasoningStallCode ||
+		strings.Count(body, "event: response.failed") != 1 || !strings.Contains(body, neterror.ReasoningStallCode) ||
+		strings.Contains(body, "response.completed") {
+		t.Fatalf("err=%v body=%s", err, body)
+	}
+}
+
 func TestWriteResultOutputLoopFinalizesDistinctCode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	handler := NewHandler(nil, nil, 1<<20)

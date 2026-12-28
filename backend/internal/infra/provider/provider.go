@@ -386,6 +386,8 @@ type ResponseResourceRequest struct {
 	// DefaultReasoningSummary lets monitored native streams request a concise
 	// summary when the client supplied an effort but no summary preference.
 	DefaultReasoningSummary bool
+	// GuardSummaryOnly applies to native client streams, never to background probes.
+	GuardSummaryOnly bool `json:"-"`
 	// GrokTurnIndex is the explicit Grok Shell client turn; it is validated before Build egress and never fabricated by the server.
 	GrokTurnIndex string
 	// TransientRetry is the one-based turn resubmission attempt. Zero marks the

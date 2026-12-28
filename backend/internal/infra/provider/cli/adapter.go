@@ -481,7 +481,8 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	}
 	if request.Streaming && isHTTPSuccess(resp.StatusCode) && resp.Body != nil {
 		resp.Body = providerstreamidle.WrapResponsesWithOptions(resp.Body, a.config().StreamIdleTimeout, nil, providerstreamidle.ResponsesOptions{
-			CheckDelta: conversation.NativeDeltaGuard(request.Operation),
+			GuardSummaryOnly: request.GuardSummaryOnly,
+			CheckDelta:       conversation.NativeDeltaGuard(request.Operation),
 		})
 		if request.Operation == "" || request.Operation == conversation.OperationResponses || request.Operation == conversation.OperationCompaction {
 			resp.Body = wrapResponsesOutputShape(resp.Body, a.logger, request, resp.StatusCode, body)

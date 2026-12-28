@@ -51,14 +51,43 @@ type DeltaCounts struct {
 
 type progressTracker struct {
 	ResponsesProgress
-	start     time.Time
-	sentences *summaryRepeats
-	readWait  time.Duration
-	next      time.Duration
-	report    func(string, ResponsesProgress)
+	guardSummaryOnly bool
+	stallDeferred    bool
+	summaryBytes     int64
+	start            time.Time
+	sentences        *summaryRepeats
+	readWait         time.Duration
+	next             time.Duration
+	report           func(string, ResponsesProgress)
+}
+
+// Count only time waiting for upstream reads. A long computation, a burst of
+// tiny deltas or a slow downstream reader alone cannot exhaust this budget.
+// Check after the whole read so a coalesced tool or terminal event wins.
+func (p *progressTracker) summaryExhausted() bool {
+	return p != nil && p.guardSummaryOnly && p.readWait >= 3*time.Minute &&
+		p.Summary.Count-p.Summary.Blank >= 128 && p.summaryBytes >= 12<<10 &&
+		p.Terminal == "" && !p.Done && p.Skipped == 0
 }
 
 func (p *progressTracker) event(kind, item, delta string, active bool) {
+	if p.guardSummaryOnly {
+		switch kind {
+		case "response.reasoning_summary_text.delta":
+			p.summaryBytes += int64(len(strings.TrimSpace(delta)))
+		case "response.output_item.added", "response.output_item.done":
+			p.guardSummaryOnly = item == "reasoning"
+		case "response.output_text.delta", "response.refusal.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
+			p.guardSummaryOnly = strings.TrimSpace(delta) == ""
+		case "response.output_text.done", "response.refusal.done", "response.function_call_arguments.done", "response.custom_tool_call_input.done", "response.content_part.added", "response.content_part.done":
+			p.guardSummaryOnly = false
+		default:
+			// Hosted tools may report activity before their output item.
+			if strings.Contains(kind, "_call.") {
+				p.guardSummaryOnly = false
+			}
+		}
+	}
 	switch kind {
 	case "response.completed", "response.done", "response.incomplete", "response.failed", "error":
 		p.Terminal = kind
@@ -176,6 +205,8 @@ func (p *progressTracker) snapshot(err error, timeout, closed bool) func() {
 	switch {
 	case timeout:
 		state = "idle_timeout"
+	case errors.Is(err, neterror.ErrReasoningStall):
+		state = "reasoning_stall"
 	case neterror.IsUpstreamOutputLoop(err):
 		state = "output_loop"
 	case errors.Is(err, context.DeadlineExceeded):

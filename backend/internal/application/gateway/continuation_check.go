@@ -33,6 +33,7 @@ const (
 	zeroTool               continuationSignal = "zero_reasoning_tool"
 	missingFunction        continuationSignal = "missing_required_function"
 	cappedFunction         continuationSignal = "required_function_output_limit"
+	reasoningStall         continuationSignal = "reasoning_stall"
 	textWithoutSummary     continuationSignal = "text_no_summary"
 	textWithSummary        continuationSignal = "text_summary"
 	repeatedMissingSummary continuationSignal = "repeated_missing_summary"
@@ -176,7 +177,8 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 		return false
 	}
 	repeat := !h.last.IsZero() && now.Sub(h.last) <= continuationWindow
-	strong := signal == missingFunction || signal == cappedFunction || signal == zeroTool && (t.provider == account.ProviderConsole || repeat)
+	strong := signal == missingFunction || signal == cappedFunction || signal == reasoningStall ||
+		signal == zeroTool && (t.provider == account.ProviderConsole || repeat)
 	if now.Before(h.retryAt) {
 		// Upgrade a waiting job in place without consuming a second probe.
 		if j := h.pending; strong && j != nil && !j.started && j.signal == repeatedMissingSummary {

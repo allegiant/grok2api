@@ -1402,6 +1402,8 @@ func classifyCopyError(ctx context.Context, err error) string {
 		return "upstream_response_empty"
 	case errors.Is(err, neterror.ErrUpstreamOutputLoop):
 		return "upstream_output_loop"
+	case errors.Is(err, neterror.ErrReasoningStall):
+		return neterror.ReasoningStallCode
 	case errors.Is(err, neterror.ErrUpstreamStreamIncomplete):
 		return "upstream_stream_incomplete"
 	case errors.Is(err, errUpstreamStreamRead):
@@ -1557,6 +1559,8 @@ func streamAbortTrailer(protocol streamProtocol, cause error, meta responseMetad
 		code, message = "upstream_stream_idle_timeout", "上游流式响应长时间无数据"
 	case errors.Is(cause, neterror.ErrUpstreamOutputLoop):
 		code, message = "upstream_output_loop", "上游输出陷入循环"
+	case errors.Is(cause, neterror.ErrReasoningStall):
+		code, message = neterror.ReasoningStallCode, "上游持续返回推理摘要，未产生正文或工具调用"
 	case errors.Is(cause, neterror.ErrUpstreamStreamIncomplete):
 		code, message = "upstream_stream_incomplete", "上游流式响应未完整结束"
 	}

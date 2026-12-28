@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"time"
 
@@ -34,6 +35,7 @@ type poolInspector struct {
 	recovering  int // claimed jobs, including the independent recovery worker
 	recent      map[uint64]time.Time
 	unavailable map[uint64]time.Time
+	stalled     map[uint64]time.Time
 }
 
 // ConfigurePoolInspection is startup-only. Routing and admission need no
@@ -70,6 +72,7 @@ func (s *Service) UpdatePoolInspection(cfg settings.PoolInspectionConfig) {
 	if !p.status.Enabled {
 		p.status.Reason = "disabled"
 		clear(p.recent)
+		clear(p.stalled)
 		for _, cancel := range p.running {
 			cancel()
 		}
@@ -77,6 +80,49 @@ func (s *Service) UpdatePoolInspection(cfg settings.PoolInspectionConfig) {
 	select {
 	case p.wake <- struct{}{}:
 	default:
+	}
+}
+
+// Remove only the routing bonus. A summary budget is weak evidence and must
+// never count as a wrong answer or prevent the same-account verification.
+func (p *poolInspector) flagReasoningStall(id uint64, now time.Time) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.status.Enabled || p.status.Mode != "cooldown" {
+		return
+	}
+	if p.stalled == nil {
+		p.stalled = make(map[uint64]time.Time)
+	}
+	p.stalled[id] = now
+	delete(p.recent, id)
+	if p.ranks[id] > 0 {
+		p.ranks = maps.Clone(p.ranks)
+		p.ranks.withholdPending([]uint64{id}, &p.status)
+	}
+}
+
+// Called with p.mu held before publishing each new ranking snapshot. Keep
+// the penalty through a full queue or an inconclusive check, bounded by the
+// existing review window. An older positive sample cannot clear it.
+func (p *poolInspector) applyStalls(now time.Time, records []account.PoolInspection, ranks inspectionRanks, st *PoolInspectionStatus) {
+	if len(p.stalled) == 0 {
+		return
+	}
+	for _, r := range records {
+		if at, ok := p.stalled[r.AccountID]; ok && r.LastPass.After(at) {
+			delete(p.stalled, r.AccountID)
+		}
+	}
+	for id, at := range p.stalled {
+		if !now.Before(at.Add(continuationWindow)) {
+			delete(p.stalled, id)
+			continue
+		}
+		ranks.withholdPending([]uint64{id}, st)
 	}
 }
 
@@ -249,6 +295,7 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	if p.cfg != c || ctx.Err() != nil {
 		return interval
 	}
+	p.applyStalls(now, records, ranks, &st)
 	if t := p.status.PausedUntil; t != nil && t.After(pause) {
 		pause = *t
 	}

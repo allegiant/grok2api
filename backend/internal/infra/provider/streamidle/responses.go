@@ -73,8 +73,9 @@ func WrapResponses(body io.ReadCloser, idle time.Duration, cancel context.Cancel
 }
 
 type ResponsesOptions struct {
-	Report     func(string, ResponsesProgress)
-	CheckDelta func(kind, delta string) error
+	Report           func(string, ResponsesProgress)
+	CheckDelta       func(kind, delta string) error
+	GuardSummaryOnly bool
 }
 
 // WrapResponsesWithOptions shares one parser for progress, idle and loop detection.
@@ -84,8 +85,8 @@ func WrapResponsesWithOptions(body io.ReadCloser, idle time.Duration, cancel con
 	}
 	r := &semanticIdleReadCloser{inner: body, idle: idle, remaining: idle, cancel: cancel}
 	r.detector.checkDelta = opts.CheckDelta
-	if opts.Report != nil {
-		r.detector.progress = &progressTracker{start: time.Now(), next: time.Minute, report: opts.Report}
+	if opts.Report != nil || opts.GuardSummaryOnly {
+		r.detector.progress = &progressTracker{start: time.Now(), next: time.Minute, report: opts.Report, guardSummaryOnly: opts.GuardSummaryOnly}
 	}
 	return r
 }
@@ -185,6 +186,15 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 		p.readWait += time.Since(readStart)
 	}
 	if n > 0 && !r.finished && r.detector.Observe(buffer[:n]) {
+		// Allow a partial next event to become a tool or text. Defer at most
+		// one active read, even if every transport chunk splits an event.
+		if err == nil && p.summaryExhausted() {
+			if p.stallDeferred || len(r.detector.pending) == 0 && r.detector.eventBytes == 0 {
+				r.detector.loopErr = neterror.ErrReasoningStall
+			} else {
+				p.stallDeferred = true
+			}
+		}
 		r.remaining = r.idle
 		if r.readers > 0 && !r.finished {
 			r.clockStart = time.Now()
@@ -195,8 +205,8 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 	}
 	loopErr := r.detector.loopErr
 	if loopErr != nil {
-		// Discard events after the offending delta, including any terminal
-		// event coalesced into this read. Earlier chunks are already forwarded.
+		// Exact repetition stops at the offending delta. The summary budget
+		// is checked after parsing the read. Never forward an unparsed tail.
 		n -= len(r.detector.pending)
 		r.detector.pending = nil
 		err = loopErr

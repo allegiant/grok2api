@@ -27,6 +27,12 @@ var ErrUpstreamResponseEmpty = errors.New("upstream response body is empty")
 // guard. It is distinct from a transport cut (upstream_stream_interrupted).
 var ErrUpstreamOutputLoop = errors.New("model output loop detected")
 
+// ErrReasoningStall reports a local limit on sustained summary-only output.
+// It does not imply that the upstream was silent or repeated an exact delta.
+var ErrReasoningStall = errors.New("reasoning summary budget exhausted before output")
+
+const ReasoningStallCode = "upstream_reasoning_stall"
+
 // ErrUpstreamStreamIncomplete is raised when an upstream streaming response
 // reached EOF without ever sending its terminal event. The converted body must
 // not synthesize a normal finish, because clients read finish_reason/[DONE] as

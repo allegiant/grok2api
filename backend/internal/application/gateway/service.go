@@ -1085,6 +1085,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		operation == audit.OperationResponses && route.Provider == accountdomain.ProviderBuild &&
 		input.ForcedAccountID == 0 && !input.ThinkingRecovery && holdCfg.MaxAttempts > 1 && attemptPolicy.hasNext(0)
 	protocolCooldown := route.Provider == accountdomain.ProviderBuild && input.ForcedEgressNodeID == 0 && !input.ThinkingRecovery
+	guardSummaryOnly := operation == audit.OperationResponses && path == "/responses" &&
+		input.Streaming && !qualityHoldEnabled && !input.skipQualityHold && !input.ThinkingRecovery &&
+		input.ForcedAccountID == 0 && input.ForcedEgressNodeID == 0 && !qualityInput.hosted &&
+		route.UpstreamModel == thinkingRecoveryModel
 	coolOnPeerReset := func(credential accountdomain.Credential, err error, stage string) bool {
 		if !protocolCooldown || ctx.Err() != nil || !isPeerProtocolReset(err) {
 			return false
@@ -1100,6 +1104,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		started := time.Now()
 		responseStartedAt = started
 		lease.markSelectorUpstreamStarted()
+		guarded := guardSummaryOnly && continuationAccount(credential)
 		response, err := adapter.ForwardResponse(physicalCallCtx, provider.ResponseResourceRequest{
 			RequestID: input.RequestID, QualityAttempt: qualityAccountAttempts, ToolCallGroups: toolCallGroups,
 			Credential: credential, ForcedEgressNodeID: input.ForcedEgressNodeID, Billing: billing,
@@ -1109,6 +1114,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			AllowClientToolCacheRoute: input.AllowClientToolCacheRoute,
 			ClientFunctionsOnly:       pendingToolTurn,
 			DefaultReasoningSummary:   observeSummaries && qualityInput.defaultSummary && continuationAccount(credential),
+			GuardSummaryOnly:          guarded,
 			GrokTurnIndex:             input.GrokTurnIndex, GrokRequestID: input.GrokRequestID, TransientRetry: transientRetry,
 			GrokDoomLoopCheck: input.GrokDoomLoopCheck, GrokExactRepetitionCheck: input.GrokExactRepetitionCheck,
 			IdempotencyID: requestKey, Body: body, Streaming: input.Streaming, NormalizeBody: true,
@@ -1128,6 +1134,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			"upstream_model", route.UpstreamModel,
 			"operation", operation,
 			"stream", input.Streaming,
+			"summary_only_guard", guarded,
 			"account_id", credential.ID,
 			"status_code", statusCode,
 			"reasoning_effort", normalizedMetadata.ReasoningEffort,
@@ -1183,7 +1190,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 						"short_min_output_tokens", holdCfg.LateTextMinOutputTokens, "output_tokens", usage.OutputTokens, "quality", observation)
 				}
 				budget := newFinalizationBudget(string(operation), string(route.Provider))
-				if peerReset || isUpstreamStreamFailure(errorCode) {
+				reviewStall := errorCode == neterrorpkg.ReasoningStallCode && observeSummaries &&
+					continuationAccount(credential) && response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0
+				// A global transport cooldown would also block the pinned check.
+				if peerReset || isUpstreamStreamFailure(errorCode) && !reviewStall {
 					if err := budget.run("account_health", finalizationHealthBudget, func(stageCtx context.Context) error {
 						if peerReset {
 							return s.recordProtocolCooldown(stageCtx, input.RequestID, credential, holdCfg.AccountCooldown, "response_stream")
@@ -1208,6 +1218,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					s.scheduleQualityVerification(ctx, input.RequestID, credential, observation)
 				}
 				lease.Release()
+				if reviewStall {
+					s.pool.flagReasoningStall(credential.ID, time.Now())
+					s.noteContinuation(continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}, eventID, reasoningStall)
+				}
 				if monitor != nil {
 					if successful {
 						s.observeContinuation(monitor, credential, route.ID, quotaMode, accountScope)
@@ -2115,7 +2129,7 @@ attemptLoop:
 
 func isUpstreamStreamFailure(errorCode string) bool {
 	switch errorCode {
-	case "upstream_stream_incomplete", "upstream_stream_interrupted", "upstream_stream_idle_timeout", "upstream_response_empty", "upstream_output_loop":
+	case "upstream_stream_incomplete", "upstream_stream_interrupted", "upstream_stream_idle_timeout", "upstream_response_empty", "upstream_output_loop", neterrorpkg.ReasoningStallCode:
 		return true
 	default:
 		return false

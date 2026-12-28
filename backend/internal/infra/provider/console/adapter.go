@@ -215,7 +215,8 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 				}
 			}
 			response.Body = providerstreamidle.WrapResponsesWithOptions(response.Body, idle, idleCancel, providerstreamidle.ResponsesOptions{
-				Report: report, CheckDelta: conversation.NativeDeltaGuard(request.Operation),
+				GuardSummaryOnly: request.GuardSummaryOnly,
+				Report:           report, CheckDelta: conversation.NativeDeltaGuard(request.Operation),
 			})
 		} else {
 			response.Body = providerstreamidle.New(response.Body, idle, idleCancel)
