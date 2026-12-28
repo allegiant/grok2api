@@ -38,7 +38,7 @@ func TestReasoningStallTriggersIsolatedCheck(t *testing.T) {
 			id := f.credentials[0].ID
 			a := &stallProbeAdapter{scriptedBuildAdapter: f.adapter}
 			s.providers = provider.NewRegistry(a)
-			ranks := inspectionRanks{id: inspectionConfirmed, 42: inspectionFresh}
+			ranks := inspectionRanks{id: inspectionFresh, 42: inspectionFresh}
 			s.pool = &poolInspector{status: PoolInspectionStatus{Mode: "cooldown", Enabled: true, Fresh: 2}, ranks: ranks}
 			a.responses[id] = append(a.responses[id], scriptedBuildResponse{status: tc.status, body: continuationSSE("probe", continuationText, 125)})
 			res, err := s.CreateResponse(t.Context(), Input{RequestID: "stall-1", ClientKey: f.key, PublicModel: thinkingRecoveryModel, Streaming: true, Body: []byte(`{"model":"grok-4.7","stream":true,"input":"PRIVATE_TASK","reasoning":{"effort":"xhigh"},"tools":[{"type":"function","name":"read_file"}]}`)})
@@ -54,7 +54,7 @@ func TestReasoningStallTriggersIsolatedCheck(t *testing.T) {
 			if len(m.queue) != 1 || len(a.Attempts()) != 1 || !a.enabled[0] {
 				t.Fatalf("queue=%d attempts=%v guard=%v", len(m.queue), a.Attempts(), a.enabled)
 			}
-			if ranks[id] != inspectionConfirmed || s.pool.ranks[id] != 0 || s.pool.status.Reviewing != 1 {
+			if ranks[id] != inspectionFresh || s.pool.ranks[id] != 0 || s.pool.status.Reviewing != 1 {
 				t.Fatal("routing bonus not withheld atomically")
 			}
 			j := <-m.queue
@@ -85,15 +85,15 @@ func TestReasoningStallRankRecovery(t *testing.T) {
 		want      int
 	}{
 		{"old pass", time.Minute, -time.Minute, 0},
-		{"rechecked", time.Minute, time.Second, inspectionConfirmed},
-		{"expired", continuationWindow, -time.Second, inspectionConfirmed},
+		{"rechecked", time.Minute, time.Second, inspectionFresh},
+		{"expired", continuationWindow, -time.Second, inspectionFresh},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &poolInspector{status: PoolInspectionStatus{Enabled: true, Mode: "cooldown"}}
 			p.flagReasoningStall(1, now)
 			p.flagReasoningStall(2, now)
 			st := PoolInspectionStatus{Fresh: 1}
-			ranks := inspectionRanks{1: inspectionConfirmed, 2: -1}
+			ranks := inspectionRanks{1: inspectionFresh, 2: -1}
 			p.applyStalls(now.Add(tc.age), []account.PoolInspection{{AccountID: 1, LastPass: now.Add(tc.pass)}}, ranks, &st)
 			if ranks[1] != tc.want || ranks[2] != -1 || st.Fresh+st.Reviewing != 1 {
 				t.Fatalf("ranks=%v status=%+v", ranks, st)

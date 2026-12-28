@@ -436,7 +436,7 @@ type quotaResponse struct {
 func (h *Handler) list(c *gin.Context) {
 	page, pageSize := pagination(c)
 	var states map[uint64]accountdomain.Availability
-	var ids []uint64
+	var groups map[string][]uint64
 	if model := c.Query("availabilityModel"); model != "" {
 		p := accountdomain.Provider(c.Query("provider"))
 		if model != "grok-4.7" || (p != accountdomain.ProviderBuild && p != accountdomain.ProviderConsole) || h.availability == nil {
@@ -449,11 +449,11 @@ func (h *Handler) list(c *gin.Context) {
 			response.Error(c, http.StatusInternalServerError, "accountListFailed", "读取模型可用状态失败")
 			return
 		}
-		ids = availableIDs(states)
+		groups = accountStatusGroups(states)
 	}
 	values, total, err := h.service.List(c.Request.Context(), page, pageSize, c.Query("search"), accountapp.ListFilter{
-		AvailableIDs: ids,
-		Provider:     c.Query("provider"), QuotaType: c.Query("type"), Status: c.Query("status"), Egress: c.Query("egress"),
+		StatusIDs: groups,
+		Provider:  c.Query("provider"), QuotaType: c.Query("type"), Status: c.Query("status"), Egress: c.Query("egress"),
 		Renewal: c.Query("renewal"), Risk: c.Query("risk"), Agreement: c.Query("agreement"), Association: c.Query("association"),
 		Sort: repository.SortQuery{Field: c.Query("sortBy"), Direction: repository.SortDirection(c.Query("sortOrder"))},
 	})
@@ -469,7 +469,7 @@ func (h *Handler) list(c *gin.Context) {
 	now := time.Now().UTC()
 	for _, value := range values {
 		item := newAccountResponse(value)
-		if ids != nil {
+		if groups != nil {
 			state, ok := states[value.Credential.ID]
 			if !ok {
 				switch {
@@ -521,14 +521,39 @@ func webAvailability(item accountResponse, now time.Time) accountdomain.Availabi
 	return accountdomain.Availability{Available: true}
 }
 
-func availableIDs(states map[uint64]accountdomain.Availability) []uint64 {
-	ids := make([]uint64, 0, len(states))
+func accountStatusGroups(states map[uint64]accountdomain.Availability) map[string][]uint64 {
+	groups := make(map[string][]uint64)
 	for id, state := range states {
+		key := state.Reason
 		if state.Available {
-			ids = append(ids, id)
+			key = "active"
 		}
+		groups[key] = append(groups[key], id)
 	}
-	return ids
+	return groups
+}
+
+// Disabled and signed-out accounts are absent from the selector snapshot.
+// Unbound accounts can also be omitted when a route has explicit bindings.
+func accountStatusCounts(row accountapp.ProviderSummary, groups map[string][]uint64) map[string]int64 {
+	counts := map[string]int64{"disabled": row.Issues.Disabled, "reauthRequired": row.Issues.ReauthRequired}
+	if groups == nil {
+		counts["active"], counts["cooldown"] = row.Available, row.Recovery.Cooldown
+		counts["probing"], counts["waitingReset"] = row.Recovery.Probing, row.Recovery.WaitingReset
+		return counts
+	}
+	rest := row.Total - row.Issues.Disabled - row.Issues.ReauthRequired
+	for key, ids := range groups {
+		if key == "disabled" || key == "reauthRequired" {
+			continue
+		}
+		counts[key] = int64(len(ids))
+		rest -= counts[key]
+	}
+	if rest > 0 {
+		counts["outsidePool"] += rest
+	}
+	return counts
 }
 
 func (h *Handler) summary(c *gin.Context) {
@@ -550,13 +575,16 @@ func (h *Handler) summary(c *gin.Context) {
 			response.Error(c, http.StatusBadRequest, "invalidFilter", "不支持该模型的账号状态查询")
 			return
 		}
+		providers[string(accountdomain.ProviderWeb)]["statusCounts"] = accountStatusCounts(web, nil)
 		for _, p := range []accountdomain.Provider{accountdomain.ProviderBuild, accountdomain.ProviderConsole} {
 			states, err := h.availability(c.Request.Context(), p)
 			if err != nil {
 				response.Error(c, http.StatusInternalServerError, "accountSummaryFailed", "读取模型可用状态失败")
 				return
 			}
-			providers[string(p)]["modelAvailable"] = min(int64(len(availableIDs(states))), value.Providers[string(p)].Total)
+			counts := accountStatusCounts(value.Providers[string(p)], accountStatusGroups(states))
+			providers[string(p)]["modelAvailable"] = counts["active"]
+			providers[string(p)]["statusCounts"] = counts
 		}
 	}
 	response.Success(c, http.StatusOK, gin.H{

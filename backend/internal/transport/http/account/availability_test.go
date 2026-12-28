@@ -80,6 +80,7 @@ func TestAccountAvailabilityListAndSummary(t *testing.T) {
 		Providers map[string]struct {
 			Available      int
 			ModelAvailable *int
+			StatusCounts   map[string]int
 		}
 	}
 	get("/accounts/summary?availabilityModel=grok-4.7", 200, &summary)
@@ -88,6 +89,9 @@ func TestAccountAvailabilityListAndSummary(t *testing.T) {
 		console.ModelAvailable == nil || *console.ModelAvailable != 0 || web.ModelAvailable != nil || web.Available != 1 {
 		t.Fatalf("summary: %+v", summary)
 	}
+	if build.StatusCounts["active"] != 1 || build.StatusCounts["review"] != 1 || build.StatusCounts["continuationCooldown"] != 1 || console.StatusCounts["continuationCooldown"] != 1 || web.StatusCounts["active"] != 1 {
+		t.Fatalf("counts %+v", summary)
+	}
 	const b = "/accounts?provider=grok_build&availabilityModel=grok-4.7"
 	const c = "/accounts?provider=grok_console&availabilityModel=grok-4.7"
 	for _, test := range []struct {
@@ -95,6 +99,10 @@ func TestAccountAvailabilityListAndSummary(t *testing.T) {
 		total        int
 		name, reason string
 	}{
+		{b + "&status=active", 1, "usable", ""},
+		{b + "&status=review", 1, "due", "review"},
+		{b + "&status=continuationCooldown", 1, "future", "continuationCooldown"},
+		{b + "&status=modelCooldown", 0, "", ""},
 		{b + "&status=available&pageSize=1", 1, "usable", ""},
 		{b + "&status=unavailable&sortBy=name&sortOrder=asc&pageSize=1&page=2", 2, "future", "continuationCooldown"},
 		{b + "&status=unavailable&search=due", 1, "due", "review"},

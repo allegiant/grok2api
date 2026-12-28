@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -91,25 +92,15 @@ func (r *AccountRepository) List(ctx context.Context, input repository.AccountLi
 	}
 	statusSort := accountStatusSortExpression
 	status := input.Filter.Status
-	if ids := input.Filter.AvailableIDs; ids != nil && (status == "available" || status == "unavailable" || input.Page.Sort.Field == "status") {
-		// IDs come exclusively from the selector as uint64. Keep the same
-		// predicate for counting, filtering and ordering before pagination.
-		predicate := "1 = 0"
-		if len(ids) > 0 {
-			numbers := make([]string, len(ids))
-			for i, id := range ids {
-				numbers[i] = strconv.FormatUint(id, 10)
-			}
-			predicate = "provider_accounts.id IN (" + strings.Join(numbers, ",") + ")"
-		}
-		statusSort = "CASE WHEN " + predicate + " THEN 0 ELSE 1 END"
+	if ids := input.Filter.StatusIDs; ids != nil && (status != "" || input.Page.Sort.Field == "status") {
+		var code int
+		statusSort, code = modelStatusExpression(ids, status)
 		switch status {
-		case "available":
-			query = query.Where(predicate)
 		case "unavailable":
-			query = query.Where("NOT (" + predicate + ")")
+			query = query.Where("(" + statusSort + ") <> 0")
+		case "":
 		default:
-			query = applyAccountStatusFilter(query, status, input.Filter.Now)
+			query = query.Where("("+statusSort+") = ?", code)
 		}
 	} else {
 		query = applyAccountStatusFilter(query, status, input.Filter.Now)
@@ -362,7 +353,7 @@ func (r *AccountRepository) Summarize(ctx context.Context, now time.Time) ([]rep
 		COUNT(*) AS total,
 		SUM(CASE WHEN enabled = ? AND auth_status = ? AND NOT ` + accountRecoveryPredicate + ` AND NOT ` + providerQuotaExhaustedPredicate + ` AND (cooldown_until IS NULL OR cooldown_until <= ?) THEN 1 ELSE 0 END) AS available,
 		SUM(CASE WHEN enabled = ? AND auth_status = ? AND NOT ` + accountRecoveryPredicate + ` AND NOT ` + providerQuotaExhaustedPredicate + ` AND cooldown_until > ? THEN 1 ELSE 0 END) AS cooldown,
-		SUM(CASE WHEN enabled = ? AND auth_status = ? AND (EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'exhausted') OR ` + providerQuotaExhaustedPredicate + `) THEN 1 ELSE 0 END) AS waiting_reset,
+		SUM(CASE WHEN enabled = ? AND auth_status = ? AND NOT EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'probing') AND (` + accountRecoveryPredicate + ` OR ` + providerQuotaExhaustedPredicate + `) THEN 1 ELSE 0 END) AS waiting_reset,
 		SUM(CASE WHEN enabled = ? AND auth_status = ? AND EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'probing') THEN 1 ELSE 0 END) AS probing,
 		SUM(CASE WHEN enabled = ? THEN 1 ELSE 0 END) AS disabled,
 		SUM(CASE WHEN enabled = ? AND auth_status = ? THEN 1 ELSE 0 END) AS reauth_required`
@@ -2074,6 +2065,33 @@ func rejectAccountsWithMediaJobs(db *gorm.DB, ids []uint64) error {
 	return nil
 }
 
+// Filtering and ordering use the same classifier before pagination. Only
+// integer IDs from the selector and fixed numeric codes enter this expression.
+func modelStatusExpression(groups map[string][]uint64, filter string) (string, int) {
+	var expr strings.Builder
+	keys := repository.ModelAccountStatuses()
+	if filter == "available" {
+		filter = "active"
+	}
+	fmt.Fprintf(&expr, "CASE WHEN provider_accounts.enabled = FALSE THEN %d WHEN provider_accounts.auth_status <> 'active' THEN %d", slices.Index(keys, "disabled"), slices.Index(keys, "reauthRequired"))
+	for i, key := range keys {
+		ids := groups[key]
+		if len(ids) == 0 {
+			continue
+		}
+		expr.WriteString(" WHEN provider_accounts.id IN (")
+		for j, id := range ids {
+			if j > 0 {
+				expr.WriteByte(',')
+			}
+			expr.WriteString(strconv.FormatUint(id, 10))
+		}
+		fmt.Fprintf(&expr, ") THEN %d", i)
+	}
+	fmt.Fprintf(&expr, " ELSE %d END", slices.Index(keys, "outsidePool"))
+	return expr.String(), slices.Index(keys, filter)
+}
+
 func applyAccountStatusFilter(query *gorm.DB, status string, now time.Time) *gorm.DB {
 	switch status {
 	case "active", "available":
@@ -2085,9 +2103,9 @@ func applyAccountStatusFilter(query *gorm.DB, status string, now time.Time) *gor
 	case "reauthRequired":
 		return query.Where("enabled = ? AND auth_status = ?", true, account.AuthStatusReauthRequired)
 	case "cooldown":
-		return query.Where("enabled = ? AND auth_status = ? AND NOT "+accountRecoveryPredicate+" AND cooldown_until > ?", true, account.AuthStatusActive, now)
+		return query.Where("enabled = ? AND auth_status = ? AND NOT "+accountRecoveryPredicate+" AND NOT "+providerQuotaExhaustedPredicate+" AND cooldown_until > ?", true, account.AuthStatusActive, now)
 	case "waitingReset":
-		return query.Where("enabled = ? AND auth_status = ? AND (EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'exhausted') OR "+providerQuotaExhaustedPredicate+")", true, account.AuthStatusActive)
+		return query.Where("enabled = ? AND auth_status = ? AND NOT EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'probing') AND ("+accountRecoveryPredicate+" OR "+providerQuotaExhaustedPredicate+")", true, account.AuthStatusActive)
 	case "probing":
 		return query.Where("enabled = ? AND auth_status = ? AND EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'probing')", true, account.AuthStatusActive)
 	default:

@@ -68,6 +68,7 @@ function InspectionStatus({ revision }: { revision: string }) {
   const query = useQuery({
     queryKey: ["settings", "pool-inspection", revision],
     queryFn: getPoolInspectionStatus,
+    refetchInterval: 30_000,
   });
   const status = query.data;
   const showCounts = status?.enabled && status.updatedAt && !["disabled", "starting", "error"].includes(status.reason);
@@ -85,6 +86,23 @@ function InspectionStatus({ revision }: { revision: string }) {
       {query.isError && <p className="text-destructive">{t("settingsInspection.fetchFailed")}</p>}
       {status && (
         <>
+          {showCounts && status.testAvailable !== undefined && status.testUnavailable !== undefined && (
+            <div className="space-y-2 border-b pb-3">
+              <h4 className="font-medium">{t("settingsInspection.testResults")}</h4>
+              <dl className="grid grid-cols-2 gap-3">
+                <div className="rounded-md bg-emerald-500/10 px-3 py-2 text-emerald-700 dark:text-emerald-300">
+                  <dt>{t("settingsInspection.testAvailable")}</dt>
+                  <dd className="mt-1 text-lg font-medium tabular-nums">{status.testAvailable.toLocaleString(i18n.language)}</dd>
+                </div>
+                <div className="rounded-md bg-amber-500/10 px-3 py-2 text-amber-700 dark:text-amber-300">
+                  <dt>{t("settingsInspection.testUnavailable")}</dt>
+                  <dd className="mt-1 text-lg font-medium tabular-nums">{status.testUnavailable.toLocaleString(i18n.language)}</dd>
+                </div>
+              </dl>
+              <p className="leading-5 text-muted-foreground">{t("settingsInspection.testHelp")}</p>
+              {status.mode === "verify" && <p className="text-muted-foreground">{t("settingsInspection.verifyHelp")}</p>}
+            </div>
+          )}
           {status.enabled && (
             <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3">
               {showCounts && (
@@ -98,22 +116,6 @@ function InspectionStatus({ revision }: { revision: string }) {
               <Metric label={t("settingsInspection.running")} value={`${status.running} / ${status.concurrency}`} />
               <Metric label={t("settingsInspection.used")} value={`${status.used} / ${status.budget}`} />
             </dl>
-          )}
-          {showCounts && <p className="text-muted-foreground">{t("settingsInspection.breakdown", {
-            excellent: status.excellent, suspect: status.suspect, unknown: status.unknown,
-          })}</p>}
-          {showCounts && (status.fresh !== undefined || status.reviewing !== undefined) && (
-            <div className="space-y-2 border-t pt-3">
-              <h4 className="font-medium">{t("settingsInspection.healthPriority")}</h4>
-              <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3">
-                {status.fresh !== undefined && <Metric label={t("settingsInspection.fresh")} value={status.fresh} />}
-                {status.reviewing !== undefined && <Metric label={t("settingsInspection.reviewing")} value={status.reviewing} />}
-              </dl>
-              <p className="leading-5 text-muted-foreground">
-                {t(status.mode === "cooldown" ? "settingsInspection.priorityHelp" : "settingsInspection.verifyHelp")}
-                {" "}{t("settingsInspection.earlyCheckHelp")}
-              </p>
-            </div>
           )}
           {showRecovery && (
             <div className="space-y-2 border-t pt-3">

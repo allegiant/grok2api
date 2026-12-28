@@ -14,7 +14,7 @@ func TestPoolInspectionFreshness(t *testing.T) {
 	now := time.Now().UTC()
 	cfg := config.DefaultPoolInspectionConfig()
 	var records []account.PoolInspection
-	for i, age := range []time.Duration{6*time.Hour - time.Second, 6 * time.Hour, 24 * time.Hour, 11 * time.Hour, 12 * time.Hour, 48 * time.Hour, time.Hour} {
+	for i, age := range []time.Duration{2*time.Hour - time.Second, 2 * time.Hour, 24 * time.Hour, time.Hour, 2 * time.Hour, 48 * time.Hour, time.Hour} {
 		at := now.Add(-age)
 		r := account.PoolInspection{Provider: account.ProviderBuild, AccountID: uint64(i + 1), LastPass: at, LastProbe: at, Passes: 1}
 		if i >= 3 {
@@ -26,14 +26,14 @@ func TestPoolInspectionFreshness(t *testing.T) {
 	st := PoolInspectionStatus{}
 	due, ranks := inspectionPlan(cfg, now, records, records, nil, &st, false)
 	if len(due) != 2 || st.Healthy != 4 || st.Excellent != 2 || st.Fresh != 2 || st.Suspect != 1 ||
-		ranks[4] <= ranks[1] || ranks[1] <= ranks[2] || ranks[5] != ranks[2] || ranks[3] != 0 || ranks[6] != 0 {
+		ranks[4] != ranks[1] || ranks[1] <= ranks[2] || ranks[5] != ranks[2] || ranks[3] != 0 || ranks[6] != 0 {
 		t.Fatalf("unexpected plan %+v ranks %v", st, ranks)
 	}
 	ranks.withholdPending([]uint64{1, 2, 3, 7}, &st)
 	if st.Reviewing != 2 || st.Fresh != 1 || st.Healthy != 4 || ranks[1] != 0 || ranks[2] != 0 || ranks[7] != -1 {
 		t.Fatalf("pending: %+v ranks %v", st, ranks)
 	}
-	cfg.HealthyHours = 8
+	cfg.HealthyHours = 4
 	st = PoolInspectionStatus{}
 	_, ranks = inspectionPlan(cfg, now, records, records, nil, &st, false)
 	if ranks[1] != inspectionValid || st.Fresh != 1 || st.Reviewing != 0 {
@@ -123,18 +123,18 @@ func TestConsoleReserveAfterConcurrentExhaustion(t *testing.T) {
 	cfg := config.DefaultPoolInspectionConfig()
 	cfg.Enabled = true
 	var cs []account.PoolInspection
-	add := func(p account.Provider, passes int, age time.Duration, signal account.InspectionSignal) {
+	add := func(p account.Provider, passes int, age time.Duration) {
 		at := now.Add(-age)
-		cs = append(cs, account.PoolInspection{Provider: p, AccountID: uint64(len(cs) + 1), Passes: passes, LastProbe: at, LastPass: at, Signal: signal})
+		cs = append(cs, account.PoolInspection{Provider: p, AccountID: uint64(len(cs) + 1), Passes: passes, LastProbe: at, LastPass: at})
 	}
 	for range 3 {
-		add(account.ProviderBuild, 2, time.Minute, "")
+		add(account.ProviderBuild, 2, time.Minute)
 	}
-	add(account.ProviderConsole, 1, time.Minute, "")
-	add(account.ProviderConsole, 2, time.Minute, "")
-	add(account.ProviderConsole, 4, 19*time.Hour, "")
-	add(account.ProviderConsole, 3, 18*time.Hour, "")
-	add(account.ProviderConsole, 7, 20*time.Hour, account.InspectionLow)
+	add(account.ProviderConsole, 1, time.Minute)
+	add(account.ProviderConsole, 2, time.Minute)
+	add(account.ProviderConsole, 4, 19*time.Hour)
+	add(account.ProviderConsole, 3, 18*time.Hour)
+	add(account.ProviderConsole, 7, 20*time.Hour)
 	cs = append(cs, account.PoolInspection{AccountID: 9, Provider: account.ProviderBuild})
 	check := func(mode string, restart bool, used int, skip map[uint64]time.Time, want uint64) {
 		t.Helper()
@@ -144,9 +144,9 @@ func TestConsoleReserveAfterConcurrentExhaustion(t *testing.T) {
 			t.Fatalf("mode=%s restart=%v used=%d want=%d due=%v ranks=%v", mode, restart, used, want, due, ranks)
 		}
 	}
-	check("cooldown", true, 1, nil, 6)
-	check("cooldown", true, 1, map[uint64]time.Time{6: now.Add(time.Minute)}, 7)
-	check("cooldown", false, inspectionSampleStride, nil, 6)
+	check("cooldown", true, 1, nil, 8)
+	check("cooldown", true, 1, map[uint64]time.Time{8: now.Add(time.Minute)}, 6)
+	check("cooldown", false, inspectionSampleStride, nil, 8)
 	check("cooldown", false, 1, nil, 9)
 	check("verify", true, 1, nil, 9)
 	cs[5].LastPass, cs[5].LastProbe = now, now

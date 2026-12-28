@@ -14,16 +14,16 @@ const inspectedModel = "grok-4.7"
 
 // 时间戳用 Unix 纳秒，避免 PostgreSQL 时间精度截断后租约标识不再相等。
 type poolInspectionModel struct {
-	AccountID  uint64                   `gorm:"primaryKey;autoIncrement:false"`
-	Provider   string                   `gorm:"size:32;not null"`
-	LastProbe  int64                    `gorm:"not null"`
-	LastPass   int64                    `gorm:"not null"`
-	Passes     int                      `gorm:"not null"`
-	Failures   int                      `gorm:"not null"`
-	Signal     account.InspectionSignal `gorm:"size:20;not null;default:''"`
-	LeaseUntil int64                    `gorm:"not null;index:idx_pool_inspections_lease"`
-	LeaseStart int64                    `gorm:"not null"`
-	Account    *accountModel            `gorm:"foreignKey:AccountID;references:ID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE"`
+	AccountID  uint64        `gorm:"primaryKey;autoIncrement:false"`
+	Provider   string        `gorm:"size:32;not null"`
+	LastProbe  int64         `gorm:"not null"`
+	LastPass   int64         `gorm:"not null"`
+	Passes     int           `gorm:"not null"`
+	Failures   int           `gorm:"not null"`
+	Signal     string        `gorm:"size:20;not null;default:''"`
+	LeaseUntil int64         `gorm:"not null;index:idx_pool_inspections_lease"`
+	LeaseStart int64         `gorm:"not null"`
+	Account    *accountModel `gorm:"foreignKey:AccountID;references:ID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE"`
 }
 
 func (poolInspectionModel) TableName() string { return "account_pool_inspections" }
@@ -60,6 +60,14 @@ func (r *AccountRepository) ConsolePoolInspectionIDs(ctx context.Context) ([]uin
 	return ids, err
 }
 
+// Business-triggered checks can enter recovery without an active inspection row.
+// Read just their IDs so they can be counted once, including future reviews.
+func (r *AccountRepository) PoolRecoveryIDs(ctx context.Context) ([]uint64, error) {
+	var ids []uint64
+	err := r.db.db.WithContext(ctx).Model(&continuationRecoveryModel{}).Where("upstream_model = ?", inspectedModel).Pluck("account_id", &ids).Error
+	return ids, err
+}
+
 func (r *AccountRepository) PoolInspections(ctx context.Context, now time.Time) ([]account.PoolInspection, int, time.Time, error) {
 	db := r.db.db.WithContext(ctx)
 	var budget poolInspectionBudgetModel
@@ -78,7 +86,7 @@ func (r *AccountRepository) PoolInspections(ctx context.Context, now time.Time) 
 		items = append(items, account.PoolInspection{
 			AccountID: row.AccountID, Provider: account.Provider(row.Provider),
 			LastProbe: inspectionTime(row.LastProbe), LastPass: inspectionTime(row.LastPass),
-			Passes: row.Passes, Failures: row.Failures, Signal: row.Signal, LeaseUntil: inspectionTime(row.LeaseUntil),
+			Passes: row.Passes, Failures: row.Failures, LeaseUntil: inspectionTime(row.LeaseUntil),
 		})
 	}
 	return items, budget.Used, inspectionTime(budget.PauseUntil), nil
@@ -202,7 +210,7 @@ func (r *AccountRepository) FinishPoolInspection(ctx context.Context, item accou
 			}
 		} else {
 			row.LastProbe, row.LastPass = inspectionNanos(item.LastProbe), inspectionNanos(item.LastPass)
-			row.Passes, row.Failures, row.Signal = item.Passes, item.Failures, item.Signal
+			row.Passes, row.Failures, row.Signal = item.Passes, item.Failures, item.Verdict()
 		}
 		row.LeaseUntil, row.LeaseStart = 0, 0
 		if err := tx.Save(&row).Error; err != nil {
@@ -217,7 +225,7 @@ func (r *AccountRepository) FinishPoolInspection(ctx context.Context, item accou
 
 // RecordPoolInspectionPass 复用后台复核通过的结果。更早发出的巡检不能再覆盖
 // 本次成功，也不退还其预扣次数。主动巡检的每日预算及全局暂停保持不变。
-func (r *AccountRepository) RecordPoolInspectionPass(ctx context.Context, id uint64, provider account.Provider, now time.Time, measured account.InspectionSignal) error {
+func (r *AccountRepository) RecordPoolInspectionPass(ctx context.Context, id uint64, provider account.Provider, now time.Time) error {
 	if id == 0 || (provider != account.ProviderBuild && provider != account.ProviderConsole) || now.IsZero() {
 		return repository.ErrConflict
 	}
@@ -230,7 +238,7 @@ func (r *AccountRepository) RecordPoolInspectionPass(ctx context.Context, id uin
 		if row.LastProbe >= at || row.LeaseStart > at {
 			return nil
 		}
-		row.Signal = row.Signal.Next(measured, now.Sub(inspectionTime(row.LastPass)))
+		row.Signal = account.InspectionAvailable
 		row.LastProbe, row.LastPass = at, at
 		row.Passes++
 		row.Failures, row.LeaseUntil, row.LeaseStart = 0, 0, 0

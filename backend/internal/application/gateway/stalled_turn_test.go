@@ -19,7 +19,7 @@ func TestSameTurnRetryAfterStall(t *testing.T) {
 	s.ConfigureContinuationCheck("cooldown")
 	now := time.Now()
 	one, two := f.credentials[0].ID, f.credentials[1].ID
-	s.pool = &poolInspector{status: PoolInspectionStatus{Mode: "cooldown", Enabled: true, Fresh: 2, UpdatedAt: &now}, ranks: inspectionRanks{one: inspectionConfirmed, two: inspectionFreshExcellent}}
+	s.pool = &poolInspector{status: PoolInspectionStatus{Mode: "cooldown", Enabled: true, Fresh: 2, UpdatedAt: &now}, ranks: inspectionRanks{one: inspectionFresh, two: inspectionFresh}}
 	in := Input{ClientKey: f.key, PublicModel: thinkingRecoveryModel, RequestID: "same-turn", PromptCacheSeed: "session-1", Streaming: true, Body: []byte(`{"model":"grok-4.7","store":false,"input":"a long task","stream":true,"tools":[{"type":"function","name":"read_file"}]}`)}
 	for _, code := range []string{neterror.ReasoningStallCode, "", ""} {
 		r, err := s.CreateResponse(t.Context(), in)
@@ -77,9 +77,9 @@ func TestStallRetryConsole(t *testing.T) {
 	alternatives := true
 	run := func(body, code string, want uint64) {
 		t.Helper()
-		s.pool.ranks = inspectionRanks{ids[0]: inspectionConfirmed, ids[1]: inspectionFreshExcellent, ids[2]: inspectionFresh}
+		s.pool.ranks = inspectionRanks{ids[0]: inspectionFresh, ids[1]: inspectionValid, ids[2]: inspectionValid}
 		if !alternatives {
-			s.pool.ranks = inspectionRanks{ids[0]: inspectionConfirmed, ids[1]: -1}
+			s.pool.ranks = inspectionRanks{ids[0]: inspectionFresh, ids[1]: -1}
 		}
 		r, err := s.CreateResponse(ctx, Input{ClientKey: f.key, PublicModel: thinkingRecoveryModel, RequestID: "shared-id", PromptCacheSeed: "session-1", Streaming: true, Body: []byte(body)})
 		if err != nil {
@@ -113,12 +113,12 @@ func TestStalledConsoleClientRetryRoute(t *testing.T) {
 		toBuild            bool
 	}{
 		{"verified Build", "grok-4.7", plain, inspectionFresh, true},
-		{"busy Build", "grok-4.7", plain, inspectionConfirmed, false},
+		{"busy Build", "grok-4.7", plain, inspectionFresh, false},
 		{"stale Build", "grok-4.7", plain, inspectionValid, false},
-		{"explicit Console", "Console/grok-4.7", plain, inspectionConfirmed, false},
-		{"tool history", "grok-4.7", `[{"type":"function_call_output","call_id":"c","output":"done"}]`, inspectionConfirmed, false},
-		{"reasoning history", "grok-4.7", `[{"type":"reasoning","encrypted_content":"opaque"},{"role":"user","content":"work"}]`, inspectionConfirmed, false},
-		{"file reference", "grok-4.7", `[{"role":"user","content":[{"type":"input_file","file_id":"f"}]}]`, inspectionConfirmed, false},
+		{"explicit Console", "Console/grok-4.7", plain, inspectionFresh, false},
+		{"tool history", "grok-4.7", `[{"type":"function_call_output","call_id":"c","output":"done"}]`, inspectionFresh, false},
+		{"reasoning history", "grok-4.7", `[{"type":"reasoning","encrypted_content":"opaque"},{"role":"user","content":"work"}]`, inspectionFresh, false},
+		{"file reference", "grok-4.7", `[{"role":"user","content":[{"type":"input_file","file_id":"f"}]}]`, inspectionFresh, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, ids := newStallRetryFixture(t)
@@ -135,7 +135,7 @@ func TestStalledConsoleClientRetryRoute(t *testing.T) {
 			in := Input{ClientKey: f.key, PublicModel: tc.model, RequestID: "same-turn", PromptCacheSeed: "session-1", Streaming: true, Body: []byte(body)}
 			// Simulate successful account-level reviews between client retries.
 			for i, code := range []string{neterror.ReasoningStallCode, "", ""} {
-				s.pool.ranks = inspectionRanks{ids[0]: inspectionConfirmed, ids[1]: inspectionFreshExcellent, b: tc.buildRank}
+				s.pool.ranks = inspectionRanks{ids[0]: inspectionFresh, ids[1]: inspectionFresh, b: tc.buildRank}
 				r, err := s.CreateResponse(t.Context(), in)
 				if err != nil {
 					t.Fatal(err)

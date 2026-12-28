@@ -168,7 +168,7 @@ func TestPoolInspectionRestartWithNoFreshPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.adapter.responses[c.ID] = []scriptedBuildResponse{wrong}
-	if err := f.accounts.RecordPoolInspectionPass(ctx, c.ID, c.Provider, now.Add(-18*time.Hour), ""); err != nil {
+	if err := f.accounts.RecordPoolInspectionPass(ctx, c.ID, c.Provider, now.Add(-18*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := f.accounts.StartContinuationRecovery(ctx, account.ContinuationRecovery{
@@ -182,7 +182,7 @@ func TestPoolInspectionRestartWithNoFreshPass(t *testing.T) {
 	s.inspectPool(ctx, now)
 	s.pool.workers.Wait()
 	st := s.PoolInspectionStatus()
-	if a := f.adapter.Attempts(); len(a) != 1 || a[0] != c.ID || st.Concurrency != 1 || st.Used != 1 || st.Fresh != 0 {
+	if a := f.adapter.Attempts(); len(a) != 1 || a[0] != c.ID || st.Concurrency != 1 || st.Used != 1 || st.Fresh != 0 || st.TestUnavailable != 1 || st.TestAvailable != 1 {
 		t.Fatalf("unexpected restart: %+v attempts=%v", st, a)
 	}
 	short, _ := inventoryProbeWithRows(42, 48)

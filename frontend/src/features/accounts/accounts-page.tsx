@@ -1171,21 +1171,25 @@ export function AccountsPage() {
 
   const summary = summaryQuery.data;
   const pools = [
-    { id: "grok_build", name: "Build", label: t("accounts.buildAccountCount"), icon: <SquareTerminal />, tone: "text-quota-product-1" },
-    { id: "grok_web", name: "Web", label: t("accounts.webAccountCount"), icon: <Compass />, tone: "text-quota-product-2" },
-    { id: "grok_console", name: "Console", label: t("accounts.consoleAccountCount"), icon: <Webhook />, tone: "text-quota-product-4" },
+    { id: "grok_build", label: t("accounts.buildAccountCount"), icon: <SquareTerminal />, tone: "text-quota-product-1" },
+    { id: "grok_web", label: t("accounts.webAccountCount"), icon: <Compass />, tone: "text-quota-product-2" },
+    { id: "grok_console", label: t("accounts.consoleAccountCount"), icon: <Webhook />, tone: "text-quota-product-4" },
   ] as const;
   const counts = pools.map((pool) => {
     const stats = summary?.providers[pool.id];
-    const total = stats?.total ?? 0;
-    const available = pool.id === "grok_web" ? stats?.available : stats?.modelAvailable;
-    return { ...pool, total, available, unavailable: available === undefined ? undefined : total - available };
+    const statuses = Object.entries(stats?.statusCounts ?? {})
+      .filter(([, count]) => count > 0)
+      .sort(([a, x], [b, y]) => a === b ? 0 : a === "active" ? -1 : b === "active" ? 1 : y - x);
+    return { ...pool, total: stats?.total, statuses };
   });
-  const unavailableTotal = counts.every((pool) => pool.unavailable !== undefined)
-    ? counts.reduce((sum, pool) => sum + (pool.unavailable ?? 0), 0)
-    : undefined;
+  const statusOptions = (counts.find((pool) => pool.id === provider)?.statuses ?? [])
+    .map(([value]) => ({ value, label: t(`accounts.blockReason.${value}`) }));
+  // A cooldown can expire during auto-refresh. Keep its selected filter removable.
+  if (statusFilter && !statusOptions.some(({ value }) => value === statusFilter)) {
+    statusOptions.push({ value: statusFilter, label: t(`accounts.blockReason.${statusFilter}`) });
+  }
   const countLabel = (count?: number) => summaryQuery.isError || count === undefined ? "—" : formatNumber(count, i18n.language, 0);
-  function showPoolStatus(id: AccountProvider, status: "available" | "unavailable") {
+  function showPoolStatus(id: AccountProvider, status: string) {
     changeProvider(id);
     setSearch("");
     setEgressFilter("");
@@ -1273,7 +1277,7 @@ export function AccountsPage() {
         <h1 className="text-xl font-medium">{t("accounts.title")}</h1>
         <p className="text-xs text-muted-foreground">{t("accounts.availabilityScope", { model: accountAvailabilityModel })}</p>
       </header>
-      <section className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+      <section className="grid gap-2 lg:grid-cols-3">
         {counts.map((pool) => (
           <AccountMetricPanel
             key={pool.id}
@@ -1282,22 +1286,14 @@ export function AccountsPage() {
             loading={summaryQuery.isPending}
             label={pool.label}
             value={countLabel(pool.total)}
-            detailItems={[
-              { label: t("accounts.available"), value: countLabel(pool.available), tone: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", onClick: () => showPoolStatus(pool.id, "available") },
-              { label: t("accounts.unavailable"), value: countLabel(pool.unavailable), tone: "bg-amber-500/10 text-amber-700 dark:text-amber-300", onClick: () => showPoolStatus(pool.id, "unavailable") },
-            ]}
+            detailItems={pool.statuses.map(([key, count]) => ({
+              label: t(`accounts.blockReason.${key}`),
+              value: countLabel(count),
+              tone: accountStatusTone(key),
+              onClick: () => showPoolStatus(pool.id, key),
+            }))}
           />
         ))}
-        <AccountMetricPanel
-          tone={unavailableTotal ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}
-          icon={<TriangleAlert />}
-          loading={summaryQuery.isPending}
-          label={t("accounts.unavailableCount")}
-          value={countLabel(unavailableTotal)}
-          detailItems={counts.map((pool) => ({
-            label: pool.name, value: countLabel(pool.unavailable), onClick: () => showPoolStatus(pool.id, "unavailable"),
-          }))}
-        />
       </section>
       <div className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1366,15 +1362,10 @@ export function AccountsPage() {
                   { value: "paid", label: t("accountType.paid") },
                   { value: "unknown", label: t("accountType.pending") },
                 ] }]),
-                { id: "status", label: t("accounts.status"), value: statusFilter, onChange: (value) => { setStatusFilter(value); setPage(1); }, options: [
-                  { value: "available", label: t("accounts.available") },
-                  { value: "unavailable", label: t("accounts.unavailable") },
-                  { value: "disabled", label: t("accounts.statusDisabled") },
-                  { value: "reauthRequired", label: t("accounts.statusReauthRequired") },
-                  { value: "cooldown", label: t("accounts.statusCooldown") },
-                  { value: "waitingReset", label: t("accounts.waitingReset") },
-                  { value: "probing", label: t("accounts.probing") },
-                ] },
+                ...(statusOptions.length ? [{
+                  id: "status", label: t("accounts.status"), value: statusFilter,
+                  onChange: (value: string) => { setStatusFilter(value); setPage(1); }, options: statusOptions,
+                }] : []),
                 { id: "egress", label: t("accounts.egressFilter"), value: egressFilter, selectedLabel: egressFilterSelectedLabel || undefined, onChange: (value) => {
                   setEgressFilter(value);
                   setEgressFilterSelectedLabel(value.includes(":")
@@ -2354,22 +2345,34 @@ function AccountTypeText({ label, title, variant }: { label: string; title?: str
   return <span title={title ?? label} className={cn("max-w-32 truncate text-xs font-medium", variant === "free" ? "text-emerald-700 dark:text-emerald-300" : "text-primary")}>{label}</span>;
 }
 
+function accountStatusTone(status: string) {
+  switch (status) {
+    case "active": return "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+    case "probing":
+    case "review": return "bg-sky-500/10 text-sky-700 dark:text-sky-300";
+    case "reauthRequired":
+    case "risk": return "bg-red-500/10 text-red-700 dark:text-red-300";
+    case "disabled":
+    case "outsidePool":
+    case "unsupported": return "bg-muted text-muted-foreground";
+    default: return "bg-amber-500/10 text-amber-700 dark:text-amber-300";
+  }
+}
+
 function AccountStatus({ account }: { account: AccountDTO }) {
   const { t, i18n } = useTranslation();
   const state = account.availability;
   if (!state) return <span className="text-muted-foreground">—</span>;
-  if (state.available) {
-    return <Badge variant="secondary" className="bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">{t("accounts.available")}</Badge>;
-  }
-  const reason = state.reason || "outsidePool";
+  const reason = state.available ? "active" : state.reason || "outsidePool";
   const time = state.until && formatCompactDateTime(state.until, i18n.language).slice(5, 16);
   const status = (
     <span className="inline-flex max-w-full flex-col items-center gap-0.5 whitespace-normal">
-      <span className="inline-flex flex-wrap items-center justify-center gap-1">
-        <Badge variant="secondary" className="bg-amber-500/10 text-amber-700 dark:text-amber-300">{t("accounts.unavailable")}</Badge>
-        <span className="text-[11px] leading-4 text-muted-foreground">{t(`accounts.blockReason.${reason}`, { defaultValue: t("accounts.blockReason.outsidePool") })}</span>
-      </span>
-      {time && <time dateTime={state.until} className="text-[11px] leading-4 tabular-nums text-muted-foreground">{time}</time>}
+      <Badge variant="secondary" className={accountStatusTone(reason)}>
+        {t(`accounts.blockReason.${reason}`, { defaultValue: t("accounts.blockReason.outsidePool") })}
+      </Badge>
+      {time && <time dateTime={state.until} className="text-[11px] leading-4 tabular-nums text-muted-foreground">
+        {reason === "continuationCooldown" ? t("accounts.reviewAt", { time }) : time}
+      </time>}
     </span>
   );
   if (reason === "reauthRequired") {

@@ -15,7 +15,8 @@ type poolInspectionStore interface {
 	PoolInspections(context.Context, time.Time) ([]account.PoolInspection, int, time.Time, error)
 	ClaimPoolInspection(context.Context, account.PoolInspection, time.Time, time.Time, int, int) (bool, error)
 	FinishPoolInspection(context.Context, account.PoolInspection, time.Time) (bool, error)
-	RecordPoolInspectionPass(context.Context, uint64, account.Provider, time.Time, account.InspectionSignal) error
+	RecordPoolInspectionPass(context.Context, uint64, account.Provider, time.Time) error
+	PoolRecoveryIDs(context.Context) ([]uint64, error)
 	PendingContinuationRecoveries(context.Context, string, time.Time) (int, error)
 	ClaimPoolContinuationRecovery(context.Context, string, time.Time, time.Time, int) (account.ContinuationRecovery, bool, error)
 	PausePoolInspections(context.Context, time.Time) error
@@ -153,7 +154,7 @@ func (p *poolInspector) deferRoutine(id uint64, now time.Time) {
 	}
 }
 
-func (p *poolInspector) recordPass(ctx context.Context, t continuationTarget, usage Usage) {
+func (p *poolInspector) recordPass(ctx context.Context, t continuationTarget) {
 	if p == nil || p.store == nil {
 		return
 	}
@@ -163,7 +164,7 @@ func (p *poolInspector) recordPass(ctx context.Context, t continuationTarget, us
 	if enabled {
 		ctx, cancel := context.WithTimeout(ctx, finalizationTimeout)
 		defer cancel()
-		if err := p.store.RecordPoolInspectionPass(ctx, t.id, t.provider, time.Now().UTC(), inventorySignal(t.provider, true, usage.InputTokens)); err != nil {
+		if err := p.store.RecordPoolInspectionPass(ctx, t.id, t.provider, time.Now().UTC()); err != nil {
 			p.fail()
 		}
 	}
@@ -253,8 +254,8 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	m.mu.Unlock()
 	p.mu.Lock()
 	for _, r := range records {
-		// Live calls cannot confirm a metering change on the fixed probe.
-		if r.Failures > 0 || r.Signal != "" {
+		// Live traffic cannot supersede a known test result.
+		if r.Verdict() != "" {
 			delete(p.recent, r.AccountID)
 		}
 	}
@@ -278,7 +279,14 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	}
 	p.mu.Unlock()
 	st := PoolInspectionStatus{Mode: prev.Mode, Enabled: true, Budget: c.DailyBudget, Used: used, Reason: "ready"}
+	var held []uint64
 	if m.cooldown {
+		held, err = p.store.PoolRecoveryIDs(scanCtx)
+		if err != nil {
+			s.logger.Warn("pool_inspection_recoveries_failed", "error", err)
+			p.fail()
+			return interval
+		}
 		pending, err := p.store.PendingContinuationRecoveries(scanCtx, thinkingRecoveryModel, now)
 		if err != nil {
 			s.logger.Warn("pool_inspection_recovery_count_failed", "error", err)
@@ -287,6 +295,7 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 		}
 		st.RecoveryDue = &pending
 	}
+	st.countTestResults(c, now, records, held)
 	resuming := !pause.IsZero() && !pause.After(now) && now.Before(pause.Add(account.InspectionResumeWindow))
 	due, ranks := inspectionPlan(c, now, cs, records, skip, &st, resuming)
 	ranks.withholdPending(pendingReviews, &st)

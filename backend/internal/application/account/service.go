@@ -310,15 +310,14 @@ type BuildConversionResult struct {
 }
 
 type ListFilter struct {
-	// Nil uses the general account state. An empty non-nil list means
-	// no account is currently eligible for this model.
-	AvailableIDs []uint64
-	Provider     string
-	QuotaType    string
-	Status       string
-	Egress       string
-	Renewal      string
-	Risk         string
+	// Set only when requesting model-specific statuses.
+	StatusIDs map[string][]uint64
+	Provider  string
+	QuotaType string
+	Status    string
+	Egress    string
+	Renewal   string
+	Risk      string
 	// Agreement applies only to grok_web accounts.
 	Agreement string
 	// Association values are provider-specific: Web supports build, console, and combined filters;
@@ -339,6 +338,8 @@ type Summary struct {
 }
 
 type ProviderSummary struct {
+	Recovery  RecoverySummary
+	Issues    IssueSummary
 	Total     int64
 	Available int64
 }
@@ -372,7 +373,11 @@ func (s *Service) Summary(ctx context.Context) (Summary, error) {
 		result.Recovery.Probing += row.Probing
 		result.Issues.Disabled += row.Disabled
 		result.Issues.ReauthRequired += row.ReauthRequired
-		result.Providers[row.Provider] = ProviderSummary{Total: row.Total, Available: row.Available}
+		result.Providers[row.Provider] = ProviderSummary{
+			Total: row.Total, Available: row.Available,
+			Recovery: RecoverySummary{Cooldown: row.Cooldown, WaitingReset: row.WaitingReset, Probing: row.Probing},
+			Issues:   IssueSummary{Disabled: row.Disabled, ReauthRequired: row.ReauthRequired},
+		}
 	}
 	result.Recovering = result.Recovery.Cooldown + result.Recovery.WaitingReset + result.Recovery.Probing
 	result.Attention = result.Issues.Disabled + result.Issues.ReauthRequired
@@ -561,7 +566,8 @@ func (s *Service) List(ctx context.Context, page, pageSize int, search string, f
 	egressMode, egressNodeID, egressSourceID, egressValid := parseEgressFilter(filter.Egress)
 	if (filter.Provider != "" && !accountdomain.Provider(filter.Provider).IsValid()) ||
 		!oneOf(filter.QuotaType, "", "free", "paid", "unknown", "auto", "basic", "super", "heavy") ||
-		!oneOf(filter.Status, "", "active", "available", "unavailable", "disabled", "reauthRequired", "cooldown", "waitingReset", "probing") ||
+		(!oneOf(filter.Status, "", "active", "available", "unavailable", "disabled", "reauthRequired", "cooldown", "waitingReset", "probing") &&
+			(filter.StatusIDs == nil || !oneOf(filter.Status, repository.ModelAccountStatuses()...))) ||
 		!egressValid ||
 		!oneOf(filter.Renewal, "", "refreshable", "unrefreshable") ||
 		!oneOf(filter.Risk, "", "flagged", "normal") ||
@@ -578,8 +584,8 @@ func (s *Service) List(ctx context.Context, page, pageSize int, search string, f
 		refreshable = &value
 	}
 	repositoryFilter := repository.AccountListFilter{
-		AvailableIDs: filter.AvailableIDs,
-		Provider:     filter.Provider, QuotaType: filter.QuotaType, Status: filter.Status, Egress: egressMode,
+		StatusIDs: filter.StatusIDs,
+		Provider:  filter.Provider, QuotaType: filter.QuotaType, Status: filter.Status, Egress: egressMode,
 		EgressNodeID: egressNodeID, EgressSourceID: egressSourceID,
 		Refreshable: refreshable, Agreement: filter.Agreement, Association: filter.Association, Now: s.now(),
 	}

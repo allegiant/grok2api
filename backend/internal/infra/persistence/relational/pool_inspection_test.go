@@ -66,7 +66,6 @@ func TestPoolInspectionRestartAndFencing(t *testing.T) {
 	finish(old, time.Time{}, false)
 	second := claim(console, old.LeaseUntil, true)
 	current.LastProbe, current.LastPass, current.Passes = old.LeaseUntil, old.LeaseUntil, 2
-	current.Signal = account.InspectionRepeatedHigh
 	pause := now.Add(time.Hour)
 	finish(current, pause, true)
 	finish(current, time.Time{}, false)
@@ -223,7 +222,7 @@ func TestPoolInspectionBackgroundPass(t *testing.T) {
 	console := newInspectionItem(t, r, account.ProviderConsole)
 	record := func(item account.PoolInspection, at time.Time) {
 		t.Helper()
-		if err := r.RecordPoolInspectionPass(ctx, item.AccountID, item.Provider, at, ""); err != nil {
+		if err := r.RecordPoolInspectionPass(ctx, item.AccountID, item.Provider, at); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -282,7 +281,7 @@ func TestPoolInspectionRecoveryRestartsPassStreak(t *testing.T) {
 			now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 			record := func(at time.Time) {
 				t.Helper()
-				if err := r.RecordPoolInspectionPass(ctx, item.AccountID, provider, at, account.InspectionHigh); err != nil {
+				if err := r.RecordPoolInspectionPass(ctx, item.AccountID, provider, at); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -291,7 +290,7 @@ func TestPoolInspectionRecoveryRestartsPassStreak(t *testing.T) {
 				rows, n, until, err := r.PoolInspections(ctx, now)
 				if err != nil || n != used || len(rows) != 1 || rows[0].Passes != passes ||
 					!until.Equal(pause) || rows[0].LeaseUntil.IsZero() == leased ||
-					passes == 0 && rows[0].Signal != "" || passes == 1 && rows[0].Signal != account.InspectionHigh {
+					passes == 0 && rows[0].Verdict() != "" || passes == 1 && rows[0].Verdict() != account.InspectionAvailable {
 					t.Fatalf("rows=%+v used=%d pause=%s err=%v", rows, n, until, err)
 				}
 			}
@@ -357,7 +356,7 @@ func TestPoolInspectionSignalUpgrade(t *testing.T) {
 	r := openInspectionRepository(t, path)
 	item := newInspectionItem(t, r, account.ProviderConsole)
 	now := time.Now().UTC()
-	if err := r.RecordPoolInspectionPass(ctx, item.AccountID, item.Provider, now, ""); err != nil {
+	if err := r.RecordPoolInspectionPass(ctx, item.AccountID, item.Provider, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.db.db.Exec("ALTER TABLE account_pool_inspections DROP COLUMN signal").Error; err != nil {
@@ -367,22 +366,26 @@ func TestPoolInspectionSignalUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	r = openInspectionRepository(t, path)
-	check := func(n int, want account.InspectionSignal) {
+	check := func(n int, want string) {
 		t.Helper()
 		rows, used, _, err := r.PoolInspections(ctx, now)
-		if err != nil || used != 0 || len(rows) != 1 || rows[0].Passes != n || rows[0].Signal != want {
+		if err != nil || used != 0 || len(rows) != 1 || rows[0].Passes != n || rows[0].Verdict() != want {
 			t.Fatalf("passes=%d signal=%q rows=%v used=%d err=%v", n, want, rows, used, err)
 		}
 	}
-	check(1, "")
-	for i, want := range []account.InspectionSignal{account.InspectionHigh, account.InspectionRepeatedHigh, account.InspectionDrop, account.InspectionLow} {
-		measured := account.InspectionHigh
-		if i >= 2 {
-			measured = account.InspectionLow
-		}
-		if err := r.RecordPoolInspectionPass(ctx, item.AccountID, item.Provider, now.Add(time.Duration(i+1)*time.Minute), measured); err != nil {
+	check(1, account.InspectionAvailable)
+	for i, legacy := range []string{"high", "repeated_high", "drop", "low"} {
+		if err := r.db.db.Exec("UPDATE account_pool_inspections SET signal = ? WHERE account_id = ?", legacy, item.AccountID).Error; err != nil {
 			t.Fatal(err)
 		}
-		check(i+2, want)
+		check(i+1, account.InspectionAvailable)
+		if err := r.RecordPoolInspectionPass(ctx, item.AccountID, item.Provider, now.Add(time.Duration(i+1)*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		check(i+2, account.InspectionAvailable)
+		var row poolInspectionModel
+		if err := r.db.db.First(&row, item.AccountID).Error; err != nil || row.Signal != account.InspectionAvailable {
+			t.Fatalf("persisted verdict %q: %v", row.Signal, err)
+		}
 	}
 }

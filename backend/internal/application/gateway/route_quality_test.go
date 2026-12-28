@@ -44,7 +44,7 @@ func TestConversationQualityRouting(t *testing.T) {
 	now := time.Now().UTC()
 	s.pool.status.UpdatedAt = &now
 	b1, b2 := f.credentials[0].ID, f.credentials[1].ID
-	s.pool.ranks = inspectionRanks{b1: inspectionValid, b2: inspectionFreshExcellent, c.ID: inspectionFreshExcellent}
+	s.pool.ranks = inspectionRanks{b1: inspectionValid, b2: inspectionFresh, c.ID: inspectionFresh}
 	const plain = `{"model":"grok-4.7","input":"hello"}`
 	const followup = `{"model":"grok-4.7","input":[{"type":"function_call_output","call_id":"c","output":"done"}]}`
 	run := func(key, model, body string, want uint64) {
@@ -64,16 +64,16 @@ func TestConversationQualityRouting(t *testing.T) {
 	}
 	run("tie", "grok-4.7", plain, c.ID)
 	run("followup", "grok-4.7", followup, c.ID)
-	s.pool.ranks = inspectionRanks{b1: inspectionValid, b2: inspectionFreshExcellent, c.ID: inspectionFresh}
+	s.pool.ranks = inspectionRanks{b1: inspectionValid, b2: inspectionFresh, c.ID: inspectionFresh}
 	run("tie", "grok-4.7", followup, c.ID)
 	run("new-console", "grok-4.7", plain, c.ID)
-	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionConfirmed, c.ID: inspectionFresh}
-	run("confirmed-vs-console", "grok-4.7", plain, c.ID)
+	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionFresh, c.ID: inspectionFresh}
+	run("equal-pass-console", "grok-4.7", plain, c.ID)
 	// Explicit Build uses the configured account priority before quality.
 	run("client-tool", "Build/grok-4.7", `{"input":"call lookup","tools":[{"type":"function","name":"lookup"}]}`, b1)
-	s.pool.ranks = inspectionRanks{b1: inspectionValid, b2: inspectionFreshExcellent, c.ID: inspectionValid}
+	s.pool.ranks = inspectionRanks{b1: inspectionValid, b2: inspectionFresh, c.ID: inspectionValid}
 	run("higher-build", "grok-4.7", plain, b2)
-	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionValid, c.ID: inspectionFreshExcellent}
+	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionValid, c.ID: inspectionFresh}
 	run("higher-build", "grok-4.7", followup, b2)
 	run("fresh", "grok-4.7", plain, c.ID)
 	run("explicit", "Build/grok-4.7", plain, b1)
@@ -84,11 +84,11 @@ func TestConversationQualityRouting(t *testing.T) {
 	run("", "Build/grok-4.7", first, b1)
 	run("", "grok-4.7", first, c.ID)
 	run("", "grok-4.7", history, c.ID)
-	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionFreshExcellent, c.ID: inspectionFresh}
+	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionFresh, c.ID: inspectionFresh}
 	run("", "grok-4.7", first, c.ID)
-	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionFreshExcellent}
+	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionFresh}
 	run("", "grok-4.7", first, b2)
-	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionValid, c.ID: inspectionFreshExcellent}
+	s.pool.ranks = inspectionRanks{b1: -1, b2: inspectionValid, c.ID: inspectionFresh}
 	run("", "grok-4.7", history, b2)
 	run("explicit", "grok-4.7", plain, b1)
 	run("stored", "grok-4.7", `{"model":"grok-4.7","store":true,"input":"hi"}`, b1)
@@ -117,10 +117,10 @@ func TestConversationQualityRouting(t *testing.T) {
 	// The forced-route case needs a fresh view after manually releasing
 	// the only Console slot, even when both cases run within the 25ms TTL.
 	s.selector.concurrencySnapshots.Delete(concurrencySnapshotKey([]string{accountConcurrencyKey(c.ID)}))
-	s.pool.ranks = inspectionRanks{b1: inspectionFreshExcellent, c.ID: -1}
+	s.pool.ranks = inspectionRanks{b1: inspectionFresh, c.ID: -1}
 	run("forced-console", "Console/grok-4.7", plain, c.ID)
 	run("forced-console", "grok-4.7", followup, c.ID)
-	s.pool.ranks = inspectionRanks{b1: inspectionFresh, c.ID: inspectionFreshExcellent}
+	s.pool.ranks = inspectionRanks{b1: inspectionFresh, c.ID: inspectionFresh}
 	s.selector.MarkFailure(ctx, c, 503, time.Hour)
 	run("cooling", "grok-4.7", plain, b1)
 	run("tie", "grok-4.7", followup, b1)
