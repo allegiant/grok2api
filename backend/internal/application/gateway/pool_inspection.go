@@ -263,6 +263,9 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	m.mu.Unlock()
 	p.mu.Lock()
 	for _, r := range records {
+		if r.RetryAt.After(now) {
+			skip[r.AccountID] = r.RetryAt
+		}
 		// Live traffic cannot supersede a known test result.
 		if r.Verdict() != "" {
 			delete(p.recent, r.AccountID)

@@ -42,6 +42,7 @@ var (
 	errConsoleAPIKeyUnavailable = errors.New("Console 首页未提供可用的 apiKeyId")
 	consoleAPIKeyIDPattern      = regexp.MustCompile(`"apiKeyId"\s*:\s*"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"`)
 	consoleDisabledPattern      = regexp.MustCompile(`"disabled"\s*:\s*true`)
+	consoleEmptyKeysPattern     = regexp.MustCompile(`"apiKeys"\s*:\s*\[\s*\]`)
 	consoleTeamPathPattern      = regexp.MustCompile(`/team/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})`)
 	consoleTeamIDPattern        = regexp.MustCompile(`"teamId"\s*:\s*"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"`)
 )
@@ -182,41 +183,74 @@ func (a *Adapter) resolveConsoleAPIKey(ctx context.Context, credential account.C
 type consoleHome struct {
 	apiKeyID string
 	teamID   string
+	keyState string
+	status   int
 }
 
-type consoleHomeLimit struct {
+type consoleHomeHTTPError struct {
 	status int
 	delay  time.Duration
 }
 
-func (e consoleHomeLimit) Error() string                     { return fmt.Sprintf("Console 首页返回 %d", e.status) }
-func (e consoleHomeLimit) HTTPStatusCode() int               { return e.status }
-func (e consoleHomeLimit) RetryAfterDuration() time.Duration { return e.delay }
+func (e consoleHomeHTTPError) Error() string                     { return fmt.Sprintf("Console 首页返回 %d", e.status) }
+func (e consoleHomeHTTPError) HTTPStatusCode() int               { return e.status }
+func (e consoleHomeHTTPError) RetryAfterDuration() time.Duration { return e.delay }
+func (e consoleHomeHTTPError) Is(target error) bool {
+	return e.status == http.StatusUnauthorized && target == provider.ErrUnauthorized
+}
 
 // LookupInspectionKeyID reads existing metadata only. Do not share the
 // read-then-create path or its singleflight with interactive requests.
-func (a *Adapter) LookupInspectionKeyID(ctx context.Context, c account.Credential) (string, error) {
+func (a *Adapter) LookupInspectionKeyID(ctx context.Context, c account.Credential) (id string, err error) {
 	if c.Provider != account.ProviderConsole || c.ID == 0 {
 		return "", errConsoleAPIKeyUnavailable
 	}
 	if id := strings.TrimSpace(c.ConsoleAPIKeyID); id != "" {
 		return id, nil
 	}
+	// The raw error may contain URLs or session data. Log fixed categories only.
+	stage := "credential"
+	var home consoleHome
+	defer func() {
+		if id == "" {
+			attrs := []any{"account_id", c.ID, "stage", stage}
+			if status := max(home.status, provider.ErrorHTTPStatusOrZero(err)); status != 0 {
+				attrs = append(attrs, "status_code", status)
+			}
+			a.logger().Info("console_inspection_key_read", attrs...)
+		}
+	}()
 	token, err := a.cipher.Decrypt(c.EncryptedAccessToken)
 	if err != nil {
 		return "", err
 	}
 	ctx = infraegress.WithoutBrowserRefresh(ctx)
+	stage = "egress"
 	lease, err := a.egress.AcquireCredential(ctx, egressdomain.ScopeConsole, c)
 	if err != nil {
 		return "", err
 	}
 	defer lease.Release()
 	if delay := a.breaker.blocked(lease.NodeID); delay > 0 {
+		stage = "egress_blocked"
 		return "", &egressBlockedError{retryAfter: delay}
 	}
-	home, err := a.loadConsoleHome(ctx, token, lease, true)
-	return home.apiKeyID, err
+	stage = "home_read"
+	home, err = a.loadConsoleHome(ctx, token, lease, true)
+	if err != nil {
+		if provider.ErrorHTTPStatusOrZero(err) != 0 {
+			stage = "home_http"
+		}
+		return "", err
+	}
+	if home.apiKeyID == "" {
+		stage = home.keyState
+		// Only a confirmed empty or disabled list warrants the long missing-key delay.
+		if stage != "empty_key_list" && stage != "disabled_keys" {
+			return "", errConsoleAPIKeyUnavailable
+		}
+	}
+	return home.apiKeyID, nil
 }
 
 // readConsoleHome loads the Console landing page, which 307-redirects to
@@ -267,6 +301,9 @@ func (a *Adapter) loadConsoleHome(ctx context.Context, ssoToken string, lease *i
 			_ = response.Body.Close()
 			next, err := current.Parse(location)
 			if location == "" || err != nil || next.Scheme != current.Scheme || !strings.EqualFold(next.Host, current.Host) || next.User != nil {
+				if inspection {
+					return consoleHome{}, consoleHomeHTTPError{status: response.StatusCode}
+				}
 				return consoleHome{}, fmt.Errorf("Console 首页跳转到非同源地址（status %d）", response.StatusCode)
 			}
 			current = next
@@ -275,10 +312,10 @@ func (a *Adapter) loadConsoleHome(ctx context.Context, ssoToken string, lease *i
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			data, _, _ := provider.ReadDiagnosticBody(response.Body)
 			_ = response.Body.Close()
-			if inspection && (response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusPaymentRequired) {
-				return consoleHome{}, consoleHomeLimit{response.StatusCode, parseConsoleRetryAfterHeader(response.Header.Get("Retry-After"), time.Now())}
+			if inspection {
+				return consoleHome{}, consoleHomeHTTPError{response.StatusCode, parseConsoleRetryAfterHeader(response.Header.Get("Retry-After"), time.Now())}
 			}
-			if !inspection && response.StatusCode == http.StatusForbidden && shouldInvalidateConsoleClearance(data) {
+			if response.StatusCode == http.StatusForbidden && shouldInvalidateConsoleClearance(data) {
 				lease.InvalidateClearance()
 			}
 			if response.StatusCode == http.StatusUnauthorized {
@@ -286,12 +323,19 @@ func (a *Adapter) loadConsoleHome(ctx context.Context, ssoToken string, lease *i
 			}
 			return consoleHome{}, fmt.Errorf("Console 首页返回 %d", response.StatusCode)
 		}
-		data, err := io.ReadAll(io.LimitReader(response.Body, consoleHomeBodyLimit))
+		data, err := io.ReadAll(io.LimitReader(response.Body, consoleHomeBodyLimit+1))
 		_ = response.Body.Close()
 		if err != nil {
 			return consoleHome{}, err
 		}
+		if len(data) > consoleHomeBodyLimit {
+			if inspection {
+				return consoleHome{keyState: "truncated_home", status: response.StatusCode}, nil
+			}
+			data = data[:consoleHomeBodyLimit]
+		}
 		home := parseConsoleHome(data)
+		home.status = response.StatusCode
 		if match := consoleTeamPathPattern.FindStringSubmatch(current.Path); match != nil {
 			home.teamID = strings.ToLower(match[1])
 		}
@@ -323,6 +367,18 @@ func parseConsoleHome(data []byte) consoleHome {
 		}
 		result.apiKeyID = strings.ToLower(text[match[2]:match[3]])
 		break
+	}
+	if result.apiKeyID == "" {
+		switch {
+		case len(matches) > 0:
+			result.keyState = "disabled_keys"
+		case strings.Contains(text, `"apiKeyId"`):
+			result.keyState = "unrecognized_key_id"
+		case consoleEmptyKeysPattern.MatchString(text):
+			result.keyState = "empty_key_list"
+		default:
+			result.keyState = "missing_key_metadata"
+		}
 	}
 	if match := consoleTeamIDPattern.FindStringSubmatch(text); match != nil {
 		result.teamID = strings.ToLower(match[1])

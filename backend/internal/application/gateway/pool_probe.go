@@ -107,10 +107,12 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 	p.status.Used++
 	p.mu.Unlock()
 
-	var pause time.Time
+	var limits inspectionBackoff
 	outcome, usage := probeInconclusive, Usage{}
 	sent := false
 	defer func() {
+		pause := limits.pauseUntil
+		item.RetryAt = limits.paymentUntil
 		if !pause.IsZero() {
 			p.pause(pause)
 		}
@@ -147,21 +149,14 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 		}
 		ctx = infraegress.WithoutBrowserRefresh(ctx)
 		var ready bool
-		ready, pause = s.prepareConsoleInspection(ctx, adapter, &cred)
+		ready, limits = s.prepareConsoleInspection(ctx, adapter, &cred)
 		if !ready || ctx.Err() != nil || p.load() != 0 || !p.canStart(cfg) {
 			return
 		}
 	}
 	sent = true
 	item.LastProbe = now
-	outcome, usage, pause = sendPoolProbe(ctx, adapter, cred, body, want, minimum)
-	if outcome == probeRecoveryPayment {
-		// Routine probes have no recovery row. Suppress just this account
-		// in the local scheduler without manufacturing a quality failure.
-		p.mu.Lock()
-		p.unavailable[t.id] = time.Now().Add(defaultFreeQuotaRecoveryPause)
-		p.mu.Unlock()
-	}
+	outcome, usage, limits = sendPoolProbe(ctx, adapter, cred, body, want, minimum)
 	if ctx.Err() != nil {
 		outcome = probeInconclusive
 	}
@@ -182,7 +177,7 @@ func applyInspectionResult(item *account.PoolInspection, outcome probeOutcome) {
 }
 
 // Exactly one generated Responses call. No client data, fallback or replay.
-func sendPoolProbe(ctx context.Context, adapter provider.ResponseAdapter, cred account.Credential, body []byte, want map[string]inventoryAnswer, minimum int64) (probeOutcome, Usage, time.Time) {
+func sendPoolProbe(ctx context.Context, adapter provider.ResponseAdapter, cred account.Credential, body []byte, want map[string]inventoryAnswer, minimum int64) (probeOutcome, Usage, inspectionBackoff) {
 	id := newAuditEventID()
 	resp, err := adapter.ForwardResponse(ctx, provider.ResponseResourceRequest{
 		RequestID: id, IdempotencyID: id, Method: http.MethodPost, Path: "/responses", Model: thinkingRecoveryModel, Credential: cred,
@@ -191,41 +186,62 @@ func sendPoolProbe(ctx context.Context, adapter provider.ResponseAdapter, cred a
 	if resp != nil && resp.Body != nil {
 		defer resp.Body.Close()
 	}
-	pause, limit := inspectionLimit(resp)
-	if limit != "" {
-		return limit, Usage{}, pause
+	limits := inspectionLimit(resp, err)
+	if limit := limits.outcome(); limit != "" {
+		return limit, Usage{}, limits
 	}
 	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode != http.StatusOK || resp.RecoveredPrimaryFailure != nil || len(resp.RecoveredAttempts) > 0 {
-		return probeInconclusive, Usage{}, pause
+		return probeInconclusive, Usage{}, limits
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, qualityProbeMaxStreamBytes+1))
-	if limit := inspectionStreamLimit(raw); limit != "" {
-		return limit, Usage{}, time.Now().UTC().Add(continuationWindow)
+	limits = inspectionStreamLimit(raw, resp.Header)
+	if limit := limits.outcome(); limit != "" {
+		return limit, Usage{}, limits
 	}
 	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
-		return probeInconclusive, Usage{}, pause
+		return probeInconclusive, Usage{}, limits
 	}
 	outcome, usage, _ := scanGeneratedInventory(raw, body, want, &continuationSample{}, minimum)
-	return outcome, usage, pause
+	return outcome, usage, limits
 }
 
-func inspectionLimit(resp *provider.Response) (time.Time, probeOutcome) {
-	var pause time.Time
-	var limit probeOutcome
+// A payment rejection belongs to one account. Keep a separate deadline
+// for rate limits so that a mixed response cannot hide a shared pause.
+type inspectionBackoff struct {
+	paymentUntil time.Time
+	pauseUntil   time.Time
+}
+
+func (b *inspectionBackoff) observe(status int, retryAfter time.Duration) {
+	now := time.Now().UTC()
+	switch status {
+	case http.StatusPaymentRequired:
+		if until := now.Add(max(defaultFreeQuotaRecoveryPause, retryAfter)); until.After(b.paymentUntil) {
+			b.paymentUntil = until
+		}
+	case http.StatusTooManyRequests:
+		if until := now.Add(max(continuationWindow, retryAfter)); until.After(b.pauseUntil) {
+			b.pauseUntil = until
+		}
+	}
+}
+
+func (b inspectionBackoff) outcome() probeOutcome {
+	if !b.paymentUntil.IsZero() {
+		return probeRecoveryPayment
+	}
+	if !b.pauseUntil.IsZero() {
+		return probeRecoveryLimited
+	}
+	return ""
+}
+
+func inspectionLimit(resp *provider.Response, err error) inspectionBackoff {
+	var limits inspectionBackoff
+	limits.observe(provider.ErrorHTTPStatusOrZero(err), provider.ErrorRetryAfter(err))
 	if resp != nil {
 		check := func(status int, h http.Header) {
-			if status == http.StatusPaymentRequired || status == http.StatusTooManyRequests {
-				if status == http.StatusPaymentRequired {
-					limit = probeRecoveryPayment
-				} else if limit == "" {
-					limit = probeRecoveryLimited
-				}
-				now := time.Now().UTC()
-				until := now.Add(max(continuationWindow, parseRetryAfter(h.Get("Retry-After"), now)))
-				if until.After(pause) {
-					pause = until
-				}
-			}
+			limits.observe(status, parseRetryAfter(h.Get("Retry-After"), time.Now()))
 		}
 		check(resp.StatusCode, resp.Header)
 		if d := resp.RecoveredPrimaryFailure; d != nil {
@@ -235,10 +251,10 @@ func inspectionLimit(resp *provider.Response) (time.Time, probeOutcome) {
 			check(a.Diagnostic.StatusCode, a.Diagnostic.Header)
 		}
 	}
-	return pause, limit
+	return limits
 }
 
-func inspectionStreamLimit(raw []byte) probeOutcome {
+func inspectionStreamLimit(raw []byte, header http.Header) inspectionBackoff {
 	// Providers vary between numeric and string codes. A textual "failed"
 	// status must not prevent decoding the other structured fields.
 	type failure struct {
@@ -246,7 +262,8 @@ func inspectionStreamLimit(raw []byte) probeOutcome {
 		StatusCode any `json:"status_code"`
 		Code       any
 	}
-	var limit probeOutcome
+	var limits inspectionBackoff
+	delay := parseRetryAfter(header.Get("Retry-After"), time.Now())
 	for line := range bytes.Lines(raw) {
 		data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
 		if !ok || (!bytes.Contains(data, []byte("error")) && !bytes.Contains(data, []byte("response.failed"))) {
@@ -265,12 +282,12 @@ func inspectionStreamLimit(raw []byte) probeOutcome {
 			for _, code := range []any{f.Status, f.StatusCode, f.Code} {
 				switch code {
 				case float64(402), "402", "insufficient_quota", "payment_required":
-					return probeRecoveryPayment
+					limits.observe(http.StatusPaymentRequired, delay)
 				case float64(429), "429", "rate_limit_exceeded":
-					limit = probeRecoveryLimited
+					limits.observe(http.StatusTooManyRequests, delay)
 				}
 			}
 		}
 	}
-	return limit
+	return limits
 }

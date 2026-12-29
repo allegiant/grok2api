@@ -191,8 +191,14 @@ func TestConsoleLookupFences(t *testing.T) {
 			if err != nil || used != 0 || len(a.Attempts()) != 0 || calls.Load() != want {
 				t.Fatalf("calls=%d used=%d attempts=%v err=%v", calls.Load(), used, a.Attempts(), err)
 			}
-			if (tc == "402" || tc == "429") && pause.Before(now.Add(40*time.Minute)) {
+			if tc == "429" && pause.Before(now.Add(40*time.Minute)) {
 				t.Fatalf("lost shared pause %v", pause)
+			}
+			if tc == "402" {
+				rows, _, _, err := f.accounts.PoolInspections(ctx, now)
+				if !pause.IsZero() || err != nil || len(rows) != 1 || rows[0].RetryAt.Before(now.Add(defaultFreeQuotaRecoveryPause)) || !rows[0].LastProbe.IsZero() {
+					t.Fatalf("lookup payment must defer only the account: %v rows=%+v err=%v", pause, rows, err)
+				}
 			}
 			m, err := f.accounts.GetCredentialMaterial(ctx, c.ID, c.Provider)
 			expected := ""

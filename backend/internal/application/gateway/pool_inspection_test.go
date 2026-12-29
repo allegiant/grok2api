@@ -179,14 +179,24 @@ func TestInspectionLimitEventVariants(t *testing.T) {
 		{`{"type":"error","error":{"message":"402","code":"unknown_error"}}`, ""},
 		{`{"type":"error","error":{"code":{"value":402}}}`, ""},
 	} {
-		if got := inspectionStreamLimit([]byte("data: " + tc.event + "\n\n")); got != tc.want {
+		if got := inspectionStreamLimit([]byte("data: "+tc.event+"\n\n"), nil).outcome(); got != tc.want {
 			t.Errorf("event %s: got %q, want %q", tc.event, got, tc.want)
 		}
 	}
 }
 
+func TestInspectionMixedLimitsKeepBothDeadlines(t *testing.T) {
+	now := time.Now().UTC()
+	raw := []byte("data: {\"type\":\"error\",\"code\":\"payment_required\"}\n\ndata: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\"}\n\n")
+	limits := inspectionStreamLimit(raw, http.Header{"Retry-After": {"1800"}})
+	if limits.outcome() != probeRecoveryPayment || limits.paymentUntil.Before(now.Add(24*time.Hour)) ||
+		limits.pauseUntil.Before(now.Add(30*time.Minute)) || limits.pauseUntil.After(now.Add(31*time.Minute)) {
+		t.Fatalf("payment and rate-limit delays must be independent: %+v", limits)
+	}
+}
+
 func TestPoolInspectionRateLimitAndBudget(t *testing.T) {
-	for _, code := range []int{402, 429, 200} {
+	for _, code := range []int{429, 200} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
 			f := newQualityAttemptFixture(t, scriptedBuildResponse{status: code, header: http.Header{"Retry-After": {"1800"}}, body: `data: {"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded"}}}`}, scriptedBuildResponse{status: 200})
 			s := f.service
@@ -205,9 +215,6 @@ func TestPoolInspectionRateLimitAndBudget(t *testing.T) {
 			if err != nil || used != 1 || len(rows) != 1 || rows[0].Failures != 0 || pause.Before(now.Add(delay)) {
 				t.Fatalf("pause: %v %v %v %v", rows, used, pause, err)
 			}
-			if code == 402 && s.pool.unavailable[rows[0].AccountID].Before(now.Add(defaultFreeQuotaRecoveryPause)) {
-				t.Fatal("routine inspection can reselect a depleted account when the shared pause ends")
-			}
 			s.ConfigurePoolInspection(cfg, func() int { return 0 })
 			s.inspectPool(t.Context(), now.Add(time.Minute))
 			if s.PoolInspectionStatus().Reason != "paused" || len(f.adapter.Attempts()) != 1 {
@@ -219,6 +226,40 @@ func TestPoolInspectionRateLimitAndBudget(t *testing.T) {
 			s.pool.workers.Wait()
 			if pause.UTC().Day() == now.Day() && (s.PoolInspectionStatus().Reason != "budget" || len(f.adapter.Attempts()) != 1) {
 				t.Fatal("budget exceeded")
+			}
+		})
+	}
+}
+
+func TestInspectionPaymentIsAccountScopedAcrossRestart(t *testing.T) {
+	for _, code := range []int{402, 200} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			f := newQualityAttemptFixture(t, scriptedBuildResponse{
+				status: code, header: http.Header{"Retry-After": {"90000"}},
+				body: "data: {\"type\":\"error\",\"code\":\"payment_required\"}\n\n",
+			}, scriptedBuildResponse{status: 200})
+			s := f.service
+			s.ConfigureContinuationCheck("cooldown")
+			cfg := config.DefaultPoolInspectionConfig()
+			cfg.IdleConcurrency, cfg.LowConcurrency, cfg.Enabled = 1, 1, true
+			s.ConfigurePoolInspection(cfg, func() int { return 0 })
+			ctx, now := t.Context(), time.Now().UTC()
+			s.inspectPool(ctx, now)
+			s.pool.workers.Wait()
+			rows, used, pause, err := f.accounts.PoolInspections(ctx, now)
+			if err != nil || used != 1 || !pause.IsZero() || len(rows) != 1 || rows[0].Failures != 0 || rows[0].RetryAt.Before(now.Add(25*time.Hour)) {
+				t.Fatalf("payment: %+v used=%d pause=%v err=%v", rows, used, pause, err)
+			}
+			stale := rows[0]
+			stale.RetryAt = time.Time{}
+			if ok, err := f.accounts.ClaimPoolInspection(ctx, stale, now.Add(time.Hour), now.Add(2*time.Hour), 10, 1); ok || err != nil {
+				t.Fatalf("stale view reclaimed depleted account: %v %v", ok, err)
+			}
+			s.ConfigurePoolInspection(cfg, func() int { return 0 })
+			s.inspectPool(ctx, now.Add(time.Minute))
+			s.pool.workers.Wait()
+			if ids := f.adapter.Attempts(); len(ids) != 2 || ids[0] == ids[1] {
+				t.Fatalf("another account should run while depleted account backs off: %v", ids)
 			}
 		})
 	}

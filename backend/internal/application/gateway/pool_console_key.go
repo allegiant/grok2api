@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -46,13 +47,14 @@ func (p *poolInspector) consoleLookupCandidate(now time.Time, ids []uint64, skip
 
 // The caller has a pinned account and a shared inspection lease. A lookup
 // without an inference leaves LastProbe unchanged, refunding the daily debit.
-func (s *Service) prepareConsoleInspection(ctx context.Context, adapter provider.ResponseAdapter, c *account.Credential) (bool, time.Time) {
+func (s *Service) prepareConsoleInspection(ctx context.Context, adapter provider.ResponseAdapter, c *account.Credential) (bool, inspectionBackoff) {
+	var limits inspectionBackoff
 	reader, ok := adapter.(consoleInspectionKeyReader)
 	if !ok || c.Provider != account.ProviderConsole {
-		return false, time.Time{}
+		return false, limits
 	}
 	if strings.TrimSpace(c.ConsoleAPIKeyID) != "" {
-		return true, time.Time{}
+		return true, limits
 	}
 	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -61,16 +63,21 @@ func (s *Service) prepareConsoleInspection(ctx context.Context, adapter provider
 	status := provider.ErrorHTTPStatusOrZero(err)
 	now := time.Now().UTC()
 	delay := max(continuationWindow, provider.ErrorRetryAfter(err))
-	var pause time.Time
+	limits.observe(status, delay)
 	var outcome string
 	switch {
-	case status == http.StatusTooManyRequests || status == http.StatusPaymentRequired:
-		outcome, pause = "limited", now.Add(delay)
-		if status == http.StatusPaymentRequired {
-			delay = max(delay, defaultFreeQuotaRecoveryPause)
-		}
+	case status == http.StatusPaymentRequired:
+		outcome, delay = "payment_required", max(delay, defaultFreeQuotaRecoveryPause)
+	case status == http.StatusTooManyRequests:
+		outcome = "limited"
 	case ctx.Err() != nil:
-		return false, time.Time{}
+		return false, limits
+	case errors.Is(err, provider.ErrEgressBlocked):
+		outcome = "egress_blocked"
+	case errors.Is(err, context.DeadlineExceeded):
+		outcome = "timeout"
+	case status != 0:
+		outcome = "http_error"
 	case err != nil:
 		outcome = "read_failed"
 	case id == "":
@@ -96,6 +103,10 @@ func (s *Service) prepareConsoleInspection(ctx context.Context, adapter provider
 		p.keyRetry[c.ID] = now.Add(delay)
 		p.mu.Unlock()
 	}
-	s.logger.Info("pool_console_key_lookup", "account_id", c.ID, "outcome", outcome, "status_code", status)
-	return outcome == "cached", pause
+	attrs := []any{"account_id", c.ID, "outcome", outcome}
+	if status != 0 {
+		attrs = append(attrs, "status_code", status)
+	}
+	s.logger.Info("pool_console_key_lookup", attrs...)
+	return outcome == "cached", limits
 }

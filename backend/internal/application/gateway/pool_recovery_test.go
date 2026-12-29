@@ -151,15 +151,18 @@ func TestPoolInspectionRecoveryRateLimit(t *testing.T) {
 
 func TestRecoveryPaymentRequiredBackoff(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		status int
-		body   string
+		name       string
+		status     int
+		body       string
+		retryAfter string
+		delay      time.Duration
 	}{
-		{"HTTP", 402, ""},
-		{"stream", 200, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"insufficient_quota\"}}}\n\n"},
+		{"HTTP", 402, "", "", 24 * time.Hour},
+		{"long Retry-After", 402, "", "108000", 30 * time.Hour},
+		{"stream", 200, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"insufficient_quota\"}}}\n\n", "", 24 * time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newQualityAttemptFixture(t, scriptedBuildResponse{status: tc.status, body: tc.body})
+			f := newQualityAttemptFixture(t, scriptedBuildResponse{status: tc.status, body: tc.body, header: http.Header{"Retry-After": {tc.retryAfter}}})
 			s := f.service
 			s.ConfigureContinuationCheck("cooldown")
 			cfg := config.DefaultPoolInspectionConfig()
@@ -176,13 +179,13 @@ func TestRecoveryPaymentRequiredBackoff(t *testing.T) {
 				t.Fatal("missing recovery attempt")
 			}
 			_, used, pause, err := f.accounts.PoolInspections(ctx, now)
-			if err != nil || used != 0 || pause.Before(now.Add(continuationWindow)) || pause.After(time.Now().Add(continuationWindow)) {
+			if err != nil || used != 0 || !pause.IsZero() || s.PoolInspectionStatus().PausedUntil != nil {
 				t.Fatalf("global pause %v used %d err %v", pause, used, err)
 			}
-			if n, err := f.accounts.PendingContinuationRecoveries(ctx, thinkingRecoveryModel, now.Add(23*time.Hour)); err != nil || n != 0 {
+			if n, err := f.accounts.PendingContinuationRecoveries(ctx, thinkingRecoveryModel, now.Add(tc.delay-time.Minute)); err != nil || n != 0 {
 				t.Fatalf("402 account already due: %d %v", n, err)
 			}
-			at := now.Add(25 * time.Hour)
+			at := now.Add(tc.delay + time.Minute)
 			h, ok, err := f.accounts.ClaimContinuationRecovery(ctx, thinkingRecoveryModel, at, at.Add(time.Minute))
 			if err != nil || !ok || h.Failures != 1 || h.AccountID != c.ID || len(f.adapter.Attempts()) != 1 {
 				t.Fatalf("payment rejection changed grade or repeated: %+v %v", h, err)

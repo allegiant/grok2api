@@ -286,7 +286,8 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 	if !m.current(j, false) || ctx.Err() != nil {
 		return
 	}
-	result, usage, attempts := s.verifyContinuation(ctx, j.target, j)
+	check, attempts := s.verifyContinuation(ctx, j.target, j)
+	result, usage := check.outcome, check.usage
 	current := m.current(j, true)
 	if current && result == probePassed {
 		s.pool.recordPass(ctx, j.target)
@@ -298,9 +299,15 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 	}
 }
 
+type continuationResult struct {
+	outcome probeOutcome
+	usage   Usage
+	retryAt time.Time
+}
+
 // A nil job denotes a claimed, persisted recovery. Each question gets its
 // own timeout. Shutdown and any shorter caller deadline still apply to both.
-func (s *Service) verifyContinuation(ctx context.Context, t continuationTarget, job *continuationJob) (probeOutcome, Usage, int) {
+func (s *Service) verifyContinuation(ctx context.Context, t continuationTarget, job *continuationJob) (continuationResult, int) {
 	mode := pinnedContinuationCheck
 	if job == nil {
 		mode = pinnedContinuationRecovery
@@ -310,39 +317,39 @@ func (s *Service) verifyContinuation(ctx context.Context, t continuationTarget, 
 	if job != nil {
 		signal = job.signal
 	}
-	result, usage, retry := s.probeContinuation(ctx, t, mode, signal)
+	result, retry := s.probeContinuation(ctx, t, mode, signal)
 	if !retry || ctx.Err() != nil || job != nil && !s.continuationCheck.current(job, false) {
-		return result, usage, 1
+		return result, 1
 	}
 	s.logger.Info("continuation_check_retry", "account_id", t.id, "provider", t.provider, "recovery", job == nil,
 		"first_attempt_ms", time.Since(started).Milliseconds(), "retry_timeout_ms", thinkingRecoveryTimeout.Milliseconds(),
-		"outcome", result, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
-	result, usage, _ = s.probeContinuation(ctx, t, mode, signal)
-	return result, usage, 2
+		"outcome", result.outcome, "input_tokens", result.usage.InputTokens, "output_tokens", result.usage.OutputTokens, "reasoning_tokens", result.usage.ReasoningTokens)
+	result, _ = s.probeContinuation(ctx, t, mode, signal)
+	return result, 2
 }
 
 // Dedicated selector lease, no client data, no fallback account or replay.
 // The probe consumes upstream quota, never the triggering client's balance.
-func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, mode pinnedMode, signal continuationSignal) (probeOutcome, Usage, bool) {
+func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, mode pinnedMode, signal continuationSignal) (continuationResult, bool) {
 	ctx, cancel := context.WithTimeout(ctx, thinkingRecoveryTimeout)
 	defer cancel()
-	fail := probeInconclusive
+	fail := continuationResult{outcome: probeInconclusive}
 	adapter, ok := s.providers.Responses(t.provider)
 	if !ok {
-		return fail, Usage{}, false
+		return fail, false
 	}
 	lease, err := s.selector.acquirePinned(ctx, t.provider, t.id, t.route, thinkingRecoveryModel, t.quota, true, mode, t.scope)
 	if err != nil {
-		return fail, Usage{}, false
+		return fail, false
 	}
 	defer lease.Release()
 	c := lease.Credential
 	if lease.QuotaProbe || c.ID != t.id || c.Provider != t.provider || !continuationAccount(c) {
-		return fail, Usage{}, false
+		return fail, false
 	}
 	if c.Provider == account.ProviderBuild {
 		if !c.ExpiresAt.After(time.Now().Add(thinkingRecoveryTimeout)) {
-			return fail, Usage{}, false
+			return fail, false
 		}
 		c.BuildRouteMode = account.BuildRouteBuild
 	}
@@ -362,36 +369,40 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 	if resp != nil && resp.Body != nil {
 		defer resp.Body.Close()
 	}
+	limitResult := func(limits inspectionBackoff) continuationResult {
+		if !limits.pauseUntil.IsZero() {
+			s.pauseInspectionOnRecoveryLimit(ctx, limits.pauseUntil)
+		}
+		return continuationResult{outcome: limits.outcome(), retryAt: limits.paymentUntil}
+	}
 	if monitorLimits {
-		if until, limit := inspectionLimit(resp); !until.IsZero() {
-			s.pauseInspectionOnRecoveryLimit(ctx, until)
-			return limit, Usage{}, false
+		if limits := inspectionLimit(resp, err); limits.outcome() != "" {
+			return limitResult(limits), false
 		}
 	}
 	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode != http.StatusOK || resp.RecoveredPrimaryFailure != nil || len(resp.RecoveredAttempts) > 0 {
-		return fail, Usage{}, false
+		return fail, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, qualityProbeMaxStreamBytes+1))
 	if monitorLimits {
-		if limit := inspectionStreamLimit(raw); limit != "" {
-			s.pauseInspectionOnRecoveryLimit(ctx, time.Now().UTC().Add(continuationWindow))
-			return limit, Usage{}, false
+		if limits := inspectionStreamLimit(raw, resp.Header); limits.outcome() != "" {
+			return limitResult(limits), false
 		}
 	}
 	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
-		return fail, Usage{}, false
+		return fail, false
 	}
 	sample := &continuationSample{}
 	grade, usage, retry := scanGeneratedInventory(raw, body, want, sample, 25000)
 	if !fixed {
-		return grade, usage, retry
+		return continuationResult{outcome: grade, usage: usage}, retry
 	}
 	outcome := referenceOutcome(grade, usage, sample.streamedSummary)
 	s.logger.Info("continuation_reference_result", "account_id", t.id, "provider", t.provider,
 		"streamed_summary", sample.streamedSummary, "input_tokens", usage.InputTokens,
 		"reference_low_input", usage.InputTokens == inventoryReferenceLowInput, "task_grade", grade, "outcome", outcome)
 	// Never apply a reference token count to a randomized second question.
-	return outcome, usage, false
+	return continuationResult{outcome: outcome, usage: usage}, false
 }
 
 // Only a metered task with a clean terminal event can request a second

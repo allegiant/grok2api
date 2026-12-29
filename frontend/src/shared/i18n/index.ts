@@ -1073,7 +1073,7 @@ const resources = {
       settingsInspection: {
         title: "账号巡检",
         enabled: "启用后台巡检",
-        enabledHelp: "仅检测 Build 和 Console 的 Grok 4.7 工具续接。业务请求优先，巡检会消耗上游额度。收到 402 或 429 时停止本轮，暂停至少 15 分钟。",
+        enabledHelp: "仅检测 Build 和 Console 的 Grok 4.7 工具续接。业务请求优先，巡检会消耗上游额度。收到 402 时仅该账号延后至少 24 小时再检，收到 429 时全池暂停至少 15 分钟。",
         requireMode: "请先将服务端 continuationCheck 设为 verify 或 cooldown，再启用巡检。",
         status: "运行状态",
         reasons: {
@@ -1990,7 +1990,7 @@ const resources = {
       settingsInspection: {
         title: "Account inspection",
         enabled: "Enable background checks",
-        enabledHelp: "Checks Grok 4.7 tool continuation on Build and Console only. Live traffic takes priority. Checks consume upstream quota. A 402 or 429 ends the round and pauses checks for at least 15 minutes.",
+        enabledHelp: "Checks Grok 4.7 tool continuation on Build and Console only. Live traffic takes priority. Checks consume upstream quota. A 402 defers checks for that account for at least 24 hours. A 429 pauses all inspections for at least 15 minutes.",
         requireMode: "Set continuationCheck to verify or cooldown on the server before enabling inspection.",
         status: "Current status",
         reasons: {

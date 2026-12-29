@@ -350,6 +350,48 @@ func TestPoolInspectionRecoveryRestartsPassStreak(t *testing.T) {
 	}
 }
 
+func TestPoolInspectionRetryUpgradeAndRestart(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "retry.db")
+	r := openInspectionRepository(t, path)
+	item := newInspectionItem(t, r, account.ProviderBuild)
+	now := time.Now().UTC()
+	if err := r.RecordPoolInspectionPass(ctx, item.AccountID, item.Provider, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.db.db.Exec("ALTER TABLE account_pool_inspections DROP COLUMN retry_at").Error; err != nil {
+		t.Fatal(err)
+	}
+	reopen := func(want time.Time) account.PoolInspection {
+		t.Helper()
+		if err := r.db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		r = openInspectionRepository(t, path)
+		rows, _, pause, err := r.PoolInspections(ctx, now)
+		if err != nil || !pause.IsZero() || len(rows) != 1 || rows[0].Passes != 1 || !rows[0].RetryAt.Equal(want) {
+			t.Fatalf("reopen: rows=%+v pause=%v err=%v", rows, pause, err)
+		}
+		return rows[0]
+	}
+	item = reopen(time.Time{})
+	item.LeaseUntil = now.Add(time.Minute)
+	if ok, err := r.ClaimPoolInspection(ctx, item, now, item.LeaseUntil, 10, 1); !ok || err != nil {
+		t.Fatalf("claim after upgrade: %v %v", ok, err)
+	}
+	item.LastProbe, item.RetryAt = now.Add(time.Second), now.Add(24*time.Hour)
+	if ok, err := r.FinishPoolInspection(ctx, item, time.Time{}); !ok || err != nil {
+		t.Fatalf("defer: %v %v", ok, err)
+	}
+	item = reopen(item.RetryAt)
+	for _, dt := range []time.Duration{-time.Nanosecond, 0} {
+		at := item.RetryAt.Add(dt)
+		if ok, err := r.ClaimPoolInspection(ctx, item, at, at.Add(time.Minute), 10, 1); err != nil || ok != (dt == 0) {
+			t.Fatalf("claim at retry time %+v: %v %v", dt, ok, err)
+		}
+	}
+}
+
 func TestPoolInspectionSignalUpgrade(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "upgrade.db")

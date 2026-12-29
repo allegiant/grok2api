@@ -217,9 +217,9 @@ func TestContinuationRetryDeadline(t *testing.T) {
 				}
 				job = <-m.queue
 			}
-			outcome, _, attempts := f.service.verifyContinuation(t.Context(), target, job)
-			if outcome != probeWrongTool || attempts != 2 || len(a.requests) != 2 || firstClosed.IsZero() {
-				t.Fatalf("unexpected verification: %v %d", outcome, attempts)
+			result, attempts := f.service.verifyContinuation(t.Context(), target, job)
+			if result.outcome != probeWrongTool || attempts != 2 || len(a.requests) != 2 || firstClosed.IsZero() {
+				t.Fatalf("unexpected verification: %v %d", result.outcome, attempts)
 			}
 			second, ok := a.requests[1].Deadline()
 			if !ok || a.requests[0] == a.requests[1] || second.Before(firstClosed.Add(thinkingRecoveryTimeout)) {
@@ -433,8 +433,8 @@ func TestToolFollowupStreamsOnce(t *testing.T) {
 	f.adapter.responses[job.target.id] = append(f.adapter.responses[job.target.id], scriptedBuildResponse{
 		status: 200, body: continuationSSE("review", continuationText, 0),
 	})
-	grade, _, attempts := f.service.verifyContinuation(t.Context(), job.target, job)
-	if grade != probeWrongTool || attempts != 1 || len(f.adapter.requestBodies) != 2 || f.adapter.Attempts()[1] != f.credentials[0].ID {
+	check, attempts := f.service.verifyContinuation(t.Context(), job.target, job)
+	if check.outcome != probeWrongTool || attempts != 1 || len(f.adapter.requestBodies) != 2 || f.adapter.Attempts()[1] != f.credentials[0].ID {
 		t.Fatal("expected one independent check on the same account")
 	}
 	probe := f.adapter.requestBodies[1]

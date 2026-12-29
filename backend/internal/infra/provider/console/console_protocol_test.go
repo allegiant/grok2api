@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -27,13 +28,20 @@ func TestConsoleInspectionOnlyReadsExistingKeyID(t *testing.T) {
 		status int
 		body   string
 		want   string
+		stage  string
+		failed bool
 	}{
-		{"existing", 200, consoleHomeHTML(testTeamID, consoleHomeKey(testTeamID, testNewKeyID, false)), testNewKeyID},
-		{"disabled", 200, consoleHomeHTML(testTeamID, consoleHomeKey(testTeamID, testNewKeyID, true)), ""},
-		{"absent", 200, consoleHomeHTML(testTeamID, ""), ""},
-		{"rate limited", 429, "", ""},
-		{"depleted", 402, "", ""},
-		{"forbidden", 403, "", ""},
+		{"existing", 200, consoleHomeHTML(testTeamID, consoleHomeKey(testTeamID, testNewKeyID, false)), testNewKeyID, "", false},
+		{"disabled", 200, consoleHomeHTML(testTeamID, consoleHomeKey(testTeamID, testNewKeyID, true)), "", "disabled_keys", false},
+		{"absent", 200, consoleHomeHTML(testTeamID, `{\"apiKeys\":[]}`), "", "empty_key_list", false},
+		{"missing metadata", 200, consoleHomeHTML(testTeamID, "private-page-data"), "", "missing_key_metadata", true},
+		{"malformed ID", 200, consoleHomeHTML(testTeamID, `{"apiKeyId":"private-page-data"}`), "", "unrecognized_key_id", true},
+		{"truncated", 200, strings.Repeat(" ", consoleHomeBodyLimit+1), "", "truncated_home", true},
+		{"rate limited", 429, "", "", "home_http", true},
+		{"depleted", 402, "", "", "home_http", true},
+		{"unauthorized", 401, "", "", "home_http", true},
+		{"forbidden", 403, "private-page-data", "", "home_http", true},
+		{"unavailable", 503, "", "", "home_http", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var count atomic.Int32
@@ -50,15 +58,26 @@ func TestConsoleInspectionOnlyReadsExistingKeyID(t *testing.T) {
 			}))
 			defer server.Close()
 			a, c := newConsoleTestAdapter(t, server.URL)
+			var log strings.Builder
+			a.SetLogger(slog.New(slog.NewTextHandler(&log, nil)))
 			store := newRecordingCacheStore()
 			a.SetCredentialCacheStore(store)
 			c.ConsoleAPIKeyID = ""
 			id, err := a.LookupInspectionKeyID(t.Context(), c)
-			if (err != nil) != (tc.status != 200) || id != tc.want || count.Load() != 1 || store.apiKey(c.ID) != "" {
+			if (err != nil) != tc.failed || id != tc.want || count.Load() != 1 || store.apiKey(c.ID) != "" {
 				t.Fatalf("unexpected discovery result or write: requests=%d err=%v", count.Load(), err)
 			}
-			if (tc.status == 402 || tc.status == 429) && (provider.ErrorHTTPStatusOrZero(err) != tc.status || provider.ErrorRetryAfter(err) != 20*time.Minute) {
-				t.Fatal("limit metadata lost")
+			if tc.status != 200 && (provider.ErrorHTTPStatusOrZero(err) != tc.status || provider.ErrorRetryAfter(err) != 20*time.Minute) {
+				t.Fatal("HTTP metadata lost")
+			}
+			if tc.status == http.StatusUnauthorized && !errors.Is(err, provider.ErrUnauthorized) {
+				t.Fatal("unauthorized error lost")
+			}
+			if tc.stage != "" && (!strings.Contains(log.String(), "stage="+tc.stage) || !strings.Contains(log.String(), fmt.Sprintf("status_code=%d", tc.status))) {
+				t.Fatal("missing lookup diagnostic")
+			}
+			if strings.Contains(log.String(), "private-page-data") || strings.Contains(log.String(), testNewKeyID) {
+				t.Fatal("logged page or key contents")
 			}
 			c.ConsoleAPIKeyID = testConsoleAPIKeyID
 			if id, err := a.LookupInspectionKeyID(t.Context(), c); err != nil || id != testConsoleAPIKeyID || count.Load() != 1 {
@@ -683,7 +702,7 @@ func TestParseConsoleHomeLiveEmptyKeyList(t *testing.T) {
 	t.Parallel()
 	html := `self.__next_f.push([1,"{\"state\":{\"data\":{\"$typeName\":\"auth_mgmt.ListApiKeysResponse\",\"apiKeys\":[]}},\"team\":{\"$typeName\":\"prod_auth.Team\",\"teamId\":\"` + testTeamID + `\",\"aclStrings\":[\"team:flag:cursor-legacy-cleared\"]}}"])`
 	home := parseConsoleHome([]byte(html))
-	if home.apiKeyID != "" || home.teamID != testTeamID {
+	if home.apiKeyID != "" || home.teamID != testTeamID || home.keyState != "empty_key_list" {
 		t.Fatalf("home = %#v", home)
 	}
 }

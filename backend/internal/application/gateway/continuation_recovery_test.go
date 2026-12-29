@@ -59,14 +59,14 @@ func TestContinuationRecoveryProgression(t *testing.T) {
 		{probeWrongTool, 3, 24 * time.Hour},
 		{probeWrongTool, 3, 24 * time.Hour},
 	} {
-		s.finishContinuationRecovery(ctx, h, step.outcome, Usage{}, 1, now)
+		s.finishContinuationRecovery(ctx, h, continuationResult{outcome: step.outcome}, 1, now)
 		s.coolContinuation(ctx, target) // delayed duplicate must not reset stage or deadline
 		now = now.Add(step.delay)
 		claim(now.Add(-time.Second), 0)
 		h = claim(now, step.stage)
 		checkRoute(true)
 	}
-	s.finishContinuationRecovery(ctx, h, probePassed, Usage{}, 1, now)
+	s.finishContinuationRecovery(ctx, h, continuationResult{outcome: probePassed}, 1, now)
 	checkRoute(false)
 	claim(now.Add(48*time.Hour), 0)
 	s.coolContinuation(ctx, target)

@@ -33,4 +33,6 @@ type PoolInspection struct {
 	Passes     int
 	Failures   int
 	LeaseUntil time.Time
+	// RetryAt delays scheduled inspection only. It does not occupy a slot or change the verdict.
+	RetryAt time.Time
 }

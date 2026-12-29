@@ -23,6 +23,7 @@ type poolInspectionModel struct {
 	Signal     string        `gorm:"size:20;not null;default:''"`
 	LeaseUntil int64         `gorm:"not null;index:idx_pool_inspections_lease"`
 	LeaseStart int64         `gorm:"not null"`
+	RetryAt    int64         `gorm:"not null;default:0"`
 	Account    *accountModel `gorm:"foreignKey:AccountID;references:ID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE"`
 }
 
@@ -99,7 +100,7 @@ func (r *AccountRepository) PoolInspections(ctx context.Context, now time.Time) 
 		items = append(items, account.PoolInspection{
 			AccountID: row.AccountID, Provider: account.Provider(row.Provider),
 			LastProbe: inspectionTime(row.LastProbe), LastPass: inspectionTime(row.LastPass),
-			Passes: row.Passes, Failures: row.Failures, LeaseUntil: inspectionTime(row.LeaseUntil),
+			Passes: row.Passes, Failures: row.Failures, LeaseUntil: inspectionTime(row.LeaseUntil), RetryAt: inspectionTime(row.RetryAt),
 		})
 	}
 	return items, budget.Used, inspectionTime(budget.PauseUntil), nil
@@ -178,7 +179,7 @@ func (r *AccountRepository) ClaimPoolInspection(ctx context.Context, item accoun
 		}
 		// A hold can reset passes without changing the last probe timestamp.
 		// Reject a pre-hold snapshot even just after recovery has released it.
-		if row.LastProbe != inspectionNanos(item.LastProbe) || row.Passes != item.Passes || row.LeaseUntil > now.UnixNano() {
+		if row.LastProbe != inspectionNanos(item.LastProbe) || row.Passes != item.Passes || row.LeaseUntil > now.UnixNano() || row.RetryAt > now.UnixNano() {
 			return nil
 		}
 		row.LeaseUntil, row.LeaseStart = until.UnixNano(), now.UnixNano()
@@ -192,7 +193,7 @@ func (r *AccountRepository) ClaimPoolInspection(ctx context.Context, item accoun
 	return claimed && err == nil, err
 }
 
-// FinishPoolInspection 的布尔值仅表示成绩或退款是否生效。晚到的 402/429
+// FinishPoolInspection 的布尔值仅表示成绩或退款是否生效。晚到的 429
 // 即使已失去租约，也须通知其他实例暂停；较短的暂停不能覆盖较长的暂停。
 func (r *AccountRepository) FinishPoolInspection(ctx context.Context, item account.PoolInspection, pauseUntil time.Time) (bool, error) {
 	if item.AccountID == 0 || inspectionNanos(item.LeaseUntil) == 0 || item.Passes < 0 || item.Failures < 0 {
@@ -226,6 +227,7 @@ func (r *AccountRepository) FinishPoolInspection(ctx context.Context, item accou
 			row.Passes, row.Failures, row.Signal = item.Passes, item.Failures, item.Verdict()
 		}
 		row.LeaseUntil, row.LeaseStart = 0, 0
+		row.RetryAt = inspectionNanos(item.RetryAt)
 		if err := tx.Save(&row).Error; err != nil {
 			return err
 		}
@@ -254,7 +256,7 @@ func (r *AccountRepository) RecordPoolInspectionPass(ctx context.Context, id uin
 		row.Signal = account.InspectionAvailable
 		row.LastProbe, row.LastPass = at, at
 		row.Passes++
-		row.Failures, row.LeaseUntil, row.LeaseStart = 0, 0, 0
+		row.Failures, row.LeaseUntil, row.LeaseStart, row.RetryAt = 0, 0, 0, 0
 		return tx.Save(row).Error
 	})
 }

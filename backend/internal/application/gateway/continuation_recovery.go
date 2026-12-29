@@ -140,11 +140,11 @@ func (s *Service) recoverContinuationSlot(ctx context.Context, now time.Time, pa
 		}()
 	}
 	t := continuationTarget{provider: h.Provider, id: h.AccountID, quota: s.providers.QuotaMode(h.Provider, h.UpstreamModel)}
-	result, usage, attempts := s.verifyContinuation(ctx, t, nil)
+	result, attempts := s.verifyContinuation(ctx, t, nil)
 	if ctx.Err() != nil {
 		return false // the lease will expire; never release on shutdown
 	}
-	s.finishContinuationRecovery(ctx, h, result, usage, attempts, time.Now().UTC())
+	s.finishContinuationRecovery(ctx, h, result, attempts, time.Now().UTC())
 	return true
 }
 
@@ -175,16 +175,18 @@ const (
 	probeRecoveryPayment probeOutcome = "recovery_payment_required"
 )
 
-func (s *Service) finishContinuationRecovery(ctx context.Context, h account.ContinuationRecovery, outcome probeOutcome, usage Usage, attempts int, now time.Time) {
+func (s *Service) finishContinuationRecovery(ctx context.Context, h account.ContinuationRecovery, result continuationResult, attempts int, now time.Time) {
+	outcome, usage := result.outcome, result.usage
 	stage := h.Failures
 	next := now.Add(15 * time.Minute)
 	switch outcome {
 	case probeRecoveryLimited, probeRecoveryPayment:
 		next = now.Add(time.Hour)
-		// An hourly retry of the same depleted account can keep pausing
-		// the entire pool. Back off this recovery only, retaining Retry-After.
 		if outcome == probeRecoveryPayment {
 			next = now.Add(defaultFreeQuotaRecoveryPause)
+			if result.retryAt.After(next) {
+				next = result.retryAt
+			}
 		}
 		if p := s.pool; p != nil {
 			p.mu.Lock()
