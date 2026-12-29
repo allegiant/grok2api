@@ -670,7 +670,7 @@ func TestNativeHistoryFiltersForeignReasoningBeforeForward(t *testing.T) {
 		ReasoningOrigins: &provider.ReasoningOrigins{}, PromptCacheKey: "thread1",
 		Body: []byte(`{"model":"grok-4.7","input":[{"role":"user","content":"check"}]}`),
 	}
-	const output = `{"type":"reasoning","id":"rs_1","encrypted_content":"proof1"},{"type":"function_call","name":"check","arguments":"{}","call_id":"call_1"}`
+	const output = `{"type":"reasoning","id":"rs_1","encrypted_content":"proof1","summary":[{"type":"summary_text","text":"earlier plan"}]},{"type":"function_call","name":"check","arguments":"{}","call_id":"call_1"}`
 	var sent string
 	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		buf, err := io.ReadAll(request.Body)
@@ -704,7 +704,8 @@ func TestNativeHistoryFiltersForeignReasoningBeforeForward(t *testing.T) {
 	}{{11, "team1", true}, {12, "team2", false}, {13, "", false}, {14, "team1", true}} {
 		req.Credential.ID, req.Credential.TeamID = tc.id, tc.team
 		run()
-		if strings.Contains(sent, "proof1") != tc.keep || strings.Count(sent, "call_1") != 2 || !strings.Contains(sent, "received") {
+		if strings.Contains(sent, "proof1") != tc.keep || strings.Contains(sent, "earlier plan") != tc.keep ||
+			strings.Count(sent, "call_1") != 2 || !strings.Contains(sent, "received") {
 			t.Fatalf("wrong history for %d: %s", tc.id, sent)
 		}
 	}

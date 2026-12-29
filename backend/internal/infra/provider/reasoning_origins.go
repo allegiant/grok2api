@@ -69,6 +69,25 @@ type reasoningItem struct {
 	Summary   json.RawMessage
 }
 
+// A real tool result supersedes planning notes before it. Ignore nested
+// tool-shaped data and keep any later, unfinished text turn independent.
+func lastClientToolResult(input []json.RawMessage) int {
+	for i := len(input) - 1; i >= 0; i-- {
+		if !bytes.Contains(input[i], []byte("_call_output")) {
+			continue
+		}
+		var item struct {
+			Type   string
+			CallID string `json:"call_id"`
+		}
+		if json.Unmarshal(input[i], &item) == nil && strings.TrimSpace(item.CallID) != "" &&
+			(item.Type == "function_call_output" || item.Type == "custom_tool_call_output") {
+			return i
+		}
+	}
+	return -1
+}
+
 // Filter only opaque reasoning. Preserve call IDs, tool arguments, outputs,
 // ordinary messages, numeric precision and upstream compaction items.
 func (r ResponseResourceRequest) FilterReasoningHistory(body []byte, owner string, logger *slog.Logger) []byte {
@@ -82,11 +101,15 @@ func (r ResponseResourceRequest) FilterReasoningHistory(body []byte, owner strin
 	}
 	kept := input[:0]
 	removed, summarized := 0, 0
-	for _, raw := range input {
+	lastResult, skipped, skippedBytes := -1, 0, 0
+	for i, raw := range input {
 		var item reasoningItem
 		if !bytes.Contains(raw, []byte(`"encrypted_content"`)) || json.Unmarshal(raw, &item) != nil || item.Type != "reasoning" || item.Encrypted == "" || r.ReasoningOrigins.matches(owner, item.Encrypted, false) {
 			kept = append(kept, raw)
 			continue
+		}
+		if removed == 0 {
+			lastResult = lastClientToolResult(input)
 		}
 		removed++
 		var parts []string
@@ -98,6 +121,15 @@ func (r ResponseResourceRequest) FilterReasoningHistory(body []byte, owner strin
 			}
 		}
 		if len(parts) > 0 {
+			// Do not turn unverified plans into extra assistant replies in
+			// completed tool history. Forward the actual calls and results.
+			if i < lastResult {
+				skipped++
+				for _, part := range parts {
+					skippedBytes += len(part)
+				}
+				continue
+			}
 			summarized++
 			message, _ := json.Marshal(map[string]string{"role": "assistant", "type": "message", "content": "Prior model reasoning summary:\n" + strings.Join(parts, "\n")})
 			kept = append(kept, message)
@@ -108,7 +140,8 @@ func (r ResponseResourceRequest) FilterReasoningHistory(body []byte, owner strin
 	}
 	if logger != nil {
 		logger.Info("reasoning_history_filtered", "request_id", r.RequestID, "account_id", r.Credential.ID,
-			"removed", removed, "summaries_kept", summarized)
+			"removed", removed, "summaries_kept", summarized,
+			"tool_summaries_skipped", skipped, "tool_summary_bytes_skipped", skippedBytes)
 	}
 	payload["input"], _ = json.Marshal(kept)
 	result, _ := json.Marshal(payload)

@@ -348,7 +348,7 @@ Responses and Chat Completions report OpenAI-style total input. Messages reports
 
 **Conversation affinity and reasoning replay.** Build and Console prefer the previous eligible account for the same session. Use a stable, unique `prompt_cache_key` per conversation. For matching first messages without a session ID, a new standalone request can select a different account.
 
-The gateway scopes encrypted reasoning to its upstream endpoint and team, falling back to the individual account when no team ID is available. For client-supplied history, each process remembers only the last 32,768 distinct ownership fingerprints. On failover, restart or eviction, unverified encrypted reasoning is omitted. Ordinary messages, readable summaries, tool calls and tool results are retained. The `reasoning_history_filtered` log records the number omitted.
+The gateway scopes encrypted reasoning to its upstream endpoint and team, falling back to the individual account when no team ID is available. For client-supplied history, each process remembers only the last 32,768 distinct ownership fingerprints. On failover, restart or eviction, the gateway omits unverified encrypted reasoning and preserves ordinary messages, tool calls and tool results. For those unverified items, it drops summaries preceding the last client tool result and retains readable summaries after that result or in histories without tool results. The `reasoning_history_filtered` log reports the omitted summaries and their text size in bytes as `tool_summaries_skipped` and `tool_summary_bytes_skipped`.
 
 ## API
 
