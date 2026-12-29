@@ -14,17 +14,20 @@ const inspectedModel = "grok-4.7"
 
 // 时间戳用 Unix 纳秒，避免 PostgreSQL 时间精度截断后租约标识不再相等。
 type poolInspectionModel struct {
-	AccountID  uint64        `gorm:"primaryKey;autoIncrement:false"`
-	Provider   string        `gorm:"size:32;not null"`
-	LastProbe  int64         `gorm:"not null"`
-	LastPass   int64         `gorm:"not null"`
-	Passes     int           `gorm:"not null"`
-	Failures   int           `gorm:"not null"`
-	Signal     string        `gorm:"size:20;not null;default:''"`
-	LeaseUntil int64         `gorm:"not null;index:idx_pool_inspections_lease"`
-	LeaseStart int64         `gorm:"not null"`
-	RetryAt    int64         `gorm:"not null;default:0"`
-	Account    *accountModel `gorm:"foreignKey:AccountID;references:ID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE"`
+	AccountID      uint64        `gorm:"primaryKey;autoIncrement:false"`
+	Provider       string        `gorm:"size:32;not null"`
+	LastProbe      int64         `gorm:"not null"`
+	LastPass       int64         `gorm:"not null"`
+	Passes         int           `gorm:"not null"`
+	Failures       int           `gorm:"not null"`
+	Signal         string        `gorm:"size:20;not null;default:''"`
+	LeaseUntil     int64         `gorm:"not null;index:idx_pool_inspections_lease"`
+	LeaseStart     int64         `gorm:"not null"`
+	RetryAt        int64         `gorm:"not null;default:0"`
+	CodingProbeAt  int64         `gorm:"not null;default:0"`
+	CodingResultAt int64         `gorm:"not null;default:0"`
+	CodingPassed   bool          `gorm:"not null;default:false"`
+	Account        *accountModel `gorm:"foreignKey:AccountID;references:ID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE"`
 }
 
 func (poolInspectionModel) TableName() string { return "account_pool_inspections" }
@@ -101,6 +104,7 @@ func (r *AccountRepository) PoolInspections(ctx context.Context, now time.Time) 
 			AccountID: row.AccountID, Provider: account.Provider(row.Provider),
 			LastProbe: inspectionTime(row.LastProbe), LastPass: inspectionTime(row.LastPass),
 			Passes: row.Passes, Failures: row.Failures, LeaseUntil: inspectionTime(row.LeaseUntil), RetryAt: inspectionTime(row.RetryAt),
+			CodingProbeAt: inspectionTime(row.CodingProbeAt), CodingResultAt: inspectionTime(row.CodingResultAt), CodingPassed: row.CodingPassed,
 		})
 	}
 	return items, budget.Used, inspectionTime(budget.PauseUntil), nil
@@ -179,7 +183,8 @@ func (r *AccountRepository) ClaimPoolInspection(ctx context.Context, item accoun
 		}
 		// A hold can reset passes without changing the last probe timestamp.
 		// Reject a pre-hold snapshot even just after recovery has released it.
-		if row.LastProbe != inspectionNanos(item.LastProbe) || row.Passes != item.Passes || row.LeaseUntil > now.UnixNano() || row.RetryAt > now.UnixNano() {
+		if row.LastProbe != inspectionNanos(item.LastProbe) || row.CodingProbeAt != inspectionNanos(item.CodingProbeAt) ||
+			row.Passes != item.Passes || row.LeaseUntil > now.UnixNano() || row.RetryAt > now.UnixNano() {
 			return nil
 		}
 		row.LeaseUntil, row.LeaseStart = until.UnixNano(), now.UnixNano()
@@ -217,7 +222,10 @@ func (r *AccountRepository) FinishPoolInspection(ctx context.Context, item accou
 			}
 			return nil
 		}
-		if row.LastProbe == inspectionNanos(item.LastProbe) {
+		if row.CodingProbeAt != inspectionNanos(item.CodingProbeAt) {
+			row.CodingProbeAt = inspectionNanos(item.CodingProbeAt)
+			row.CodingResultAt, row.CodingPassed = inspectionNanos(item.CodingResultAt), item.CodingPassed
+		} else if row.LastProbe == inspectionNanos(item.LastProbe) {
 			// 未实际发出请求。跨 UTC 日的旧租约不能退还新一天的预算。
 			if inspectionTime(row.LeaseStart).Format(time.DateOnly) == budget.Day && budget.Used > 0 {
 				budget.Used--
@@ -225,6 +233,9 @@ func (r *AccountRepository) FinishPoolInspection(ctx context.Context, item accou
 		} else {
 			row.LastProbe, row.LastPass = inspectionNanos(item.LastProbe), inspectionNanos(item.LastPass)
 			row.Passes, row.Failures, row.Signal = item.Passes, item.Failures, item.Verdict()
+			if row.Failures > 0 {
+				row.CodingResultAt, row.CodingPassed = 0, false
+			}
 		}
 		row.LeaseUntil, row.LeaseStart = 0, 0
 		row.RetryAt = inspectionNanos(item.RetryAt)

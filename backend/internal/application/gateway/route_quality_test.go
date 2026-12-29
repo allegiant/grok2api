@@ -64,6 +64,16 @@ func TestConversationQualityRouting(t *testing.T) {
 	}
 	run("tie", "grok-4.7", plain, c.ID)
 	run("followup", "grok-4.7", followup, c.ID)
+	const coding = `{"model":"grok-4.7","input":"fix","tools":[{"type":"function","name":"StrReplace"}]}`
+	s.pool.coding = map[uint64]bool{b2: true, c.ID: false}
+	run("coding-balanced", "grok-4.7", coding, b2)
+	run("coding-bound-console", "Console/grok-4.7", coding, c.ID)
+	run("coding-build", "Build/grok-4.7", coding, b2)
+	run("coding-chat", "grok-4.7", plain, c.ID)
+	s.pool.coding = map[uint64]bool{b2: false, c.ID: true}
+	run("coding-balanced", "grok-4.7", coding, b2)
+	run("coding-next", "grok-4.7", coding, c.ID)
+	s.pool.coding = nil
 	// A fresh repeat pass wins only on deep tool histories. Existing
 	// affinity and explicit routing must take precedence over this preference.
 	s.pool.historyRanks = s.pool.ranks.forToolHistory([]account.PoolInspection{{AccountID: b2, Passes: 2}})

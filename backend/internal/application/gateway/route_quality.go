@@ -81,7 +81,7 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 	var ranks inspectionRanks
 	shared := comparableRoutes(input, routes, request, operation)
 	if shared {
-		ctx = s.pool.rankToolHistory(ctx, request.longToolHistory)
+		ctx = s.pool.rankRequest(ctx, request)
 		ranks, _ = ctx.Value(inspectionRanksKey{}).(inspectionRanks)
 	}
 	fallback := conversationChoice{route: routes[0]}
@@ -111,7 +111,7 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 						return alt.route, alt.session, lease, nil
 					}
 				}
-				if lease := s.reserveStallAlternative(session.toolPlanContext(ctx, request.preferToolBudget), session, turn, bound, route.Provider); lease != nil {
+				if lease := s.reserveStallAlternative(session.requestPlanContext(ctx, request), session, turn, bound, route.Provider); lease != nil {
 					return route, session, lease, nil
 				}
 			}
@@ -156,7 +156,7 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 		if len(session.normalCandidates) == 0 {
 			continue
 		}
-		plan, err := s.selector.planCandidateIndexes(session.toolPlanContext(ctx, request.preferToolBudget), session.values, session.normalCandidates, time.Now().UTC(),
+		plan, err := s.selector.planCandidateIndexes(session.requestPlanContext(ctx, request), session.values, session.normalCandidates, time.Now().UTC(),
 			s.selector.resolveTierOrder(session.provider, session.upstreamModel, session.quotaMode))
 		if err != nil || plan.Len() == 0 {
 			continue
@@ -201,32 +201,28 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 	}
 }
 
-// Only a recent verified Console pass wins across grades. Pending reviews,
-// old or low-band passes and failed checks get no cross-grade preference.
+// A recent Console pass can be used without a separate quota probe.
 func (choice *conversationChoice) freshConsole() bool {
 	return choice.route.Provider == account.ProviderConsole &&
 		choice.session.normalPlan.scores[0].toolReliability >= inspectionFresh
 }
 
-// Preserve rendezvous order between equal targets of the same provider.
+// Prefer verified quality, then relative reserves (each provider uses
+// different units). Preserve the Console tie-break and rendezvous order.
 func bestConversationChoice(choices []conversationChoice) *conversationChoice {
 	var best *conversationChoice
-	var rank int
+	var rank, reserve int
 	for i := range choices {
 		choice := &choices[i]
 		plan := choice.session.normalPlan
 		if plan.Len() == 0 {
 			continue
 		}
-		score := plan.scores[0].toolReliability
-		if best != nil && max(rank, score) < inspectionRepeated && choice.freshConsole() != best.freshConsole() {
-			if choice.freshConsole() {
-				best, rank = choice, score
-			}
-			continue
-		}
-		if best == nil || score > rank || (score == rank && choice.route.Provider == account.ProviderConsole && best.route.Provider != account.ProviderConsole) {
-			best, rank = choice, score
+		head := plan.scores[0]
+		preferConsole := best != nil && choice.route.Provider == account.ProviderConsole && best.route.Provider != account.ProviderConsole
+		if best == nil || head.toolReliability > rank || head.toolReliability == rank &&
+			(head.reserve > reserve || head.reserve == reserve && preferConsole) {
+			best, rank, reserve = choice, head.toolReliability, head.reserve
 		}
 	}
 	return best

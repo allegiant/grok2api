@@ -11,6 +11,7 @@ export type PoolInspectionStatusDTO = {
   recoveryDue?: number; recoveryRunning?: number;
   fresh?: number; reviewing?: number;
   testAvailable?: number; testUnavailable?: number;
+  codingPassed?: number; codingFailed?: number;
   eligible: number; healthy: number; excellent: number; suspect: number; unknown: number; target: number; due: number;
   used: number; budget: number; pausedUntil?: string; updatedAt?: string;
 };
@@ -247,6 +248,7 @@ const decodePoolInspectionStatus = createObjectDecoder<PoolInspectionStatusDTO>(
   recoveryDue: isOptional(isNumber), recoveryRunning: isOptional(isNumber),
   fresh: isOptional(isNumber), reviewing: isOptional(isNumber),
   testAvailable: isOptional(isNumber), testUnavailable: isOptional(isNumber),
+  codingPassed: isOptional(isNumber), codingFailed: isOptional(isNumber),
   eligible: isNumber, healthy: isNumber, excellent: isNumber, suspect: isNumber, unknown: isNumber, target: isNumber, due: isNumber,
   used: isNumber, budget: isNumber, pausedUntil: isOptional(isString), updatedAt: isOptional(isString),
 });

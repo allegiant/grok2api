@@ -31,6 +31,8 @@ func inspectConversationQuality(body []byte, op audit.Operation, model string, m
 		return q
 	}
 	shape := inspectQualityRequest(converted, minOutput)
+	q.coding = shape.coding && !shape.hosted && !q.store && orig["previous_response_id"] == nil && orig["conversation"] == nil
+	q.largeToolInput = shape.largeToolInput && !q.store && orig["previous_response_id"] == nil && orig["conversation"] == nil
 	if !shape.declaresFunction || shape.hosted {
 		return q
 	}

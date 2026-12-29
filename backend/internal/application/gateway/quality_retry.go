@@ -489,6 +489,8 @@ type qualityRequest struct {
 	localShell       bool
 	hostedShell      bool
 	longToolHistory  bool
+	coding           bool
+	largeToolInput   bool
 	preferToolBudget bool
 	bareToolResume   bool
 	shortFollowup    bool
@@ -571,6 +573,9 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	// text-only stops. Count actual result items, never text inside a message.
 	request.preferToolBudget = request.declaresFunction && !request.hosted && !request.store &&
 		payload["previous_response_id"] == nil && payload["conversation"] == nil
+	request.coding = request.coding && !request.hosted && !request.store && payload["tool_choice"] != "none" &&
+		payload["previous_response_id"] == nil && payload["conversation"] == nil
+	request.largeToolInput = request.preferToolBudget && len(body) >= 128<<10 && payload["tool_choice"] != "none"
 	request.bareToolResume = request.preferToolBudget && request.hasToolResult &&
 		bareToolResume(items) && pairedClientFunctions(payload["tools"], items)
 	if results >= 64 && request.preferToolBudget {
@@ -685,6 +690,7 @@ func (tools *qualityRequest) observeTools(value any) {
 			continue
 		}
 		kind := jsonNodeString(tool["type"])
+		tools.coding = tools.coding || codingTool(kind, tool)
 		switch kind {
 		case "function":
 			tools.declaresFunction = true

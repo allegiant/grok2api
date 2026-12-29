@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -24,25 +25,29 @@ type poolInspectionStore interface {
 }
 
 type poolInspector struct {
-	store           poolInspectionStore
-	load            func() int
-	wake            chan struct{}
-	workers         sync.WaitGroup
-	mu              sync.Mutex
-	cfg             settings.PoolInspectionConfig
-	status          PoolInspectionStatus
-	ranks           inspectionRanks
-	historyRanks    inspectionRanks
-	running         map[uint64]context.CancelFunc
-	borrowed        int // reserved, including claims currently in progress
-	recovering      int // claimed jobs, including the independent recovery worker
-	recent          map[uint64]time.Time
-	unavailable     map[uint64]time.Time
-	stalled         map[uint64]time.Time
-	keyLookupActive bool
-	keyCursor       uint64
-	nextKeyLookup   time.Time
-	keyRetry        map[uint64]time.Time
+	store              poolInspectionStore
+	load               func() int
+	wake               chan struct{}
+	workers            sync.WaitGroup
+	mu                 sync.Mutex
+	cfg                settings.PoolInspectionConfig
+	status             PoolInspectionStatus
+	ranks              inspectionRanks
+	historyRanks       inspectionRanks
+	coding             map[uint64]bool
+	codingRunning      bool
+	nextCoding         time.Time
+	nextCodingProvider account.Provider
+	running            map[uint64]context.CancelFunc
+	borrowed           int // reserved, including claims currently in progress
+	recovering         int // claimed jobs, including the independent recovery worker
+	recent             map[uint64]time.Time
+	unavailable        map[uint64]time.Time
+	stalled            map[uint64]time.Time
+	keyLookupActive    bool
+	keyCursor          uint64
+	nextKeyLookup      time.Time
+	keyRetry           map[uint64]time.Time
 }
 
 // ConfigurePoolInspection is startup-only. Routing and admission need no
@@ -69,6 +74,7 @@ func (s *Service) UpdatePoolInspection(cfg settings.PoolInspectionConfig) {
 	p.cfg = cfg
 	p.ranks = nil
 	p.historyRanks = nil
+	p.coding = nil
 	mode := "off"
 	if s.continuationCheck != nil {
 		mode = "verify"
@@ -328,6 +334,7 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 		st.PausedUntil = &pause
 	}
 	st.Load = p.load()
+	p.coding = codingPlan(c, now, records, ranks, &st)
 	// Recovery remains independent of the proactive budget. Lend idle
 	// slots before starting new probes, never preempt work already in flight.
 	limit := inspectionLoadLimit(c, st.Load)
@@ -335,6 +342,17 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 		limit = min(limit, 1)
 	} else if st.PausedUntil == nil && st.RecoveryDue != nil && *st.RecoveryDue > 0 {
 		s.lendInspectionSlots(ctx, limit, *st.RecoveryDue)
+	}
+	var codingID uint64
+	capacity := min(inspectionCapacity(c, st.Load, st.Healthy, st.Eligible), max(0, limit-p.borrowed))
+	available := min(capacity-len(p.running), c.DailyBudget-used)
+	if slot := codingSlot(due, available); slot >= 0 && st.Load == 0 && !resuming && st.PausedUntil == nil &&
+		!p.codingRunning && !now.Before(p.nextCoding) && (st.RecoveryDue == nil || *st.RecoveryDue == 0) {
+		if review, ok := s.selector.nextCodingCheck(now, records, due, skip, p, ranks); ok {
+			codingID = review.AccountID
+			due = slices.Insert(due, slot, review)
+			st.Due = len(due)
+		}
 	}
 	switch {
 	case st.PausedUntil != nil:
@@ -348,9 +366,9 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	case len(due) == 0:
 		st.Reason = "waiting"
 	default:
-		st.Concurrency = min(inspectionCapacity(c, st.Load, st.Healthy, st.Eligible), max(0, limit-p.borrowed))
+		st.Concurrency = capacity
 		parallel := st.Concurrency + p.borrowed
-		n := min(st.Concurrency-len(p.running), c.DailyBudget-used, len(due))
+		n := min(available, len(due))
 		for i := 0; i < n; i++ {
 			item := due[i]
 			lookup := item.AccountID == lookupID
@@ -361,14 +379,29 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 				p.keyLookupActive = true
 				p.nextKeyLookup = now.Add(30 * time.Second)
 			}
-			longSample := resuming || i == 0 && used%inspectionSampleStride == 0 && st.Mode == "cooldown" && item.Provider == account.ProviderConsole
-			job, cancelJob := context.WithTimeout(ctx, thinkingRecoveryTimeout)
+			coding := item.AccountID == codingID
+			timeout := thinkingRecoveryTimeout
+			if coding {
+				p.codingRunning = true
+				timeout = codingProbeTimeout
+				p.nextCodingProvider = account.ProviderBuild
+				if item.Provider == account.ProviderBuild {
+					p.nextCodingProvider = account.ProviderConsole
+				}
+			}
+			longSample := !coding && (resuming || i == 0 && used%inspectionSampleStride == 0 && st.Mode == "cooldown" && item.Provider == account.ProviderConsole)
+			job, cancelJob := context.WithTimeout(ctx, timeout)
 			p.running[item.AccountID] = cancelJob
 			p.workers.Go(func() {
 				defer func() {
 					cancelJob()
 					p.mu.Lock()
 					delete(p.running, item.AccountID)
+					if coding {
+						p.codingRunning = false
+						// Give inventory scans a chance even if a slow check occupied the only slot.
+						p.nextCoding = time.Now().Add(max(2*time.Minute, inspectionSampleStride*interval))
+					}
 					if lookup {
 						p.keyLookupActive = false
 					}
@@ -378,7 +411,7 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 						p.fail()
 					}
 				}()
-				s.runPoolProbe(job, item, c, parallel, longSample, lookup)
+				s.runPoolProbe(job, item, c, parallel, longSample, lookup, coding)
 			})
 		}
 	}

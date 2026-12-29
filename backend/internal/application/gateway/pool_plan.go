@@ -22,6 +22,8 @@ type PoolInspectionStatus struct {
 	RecoveryRunning int        `json:"recoveryRunning"`
 	TestAvailable   int        `json:"testAvailable"`
 	TestUnavailable int        `json:"testUnavailable"`
+	CodingPassed    int        `json:"codingPassed"`
+	CodingFailed    int        `json:"codingFailed"`
 	Eligible        int        `json:"eligible"`
 	Healthy         int        `json:"healthy"`
 	Excellent       int        `json:"excellent"`
@@ -119,6 +121,7 @@ func inspectionCapacity(c settings.PoolInspectionConfig, load, healthy, total in
 }
 
 type inspectionRanksKey struct{}
+type codingGradesKey struct{}
 type inspectionRanks map[uint64]int
 
 // Freshness guards routing across providers. It is not a separate test result.
@@ -194,6 +197,10 @@ func (p *poolInspector) rankTools(ctx context.Context) context.Context {
 // The published map is immutable. Do not use a stale snapshot indefinitely
 // if scanning stops because of a database error or sustained high load.
 func (p *poolInspector) rankToolHistory(ctx context.Context, long bool) context.Context {
+	return p.rankRequest(ctx, qualityRequest{longToolHistory: long})
+}
+
+func (p *poolInspector) rankRequest(ctx context.Context, request qualityRequest) context.Context {
 	if p == nil {
 		return ctx
 	}
@@ -204,8 +211,11 @@ func (p *poolInspector) rankToolHistory(ctx context.Context, long bool) context.
 		return ctx
 	}
 	ranks := p.ranks
-	if long && p.historyRanks != nil {
+	if request.longToolHistory && p.historyRanks != nil {
 		ranks = p.historyRanks
+	}
+	if request.coding && len(p.coding) > 0 {
+		ctx = context.WithValue(ctx, codingGradesKey{}, p.coding)
 	}
 	return context.WithValue(ctx, inspectionRanksKey{}, ranks)
 }

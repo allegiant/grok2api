@@ -1505,12 +1505,12 @@ attemptLoop:
 			} else if err == nil {
 				selectionCtx := ctx
 				rankNew := (route.Provider == accountdomain.ProviderConsole ||
-					route.Provider == accountdomain.ProviderBuild && qualityInput.declaresFunction) &&
+					route.Provider == accountdomain.ProviderBuild && (qualityInput.declaresFunction || qualityInput.coding)) &&
 					!qualityInput.store && ownership == nil && !input.ThinkingRecovery && operation != audit.OperationCompaction
 				if (qualityInput.afterToolResult || rankNew) && !qualityInput.hosted && route.UpstreamModel == thinkingRecoveryModel {
-					selectionCtx = s.pool.rankToolHistory(ctx, qualityInput.longToolHistory)
+					selectionCtx = s.pool.rankRequest(ctx, qualityInput)
 				}
-				selectionCtx = selection.toolPlanContext(selectionCtx, qualityInput.preferToolBudget)
+				selectionCtx = selection.requestPlanContext(selectionCtx, qualityInput)
 				lease, err = selection.Acquire(selectionCtx, excluded, !quotaProbeAttempted)
 			}
 		}

@@ -408,6 +408,22 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 // Only a metered task with a clean terminal event can request a second
 // opinion. A broken stream or an upstream error must never trigger a retry.
 func scanGeneratedInventory(raw, generated []byte, want map[string]inventoryAnswer, sample *continuationSample, minimum int64) (probeOutcome, Usage, bool) {
+	return scanGeneratedProbe(raw, sample, minimum, inventoryGrader(generated, want))
+}
+
+type probeGrader func([]qualityResponsesOutputItem, bool) probeOutcome
+
+func inventoryGrader(generated []byte, want map[string]inventoryAnswer) probeGrader {
+	return func(items []qualityResponsesOutputItem, toolCall bool) probeOutcome {
+		result := gradeInventory(items, want, toolCall)
+		if result == probeInconclusive && toolCall && len(generated) > 0 && replayedInventory(items, generated) {
+			return probeWrongTool
+		}
+		return result
+	}
+}
+
+func scanGeneratedProbe(raw []byte, sample *continuationSample, minimum int64, grade probeGrader) (probeOutcome, Usage, bool) {
 	state := qualityScanState{protocol: qualityProtocolResponses, continuation: sample}
 	ObserveQualityChunk(&state, raw)
 	ObserveQualityChunk(&state, []byte{'\n'})
@@ -426,10 +442,7 @@ func scanGeneratedInventory(raw, generated []byte, want map[string]inventoryAnsw
 	if !ok {
 		return probeInconclusive, usage, false
 	}
-	result := gradeInventory(items, want, state.toolCall)
-	if result == probeInconclusive && state.toolCall && len(generated) > 0 && replayedInventory(items, generated) {
-		result = probeWrongTool
-	}
+	result := grade(items, state.toolCall)
 	return result, usage, result == probeInconclusive
 }
 

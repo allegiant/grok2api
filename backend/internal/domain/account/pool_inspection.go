@@ -35,4 +35,9 @@ type PoolInspection struct {
 	LeaseUntil time.Time
 	// RetryAt delays scheduled inspection only. It does not occupy a slot or change the verdict.
 	RetryAt time.Time
+	// Coding checks share the lease and budget, never the inventory streak.
+	// Inconclusive attempts advance only CodingProbeAt.
+	CodingProbeAt  time.Time
+	CodingResultAt time.Time
+	CodingPassed   bool
 }

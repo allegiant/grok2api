@@ -39,8 +39,12 @@ func (p *poolInspector) pause(until time.Time) {
 	}
 }
 
-func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection, cfg settings.PoolInspectionConfig, parallel int, longSample, lookup bool) {
+func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection, cfg settings.PoolInspectionConfig, parallel int, longSample, lookup, coding bool) {
 	p := s.pool
+	timeout := thinkingRecoveryTimeout
+	if coding {
+		timeout = codingProbeTimeout
+	}
 	t := continuationTarget{provider: item.Provider, id: item.AccountID, quota: s.providers.QuotaMode(item.Provider, thinkingRecoveryModel)}
 	adapter, ok := s.providers.Responses(item.Provider)
 	if !ok || !p.canStart(cfg) {
@@ -63,7 +67,7 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 		return
 	}
 	if cred.Provider == account.ProviderBuild {
-		if !cred.ExpiresAt.After(time.Now().Add(thinkingRecoveryTimeout)) {
+		if !cred.ExpiresAt.After(time.Now().Add(timeout)) {
 			return
 		}
 		cred.BuildRouteMode = account.BuildRouteBuild
@@ -81,7 +85,17 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 	if long {
 		rows, minimum = 650, 25000
 	}
-	body, want := inventoryProbeWithRows(rand.Uint64(), rows)
+	var body []byte
+	var grade probeGrader
+	if coding {
+		var answer codingAnswer
+		body, answer = codingProbe(rand.Uint64())
+		grade, minimum = answer.grade, 400
+	} else {
+		var want map[string]inventoryAnswer
+		body, want = inventoryProbeWithRows(rand.Uint64(), rows)
+		grade = inventoryGrader(body, want)
+	}
 	now := time.Now().UTC()
 	previousResult := item.Verdict()
 	previousPasses, previousAge := item.Passes, int64(-1)
@@ -90,7 +104,7 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 		previousAge = int64(now.Sub(item.LastPass) / time.Second)
 		early = !confirmFailure && now.Before(item.LastPass.Add(inspectionLifetime(cfg, item)))
 	}
-	until := now.Add(thinkingRecoveryTimeout + time.Minute)
+	until := now.Add(timeout + time.Minute)
 	claimed, err := p.store.ClaimPoolInspection(ctx, item, now, until, cfg.DailyBudget, parallel)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -130,17 +144,17 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 			p.mu.Unlock()
 		}
 		if sent {
-			s.logger.Info("pool_inspection_result", "account_id", t.id, "provider", t.provider, "long", long, "outcome", outcome,
+			s.logger.Info("pool_inspection_result", "account_id", t.id, "provider", t.provider, "long", long, "coding", coding, "outcome", outcome,
 				"previous_result", previousResult, "result", item.Verdict(),
 				"early", early, "previous_passes", previousPasses, "previous_pass_age_s", previousAge,
 				"current", changed, "passes", item.Passes, "failures", item.Failures, "paused", !pause.IsZero(),
 				"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
 		}
-		if changed && ctx.Err() == nil && m.cooldown && confirmFailure && outcome == probeWrongTool {
+		if !coding && changed && ctx.Err() == nil && m.cooldown && confirmFailure && outcome == probeWrongTool {
 			s.coolContinuation(final, t)
 		}
 	}()
-	if ctx.Err() != nil || !p.canStart(cfg) {
+	if ctx.Err() != nil || !p.canStart(cfg) || coding && p.load() != 0 {
 		return
 	}
 	if lookup {
@@ -155,12 +169,23 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 		}
 	}
 	sent = true
-	item.LastProbe = now
-	outcome, usage, limits = sendPoolProbe(ctx, adapter, cred, body, want, minimum)
+	if coding {
+		item.CodingProbeAt = now
+	} else {
+		item.LastProbe = now
+	}
+	outcome, usage, limits = sendPoolProbe(ctx, adapter, cred, body, grade, minimum)
 	if ctx.Err() != nil {
 		outcome = probeInconclusive
 	}
-	applyInspectionResult(&item, outcome)
+	if coding {
+		if outcome == probePassed || outcome == probeWrongTool {
+			item.CodingPassed = outcome == probePassed
+			item.CodingResultAt = now
+		}
+	} else {
+		applyInspectionResult(&item, outcome)
+	}
 }
 
 // Transport failures, limits and incomplete answers cannot change a verdict.
@@ -177,7 +202,7 @@ func applyInspectionResult(item *account.PoolInspection, outcome probeOutcome) {
 }
 
 // Exactly one generated Responses call. No client data, fallback or replay.
-func sendPoolProbe(ctx context.Context, adapter provider.ResponseAdapter, cred account.Credential, body []byte, want map[string]inventoryAnswer, minimum int64) (probeOutcome, Usage, inspectionBackoff) {
+func sendPoolProbe(ctx context.Context, adapter provider.ResponseAdapter, cred account.Credential, body []byte, grade probeGrader, minimum int64) (probeOutcome, Usage, inspectionBackoff) {
 	id := newAuditEventID()
 	resp, err := adapter.ForwardResponse(ctx, provider.ResponseResourceRequest{
 		RequestID: id, IdempotencyID: id, Method: http.MethodPost, Path: "/responses", Model: thinkingRecoveryModel, Credential: cred,
@@ -201,7 +226,7 @@ func sendPoolProbe(ctx context.Context, adapter provider.ResponseAdapter, cred a
 	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
 		return probeInconclusive, Usage{}, limits
 	}
-	outcome, usage, _ := scanGeneratedInventory(raw, body, want, &continuationSample{}, minimum)
+	outcome, usage, _ := scanGeneratedProbe(raw, &continuationSample{}, minimum, grade)
 	return outcome, usage, limits
 }
 

@@ -21,6 +21,7 @@ type candidateScore struct {
 	billingFresh      bool
 	inFlight          int
 	toolReliability   int
+	reserve           int
 	consoleBudget     int
 	remaining         float64
 	lastSelected      time.Time
@@ -82,6 +83,9 @@ func candidateScoreBetter(values []account.RoutingCandidate, leftScore, rightSco
 	if leftKnown != rightKnown {
 		return leftKnown
 	}
+	if leftScore.toolReliability != rightScore.toolReliability && max(leftScore.toolReliability, rightScore.toolReliability) >= inspectionCoding {
+		return leftScore.toolReliability > rightScore.toolReliability
+	}
 	// A synced remote window with remaining quota is a stronger routing signal
 	// than priority or tier. Unknown windows remain eligible as a fallback, but
 	// cannot displace an account whose requested mode is known to be available.
@@ -108,6 +112,9 @@ func candidateScoreBetter(values []account.RoutingCandidate, leftScore, rightSco
 	}
 	if leftScore.toolReliability != rightScore.toolReliability {
 		return leftScore.toolReliability > rightScore.toolReliability
+	}
+	if leftScore.reserve != rightScore.reserve {
+		return leftScore.reserve > rightScore.reserve
 	}
 	if leftScore.remaining != rightScore.remaining {
 		return leftScore.remaining > rightScore.remaining
@@ -187,6 +194,8 @@ func (s *Selector) planCandidateIndexesWithHints(ctx context.Context, values []a
 	}
 
 	ranks, _ := ctx.Value(inspectionRanksKey{}).(inspectionRanks)
+	grades, _ := ctx.Value(codingGradesKey{}).(map[uint64]bool)
+	taskConsumed, preferReserve := ctx.Value(taskReserveKey{}).(map[accountQuotaConsumptionKey]int)
 	consumed, preferBudget := ctx.Value(consoleToolBudgetKey{}).(map[accountQuotaConsumptionKey]int)
 	s.selectionMu.RLock()
 	scores := make([]candidateScore, 0, length)
@@ -226,6 +235,16 @@ func (s *Selector) planCandidateIndexesWithHints(ctx context.Context, values []a
 		if candidate.Billing != nil {
 			score.remaining = candidate.Billing.Remaining()
 			score.billingFresh = now.Sub(candidate.Billing.SyncedAt) <= 30*time.Minute
+		}
+		if pass, ok := grades[candidate.Credential.ID]; ok && score.toolReliability > 0 {
+			if pass {
+				score.toolReliability = inspectionCoding
+			} else {
+				score.toolReliability = 0
+			}
+		}
+		if preferReserve {
+			score.reserve = taskReserve(candidate, taskConsumed, now)
 		}
 		scores = append(scores, score)
 	}

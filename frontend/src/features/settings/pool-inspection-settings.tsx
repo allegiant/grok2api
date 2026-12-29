@@ -100,6 +100,16 @@ function InspectionStatus({ revision }: { revision: string }) {
                 </div>
               </dl>
               <p className="leading-5 text-muted-foreground">{t("settingsInspection.testHelp")}</p>
+              {status.codingPassed !== undefined && status.codingFailed !== undefined && (
+                <div className="space-y-2 border-t pt-3">
+                  <h4 className="font-medium">{t("settingsInspection.codingTitle")}</h4>
+                  <dl className="grid grid-cols-2 gap-3">
+                    <Metric label={t("settingsInspection.codingPassed")} value={status.codingPassed.toLocaleString(i18n.language)} />
+                    <Metric label={t("settingsInspection.codingFailed")} value={status.codingFailed.toLocaleString(i18n.language)} />
+                  </dl>
+                  <p className="leading-5 text-muted-foreground">{t("settingsInspection.codingHelp")}</p>
+                </div>
+              )}
               {status.mode === "verify" && <p className="text-muted-foreground">{t("settingsInspection.verifyHelp")}</p>}
             </div>
           )}

@@ -254,7 +254,11 @@ The scheduler checks eligible Build and Console accounts for `grok-4.7` using ge
 
 One pass remains valid for 24 hours by default and consecutive passes for 48 hours. A hold resets the streak. In cooldown mode, ranked requests prefer recent passes for at most the first quarter of the configured interval. Older valid passes still rank above unknown accounts. A pending traffic-triggered review suspends the bonus at the next scan.
 
-In cooldown mode, new shared `grok-4.7` conversations prefer recently verified Console accounts until review is due. Low, dropped and pending results get no extra priority. If none qualify, normal ranking applies. Existing bindings, explicit provider selection, stored responses and hosted tools retain their routing constraints. Build requests with client functions also use inspection results within the configured account priorities.
+In cooldown mode, new shared `grok-4.7` conversations normally prefer recently verified Console accounts until review is due. Existing bindings, explicit provider selection, stored responses and hosted tools retain their routing constraints.
+
+When client traffic is idle, each instance can use one inspection slot to check a Build or Console account with a valid basic pass. The check simulates reading a Lua module and grades all 11 arguments of a proposed fix. It uses the shared daily budget and never executes the tools. By default, results last 24 hours and a wrong answer can be retested after two hours. Timeouts and rate limits leave the previous result intact.
+
+In cooldown mode, new coding sessions with recognized editing or shell tools prefer accounts that passed the coding check. A wrong answer removes the inspection bonus only for coding requests. It cannot trigger a hold. For comparable accounts, coding and long tool requests favor higher remaining quota using cached data. Client requests never wait for a coding check.
 
 For native streaming Responses on Build, a metered text-only answer to an explicit function requirement can trigger a separate check even on short prompts or without requested summaries. A `max_output_tokens` termination requires at least 256 visible characters and no tool activity, refusal or mixed output. A truncated answer alone cannot place a model on hold. The generated check requires all three calls to match the exact, unique integer fields in their schemas.
 
