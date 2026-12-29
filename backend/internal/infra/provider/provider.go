@@ -393,6 +393,8 @@ type ResponseResourceRequest struct {
 	DefaultReasoningSummary bool
 	// GuardSummaryOnly applies to native client streams, never to background probes.
 	GuardSummaryOnly bool `json:"-"`
+	// BareToolResume identifies a client asking only to continue after tool results.
+	BareToolResume bool `json:"-"`
 	// GrokTurnIndex is the explicit Grok Shell client turn; it is validated before Build egress and never fabricated by the server.
 	GrokTurnIndex string
 	// TransientRetry is the one-based turn resubmission attempt. Zero marks the

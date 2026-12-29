@@ -29,6 +29,7 @@ type ResponsesProgress struct {
 	RepeatedSentences int         `json:"repeated_sentences"`
 	MaxRepeatedRun    int         `json:"max_repeated_run"`
 	LongSummaryOnlyMS int64       `json:"long_summary_only_ms,omitempty"`
+	FilteredResume    bool        `json:"filtered_tool_resume,omitempty"`
 	StallReason       string      `json:"stall_reason,omitempty"`
 	Summary           DeltaCounts `json:"summary"`
 	Reasoning         DeltaCounts `json:"reasoning"`
@@ -67,18 +68,28 @@ func (p *progressTracker) summaryOnly() bool {
 	return p != nil && p.guardSummaryOnly && p.Terminal == "" && !p.Done && p.Skipped == 0 && p.Summary.Count > p.Summary.Blank
 }
 
+const toolResumeBudget = "tool_resume_summary_budget"
+
 // Check after a complete read so a coalesced tool or terminal event wins.
 // Providers chunk summaries differently. Record the first crossing of the
 // former cutoff for comparison with the eventual outcome, never as a failure.
-func (p *progressTracker) checkSummaryCycle() bool {
+func (p *progressTracker) summaryStallReason() string {
 	if !p.summaryOnly() {
-		return false
+		return ""
 	}
 	events := p.Summary.Count - p.Summary.Blank
 	if p.LongSummaryOnlyMS == 0 && p.readWait >= 5*time.Minute && events >= 128 && p.summaryBytes >= 12<<10 {
 		p.LongSummaryOnlyMS = p.readWait.Milliseconds()
 	}
-	return events >= 3 && p.sentences != nil && p.sentences.cycling(p.SummarySentences)
+	if events >= 3 && p.sentences != nil && p.sentences.cycling(p.SummarySentences) {
+		return "sentence_cycle"
+	}
+	// Only a bare tool resume with filtered history has this limit. Never
+	// charge downstream backpressure or ordinary long reasoning to it.
+	if p.FilteredResume && p.readWait >= 2*time.Minute && events >= 64 && p.summaryBytes >= 8<<10 {
+		return toolResumeBudget
+	}
+	return ""
 }
 
 // event records diagnostics and reports whether to reset the idle clock.

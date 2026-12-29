@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 )
@@ -27,9 +28,12 @@ var ErrUpstreamResponseEmpty = errors.New("upstream response body is empty")
 // guard. It is distinct from a transport cut (upstream_stream_interrupted).
 var ErrUpstreamOutputLoop = errors.New("model output loop detected")
 
-// ErrReasoningStall marks a summary cycle or a provider deadline reached
-// while still generating only summaries, distinct from an idle stream.
+// ErrReasoningStall marks a stream stuck generating only summaries.
 var ErrReasoningStall = errors.New("reasoning summaries stalled before output")
+
+// ErrToolResumeStall shares the stall review policy but distinguishes a
+// bounded client resume from a cycle or a provider request deadline.
+var ErrToolResumeStall = fmt.Errorf("%w: tool resume summary budget exhausted", ErrReasoningStall)
 
 const ReasoningStallCode = "upstream_reasoning_stall"
 

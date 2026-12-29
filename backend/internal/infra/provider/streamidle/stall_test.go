@@ -132,6 +132,72 @@ func TestReasoningStallSplitBoundary(t *testing.T) {
 	}
 }
 
+func TestFilteredToolResumeSummaryBudget(t *testing.T) {
+	const text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"html\"}\n\n"
+	const tool = "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"x\"}}\n\n"
+	const blank = "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"   \"}\n\n"
+	for _, tc := range []struct {
+		name                  string
+		seconds, events, size int
+		tail                  string
+		stop                  bool
+	}{
+		{"11:40 snapshot", 62, 42, 5522, "", false},
+		{"11:41 snapshot", 123, 86, 10295, "", true},
+		{"10:10 snapshot", 123, 140, 12824, "", true},
+		{"boundary", 120, 64, 8192, "", true},
+		{"not enough upstream time", 119, 128, 24000, "", false},
+		{"not enough events", 180, 63, 10000, blank, false},
+		{"not enough bytes", 180, 80, 8191, blank, false},
+		{"real text", 180, 80, 11000, text, false},
+		{"tool", 180, 80, 11000, tool, false},
+		{"terminal", 180, 80, 11000, "data: [DONE]\n\n", false},
+		{"unknown", 180, 80, 11000, "data: invalid\n\n", false},
+		{"guard off", 180, 80, 11000, "", false},
+		{"ordinary turn", 305, 161, 22430, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := summaryFrames(tc.events, tc.size) + tc.tail
+			inner := &countingReadCloser{Reader: strings.NewReader(input)}
+			var final ResponsesProgress
+			r := WrapResponsesWithOptions(inner, time.Minute, nil, ResponsesOptions{
+				GuardSummaryOnly: tc.name != "guard off", FilteredResume: tc.name != "ordinary turn",
+				Report: func(_ string, p ResponsesProgress) { final = p },
+			}).(*semanticIdleReadCloser)
+			defer r.Close()
+			r.detector.progress.readWait = time.Duration(tc.seconds) * time.Second
+			r.detector.progress.start = time.Now().Add(-11 * time.Minute)
+			buf := make([]byte, len(input))
+			n, err := r.Read(buf)
+			if n != len(input) || string(buf) != input || errors.Is(err, neterror.ErrReasoningStall) != tc.stop ||
+				errors.Is(err, neterror.ErrToolResumeStall) != tc.stop || (!tc.stop && err != nil) ||
+				r.TimedOut() || (final.StallReason == "tool_resume_summary_budget") != tc.stop ||
+				(inner.closes.Load() > 0) != tc.stop {
+				t.Fatalf("read=%d err=%v progress=%+v", n, err, final)
+			}
+		})
+	}
+}
+
+func TestFilteredToolResumeSplitToolWins(t *testing.T) {
+	frames := summaryFrames(86, 10295)
+	tool := "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n"
+	r := WrapResponsesWithOptions(io.NopCloser(strings.NewReader(frames+tool)), time.Minute, nil, ResponsesOptions{
+		GuardSummaryOnly: true, FilteredResume: true,
+	}).(*semanticIdleReadCloser)
+	defer r.Close()
+	r.detector.progress.readWait = 123 * time.Second
+	buf := make([]byte, len(frames)+10)
+	n, err := r.Read(buf)
+	if n != len(buf) || err != nil {
+		t.Fatalf("first read=%d err=%v", n, err)
+	}
+	b, err := io.ReadAll(r)
+	if err != nil || string(b) != tool[10:] || r.detector.progress.Tool.Count != 1 {
+		t.Fatalf("lost tool %q %v", b, err)
+	}
+}
+
 func TestSummaryFollowedByLateOutput(t *testing.T) {
 	for _, kind := range []string{"response.function_call_arguments.delta", "response.output_text.delta"} {
 		t.Run(kind, func(t *testing.T) {

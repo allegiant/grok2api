@@ -1140,6 +1140,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			SingleAttempt:             agentRetried,
 			DefaultReasoningSummary:   observeSummaries && qualityInput.defaultSummary && continuationAccount(credential),
 			GuardSummaryOnly:          guarded,
+			BareToolResume:            guarded && credential.Provider == accountdomain.ProviderConsole && qualityInput.bareToolResume,
 			GrokTurnIndex:             input.GrokTurnIndex, GrokRequestID: input.GrokRequestID, TransientRetry: transientRetry,
 			GrokDoomLoopCheck: input.GrokDoomLoopCheck, GrokExactRepetitionCheck: input.GrokExactRepetitionCheck,
 			IdempotencyID: requestKey, Body: body, Streaming: input.Streaming, NormalizeBody: true,

@@ -1096,6 +1096,7 @@ func TestResponsesAbortDistinguishesPartialIdleAndSummaryDeadline(t *testing.T) 
 		{neterror.ErrUpstreamStreamIdleTimeout, false, "上游流式响应长时间无数据"},
 		{neterror.ErrUpstreamStreamIdleTimeout, true, "上游已开始输出"},
 		{errors.Join(neterror.ErrReasoningStall, context.DeadlineExceeded), true, "达到请求时限"},
+		{neterror.ErrToolResumeStall, true, "已提前停止等待"},
 		{neterror.ErrReasoningStall, true, "推理摘要，未产生正文"},
 	} {
 		meta := responseMetadata{Usage: gateway.Usage{OutputObserved: tc.observed}}

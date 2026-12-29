@@ -173,8 +173,11 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		}
 	}
 	owner := provider.ReasoningOwner(request.Credential, "console")
-	body = request.FilterReasoningHistory(body, owner, a.logger())
-	body = request.ApplyDefaultReasoningSummary(body)
+	filtered := request.FilterReasoningHistory(body, owner, a.logger())
+	// Apply the shorter summary budget only when this physical attempt
+	// could not reuse the original reasoning. Defaulting summary is unrelated.
+	filteredResume := request.GuardSummaryOnly && request.BareToolResume && !request.SingleAttempt && !bytes.Equal(filtered, body)
+	body = request.ApplyDefaultReasoningSummary(filtered)
 	cfg := a.config()
 	requestCtx, totalCancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds)*time.Second)
 	var idleCancel context.CancelCauseFunc
@@ -209,6 +212,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			// Console sends Responses SSE before any downstream protocol conversion.
 			response.Body = providerstreamidle.WrapResponsesWithOptions(response.Body, idle, idleCancel, providerstreamidle.ResponsesOptions{
 				GuardSummaryOnly: request.GuardSummaryOnly,
+				FilteredResume:   filteredResume,
 				ProviderDeadlineExceeded: func() bool {
 					return requestCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
 				},

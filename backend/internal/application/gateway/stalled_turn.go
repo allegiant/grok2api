@@ -44,7 +44,7 @@ func resumesStalledToolTurn(body []byte, digest [sha256.Size]byte) bool {
 		return false
 	}
 	last := len(req.Input) - 1
-	if t := stallMessageText(req.Input[last], "user"); t != "继续" && !strings.EqualFold(t, "continue") {
+	if !bareContinue(stallMessageText(req.Input[last], "user")) {
 		return false
 	}
 	matches := func(n int) bool {
@@ -54,25 +54,60 @@ func resumesStalledToolTurn(body []byte, digest [sha256.Size]byte) bool {
 	return matches(last) || last > 1 && stallMessageText(req.Input[last-1], "assistant") != "" && matches(last-1)
 }
 
+func bareContinue(text string) bool {
+	return text == "继续" || strings.EqualFold(text, "continue")
+}
+
+// Match only a completed client tool turn followed by an optional short
+// assistant message and one or more plain requests to continue. A new
+// instruction, attachment or fresh tool result gets the normal time budget.
+func bareToolResume(items []any) bool {
+	last := len(items) - 1
+	i := last
+	for ; i >= 0; i-- {
+		item, _ := items[i].(map[string]any)
+		if !bareContinue(plainStallMessage(item, "user")) {
+			break
+		}
+	}
+	if i == last || i < 0 {
+		return false
+	}
+	item, _ := items[i].(map[string]any)
+	if item["role"] == "assistant" && i > 0 {
+		text := plainStallMessage(item, "assistant")
+		if item["phase"] == "final_answer" || text == "" || len(text) > 1024 {
+			return false
+		}
+		item, _ = items[i-1].(map[string]any)
+	}
+	return item["type"] == "function_call_output"
+}
+
 func stallMessageText(item json.RawMessage, role string) string {
-	var msg struct {
-		Type, Role string
-		Content    json.RawMessage
-	}
-	if len(item) > 4096 || json.Unmarshal(item, &msg) != nil || msg.Role != role || (msg.Type != "" && msg.Type != "message") {
+	var msg map[string]any
+	if len(item) > 4096 || json.Unmarshal(item, &msg) != nil {
 		return ""
 	}
-	var value string
-	if json.Unmarshal(msg.Content, &value) == nil {
-		return strings.TrimSpace(value)
-	}
-	var parts []struct{ Type, Text string }
-	if json.Unmarshal(msg.Content, &parts) != nil || len(parts) != 1 {
+	return plainStallMessage(msg, role)
+}
+
+func plainStallMessage(msg map[string]any, role string) string {
+	if msg["role"] != role || msg["type"] != nil && msg["type"] != "message" ||
+		msg["tool_calls"] != nil || msg["function_call"] != nil || msg["refusal"] != nil {
 		return ""
 	}
-	p := parts[0]
-	if p.Type == "text" || role == "user" && p.Type == "input_text" || role == "assistant" && p.Type == "output_text" {
-		return strings.TrimSpace(p.Text)
+	if text, ok := msg["content"].(string); ok {
+		return strings.TrimSpace(text)
+	}
+	parts, _ := msg["content"].([]any)
+	if len(parts) != 1 {
+		return ""
+	}
+	p, _ := parts[0].(map[string]any)
+	if p["type"] == "text" || role == "user" && p["type"] == "input_text" || role == "assistant" && p["type"] == "output_text" {
+		text, _ := p["text"].(string)
+		return strings.TrimSpace(text)
 	}
 	return ""
 }

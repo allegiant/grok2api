@@ -60,6 +60,37 @@ func TestConsoleContinueAfterInterruptedToolTurn(t *testing.T) {
 	}
 }
 
+func TestBareToolResumeScope(t *testing.T) {
+	const again = `{"role":"user","content":[{"type":"input_text","text":"继续"}]}`
+	const partial = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"页面已打开"}]}`
+	const follow = `{"role":"user","content":" Continue "}`
+	body := toolHandoffBody(3)
+	add := func(tail string) string { return strings.TrimSuffix(body, "]}") + "," + tail + "]}" }
+	for _, tc := range []struct {
+		name, body string
+		want       bool
+	}{
+		{"direct", add(again), true},
+		{"partial", add(partial + "," + again), true},
+		{"second continue", add(partial + "," + again + "," + follow), true},
+		{"first tool pass", body, false},
+		{"new question", toolFollowupBody(3), false},
+		{"different task", add(`{"role":"user","content":"继续做别的"},` + again), false},
+		{"attachment", add(`{"role":"user","content":[{"type":"input_text","text":"继续"},{"type":"input_image"}]}`), false},
+		{"final", add(`{"role":"assistant","phase":"final_answer","content":"done"},` + again), false},
+		{"stored", strings.Replace(add(again), `"store":false`, `"store":true`, 1), false},
+		{"previous response", strings.Replace(add(again), `"store":false`, `"previous_response_id":"old"`, 1), false},
+		{"missing call", strings.Replace(add(again), `"call_id":"id1"`, `"call_id":"unknown"`, 1), false},
+		{"disabled tools", strings.Replace(add(again), `"tool_choice":"auto"`, `"tool_choice":"none"`, 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := inspectQualityRequest([]byte(tc.body), 64).bareToolResume; got != tc.want {
+				t.Fatalf("resume=%v want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestStallResumeRequiresUnchangedHistory(t *testing.T) {
 	body := toolHandoffBody(3)
 	digest, ok := stallInput([]byte(body))

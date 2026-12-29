@@ -1562,6 +1562,8 @@ func streamAbortTrailer(protocol streamProtocol, cause error, meta responseMetad
 		}
 	case errors.Is(cause, neterror.ErrUpstreamOutputLoop):
 		code, message = "upstream_output_loop", "上游输出陷入循环"
+	case errors.Is(cause, neterror.ErrToolResumeStall):
+		code, message = neterror.ReasoningStallCode, "继续任务时，等待两分钟以上仍只收到推理摘要，没有正文或工具调用。已提前停止等待。请说明下一步要完成的具体操作。"
 	case errors.Is(cause, neterror.ErrReasoningStall):
 		code, message = neterror.ReasoningStallCode, "上游持续返回推理摘要，未产生正文或工具调用"
 		if errors.Is(cause, context.DeadlineExceeded) {

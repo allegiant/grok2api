@@ -79,6 +79,7 @@ type ResponsesOptions struct {
 	Report           func(string, ResponsesProgress)
 	CheckDelta       func(kind, delta string) error
 	GuardSummaryOnly bool
+	FilteredResume   bool
 	// Only the provider's own total request deadline qualifies, never an
 	// earlier parent deadline, client cancellation or transport timeout.
 	ProviderDeadlineExceeded func() bool
@@ -94,6 +95,7 @@ func WrapResponsesWithOptions(body io.ReadCloser, idle time.Duration, cancel con
 	r.detector.checkDelta = opts.CheckDelta
 	if opts.Report != nil || opts.GuardSummaryOnly {
 		r.detector.progress = &progressTracker{start: time.Now(), next: time.Minute, report: opts.Report, guardSummaryOnly: opts.GuardSummaryOnly}
+		r.detector.progress.FilteredResume = opts.GuardSummaryOnly && opts.FilteredResume
 	}
 	return r
 }
@@ -201,10 +203,13 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 	if n > 0 && !r.finished && r.detector.Observe(buffer[:n]) {
 		// Allow a partial next event to become a tool or text. Defer at most
 		// one active read, even if every transport chunk splits an event.
-		if p.checkSummaryCycle() && err == nil {
+		if reason := p.summaryStallReason(); reason != "" && err == nil {
 			if p.stallDeferred || !r.detector.partialEvent() {
-				p.StallReason = "sentence_cycle"
+				p.StallReason = reason
 				r.detector.loopErr = neterror.ErrReasoningStall
+				if reason == toolResumeBudget {
+					r.detector.loopErr = neterror.ErrToolResumeStall
+				}
 			} else {
 				p.stallDeferred = true
 			}

@@ -1448,6 +1448,54 @@ func TestConsoleResponsesIdleRequiresGeneratedProgress(t *testing.T) {
 	}
 }
 
+func TestConsoleResumeNeedsFilteredReasoning(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveTestDPoPToken(t, w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		name                          string
+		filtered, resume, guard, want bool
+	}{
+		{"filtered resume", true, true, true, true},
+		{"ordinary request", true, false, true, false},
+		{"unchanged history", false, true, true, false},
+		{"guard off", true, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, c := newConsoleTestAdapter(t, server.URL)
+			a.UpdateConfig(Config{BaseURL: server.URL, TimeoutSeconds: 5, StreamIdleTimeoutSeconds: 1})
+			var logs bytes.Buffer
+			a.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
+			history := ""
+			if tc.filtered {
+				history = `{"type":"reasoning","encrypted_content":"test_opaque","summary":[{"type":"summary_text","text":"prior"}]},`
+			}
+			body := `{"model":"grok-4.7","stream":true,"reasoning":{"effort":"high"},"input":[` + history + `{"role":"user","content":"继续"}]}`
+			res, err := a.ForwardResponse(t.Context(), provider.ResponseResourceRequest{
+				RequestID: "filtered-test", Credential: c, Method: http.MethodPost, Path: "/responses", Model: "grok-4.7",
+				Operation: conversation.OperationResponses, Streaming: true, NormalizeBody: true, Body: []byte(body),
+				ReasoningOrigins: &provider.ReasoningOrigins{}, DefaultReasoningSummary: true, NormalizedMetadata: &provider.NormalizedRequestMetadata{},
+				BareToolResume: tc.resume, GuardSummaryOnly: tc.guard,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if _, err := io.ReadAll(res.Body); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(logs.String(), "console_stream_progress") || strings.Contains(logs.String(), `"filtered_tool_resume":true`) != tc.want || strings.Contains(logs.String(), "test_opaque") {
+				t.Fatalf("unexpected stream classification %s", logs.String())
+			}
+		})
+	}
+}
+
 func TestConsoleSummaryOnlyAtDeadline(t *testing.T) {
 	for _, parent := range []bool{false, true} {
 		t.Run(fmt.Sprintf("parent=%t", parent), func(t *testing.T) {
