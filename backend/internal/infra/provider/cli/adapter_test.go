@@ -488,6 +488,34 @@ func TestGrokTurnIndexRequiresStableSession(t *testing.T) {
 	}
 }
 
+func TestConversationBridgeHonorsReplayControls(t *testing.T) {
+	adapter := NewAdapter(Config{BaseURL: "https://build.test/v1", FallbackBaseURL: "https://xai.test/v1"}, nil)
+	replay := reasoningreplay.New(memory.NewReasoningReplayStore(8), reasoningreplay.Config{Enabled: true, TTL: time.Hour}, nil)
+	adapter.SetReasoningReplay(replay)
+	req := provider.ResponseResourceRequest{Model: "grok-4.7", ReasoningReplayKey: "session", Credential: account.Credential{ID: 7}}
+	for _, base := range []string{adapter.primaryBaseURL(), adapter.fallbackBaseURL()} {
+		scope := adapter.conversationReasoningScope(req, base)
+		opts := conversation.ResponseOptions{}.WithReasoningReplay(adapter.conversationReasoningCache, scope)
+		_, err := conversation.ConvertResponseJSONWithOptions([]byte(`{"status":"completed","output":[{"type":"reasoning","id":"rs","encrypted_content":"test-proof"},{"type":"function_call","call_id":"c","name":"read","arguments":"{}"}]}`), conversation.OperationChat, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := adapter.conversationReasoningCache.GetScoped(scope, "c"); !ok {
+			t.Fatal("no proof stored")
+		}
+	}
+	adapter.ClearReasoningReplay(t.Context(), req.Model, req.ReasoningReplayKey, req.Credential)
+	for _, base := range []string{adapter.primaryBaseURL(), adapter.fallbackBaseURL()} {
+		if _, ok := adapter.conversationReasoningCache.GetScoped(adapter.conversationReasoningScope(req, base), "c"); ok {
+			t.Errorf("bridge proof survived clear on %s", base)
+		}
+	}
+	replay.UpdateConfig(reasoningreplay.Config{Enabled: false})
+	if adapter.conversationReasoningScope(req, adapter.primaryBaseURL()) != "" {
+		t.Error("disabled replay still enabled the bridge")
+	}
+}
+
 func TestClearReasoningReplayDropsCachedPlanes(t *testing.T) {
 	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	if err != nil {

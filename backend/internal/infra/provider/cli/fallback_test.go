@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -55,6 +56,56 @@ func TestForwardResponsePrimarySuccessDoesNotProbeFallback(t *testing.T) {
 	}
 	if marker.calls.Load() != 0 {
 		t.Fatalf("marker calls = %d", marker.calls.Load())
+	}
+}
+
+func TestForwardResponseKeepsNativeToolRoundsAcrossFallback(t *testing.T) {
+	const body = `{
+		"store":false,"client_metadata":{"grok2api_tool_history_format":"paired"},
+		"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
+		"input":[
+			{"type":"reasoning","encrypted_content":"first-proof","summary":[]},
+			{"type":"function_call","call_id":"a","name":"lookup","arguments":"{\"row\":9007199254740993}"},
+			{"type":"function_call","call_id":"b","name":"lookup","arguments":"{}"},
+			{"type":"function_call_output","call_id":"b","output":"result-b"},
+			{"type":"function_call_output","call_id":"a","output":"result-a"},
+			{"type":"reasoning","encrypted_content":"second-proof","summary":[]},
+			{"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"},
+			{"type":"function_call_output","call_id":"c","output":"result-c"}
+		]
+	}`
+	var original map[string]any
+	if err := json.Unmarshal([]byte(body), &original); err != nil {
+		t.Fatal(err)
+	}
+	adapter, encrypted := newFallbackTestAdapter(t)
+	adapter.SetFallbackMarker(&fallbackMarkerStub{})
+	var hosts []string
+	adapter.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hosts = append(hosts, req.URL.Host)
+		var sent map[string]any
+		if err := json.NewDecoder(req.Body).Decode(&sent); err != nil {
+			t.Fatal(err)
+		}
+		if _, leaked := sent["client_metadata"]; leaked || !reflect.DeepEqual(sent["input"], original["input"]) {
+			t.Fatalf("unexpected tool history or client metadata on %s: %v", req.URL.Host, sent)
+		}
+		if len(hosts) == 1 {
+			return jsonResponse(http.StatusForbidden, `{"error":{"message":"forbidden"}}`, req), nil
+		}
+		return jsonResponse(http.StatusOK, `{"id":"resp_ok","output":[]}`, req), nil
+	})
+	resp, err := adapter.ForwardResponse(t.Context(), provider.ResponseResourceRequest{
+		Credential: account.Credential{ID: 7, Provider: account.ProviderBuild, EncryptedAccessToken: encrypted},
+		Billing:    &account.Billing{MonthlyLimit: 100}, Method: http.MethodPost, Path: "/responses",
+		Model: "grok-4.7", NormalizeBody: true, Body: []byte(body),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if strings.Join(hosts, ",") != "primary.test,xai.test" || resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected fallback: hosts=%v status=%d", hosts, resp.StatusCode)
 	}
 }
 

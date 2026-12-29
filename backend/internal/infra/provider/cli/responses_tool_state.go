@@ -50,8 +50,6 @@ type responsesToolCompatibility struct {
 	nativeShell                 bool
 	webSearchDisabled           bool
 	preserveNativeHistoryStatus bool
-	skipToolHistoryMessages     bool
-	toolHistoryFormat           toolHistoryFormat
 	compactionRequested         bool
 	warnings                    []string
 	warningSet                  map[string]struct{}
@@ -161,6 +159,20 @@ func cloneJSONObject(value map[string]any) map[string]any {
 }
 
 func cloneJSONValue(value any) any {
+	// Request numbers must retain their literal precision. Response usage
+	// counters, on the other hand, are already decoded as float64.
+	switch v := value.(type) {
+	case map[string]any:
+		if v != nil {
+			return cloneJSONObject(v)
+		}
+	case []any:
+		if v != nil {
+			return cloneJSONArray(v)
+		}
+	case nil, bool, string, float64, json.Number:
+		return v
+	}
 	data, err := json.Marshal(value)
 	if err != nil {
 		return value

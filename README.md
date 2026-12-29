@@ -350,6 +350,10 @@ Responses and Chat Completions report OpenAI-style total input. Messages reports
 
 The gateway scopes encrypted reasoning to its upstream endpoint and team, falling back to the individual account when no team ID is available. For client-supplied history, each process remembers only the last 32,768 distinct ownership fingerprints. On failover, restart or eviction, the gateway omits unverified encrypted reasoning and preserves ordinary messages, tool calls and tool results. For those unverified items, it drops summaries preceding the last client tool result and retains readable summaries after that result or in histories without tool results. The `reasoning_history_filtered` log reports the omitted summaries and their text size in bytes as `tool_summaries_skipped` and `tool_summary_bytes_skipped`.
 
+Build also skips summaries before the last client tool result when it receives summary-only items or retries after the upstream rejects encrypted reasoning. With replay enabled, Build skips a cached turn if the same `call_id` has a conflicting tool type, name or input. A result alone can still recover a missing call by ID. Build also skips replay when the client already supplied different encrypted reasoning at that position or when repeated assistant text leaves the matching turn ambiguous.
+
+Build caches reasoning for Responses, Chat and Messages only after the upstream completes the turn and the gateway selects the reply for delivery. Withheld answers stay out of the retry history. Setting `routing.reasoningReplayEnabled` to `false` disables both native replay and the Chat and Messages tool reasoning cache. Ownership checks still apply to client-supplied history.
+
 ## API
 
 Inference endpoints use a client key:
@@ -513,12 +517,6 @@ When a fixed proxy enters cooldown after a transport failure, grok2api starts an
 ## Configuration and deployment
 
 `config.yaml` contains startup settings; Provider and operational settings are managed in the admin console and hot-reload unless marked otherwise.
-
-**Build tool history experiment (off by default)** Set `provider.build.experimentalToolHistoryMessages` in `config.yaml` and restart the gateway. With the flag enabled, stateless native Responses requests ending in tool results with at least two complete function rounds keep the latest round native. The adapter encodes earlier calls and results as JSON in assistant messages marked as untrusted data. It preserves reasoning items and logs `responses_tool_history_messages` with the number of converted rounds.
-
-When the experiment is enabled, set `client_metadata.grok2api_tool_history_format` to `"paired"` on an individual `POST /v1/responses` request to group each earlier call with its result by `call_id`. The JSON in each assistant message then contains `[[call, result], ...]` in call order. The default `"flat"` keeps the original record order. Missing or unrecognized values use `"flat"`. The gateway strips `client_metadata` before forwarding and logs the applied `history_format` on conversion.
-
-Use an isolated environment for evaluation. Changing the message role can affect how the model interprets tool data even when all records are present. The adapter skips incomplete calls, results with images or files, and server-managed conversations. Set the flag to `false` or remove it and restart to restore native history.
 
 **Retry a text-only Build reply when another function is needed**
 

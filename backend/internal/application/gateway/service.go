@@ -33,6 +33,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
 	neterrorpkg "github.com/chenyme/grok2api/backend/internal/pkg/neterror"
+	"github.com/chenyme/grok2api/backend/internal/pkg/reasoningreplay"
 	"github.com/chenyme/grok2api/backend/internal/pkg/requestmeta"
 	"github.com/chenyme/grok2api/backend/internal/pkg/resultcache"
 	"github.com/chenyme/grok2api/backend/internal/repository"
@@ -1128,8 +1129,13 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				inspect = agent.wrap
 			}
 		}
+		var delivery *reasoningreplay.Delivery
+		if credential.Provider == accountdomain.ProviderBuild && reasoningReplayKey != "" {
+			delivery = &reasoningreplay.Delivery{}
+		}
 		response, err := adapter.ForwardResponse(physicalCallCtx, provider.ResponseResourceRequest{
-			RequestID: input.RequestID, QualityAttempt: qualityAccountAttempts, ToolCallGroups: toolCallGroups,
+			ReplayDelivery: delivery,
+			RequestID:      input.RequestID, QualityAttempt: qualityAccountAttempts, ToolCallGroups: toolCallGroups,
 			Credential: credential, ForcedEgressNodeID: input.ForcedEgressNodeID, Billing: billing,
 			Method: http.MethodPost, Path: path, Model: route.UpstreamModel,
 			PromptCacheKey: input.PromptCacheKey, ReasoningReplayKey: reasoningReplayKey,
@@ -1149,6 +1155,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		auditBase.ReasoningEffort = normalizedMetadata.ReasoningEffort
 		statusCode := 0
 		if response != nil {
+			response.ReplayDelivery = delivery
 			statusCode = response.StatusCode
 		}
 		// Safe diagnostic fields only: never log request content, credentials,
@@ -1183,6 +1190,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		return result, err
 	}
 	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, observation qualityObservation) *Result {
+		response.ReplayDelivery.Accept()
 		accountID := credential.ID
 		body := &finalizingBody{ReadCloser: response.Body}
 		var monitor *qualityTail

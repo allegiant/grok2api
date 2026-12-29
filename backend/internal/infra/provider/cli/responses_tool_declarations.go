@@ -3,15 +3,13 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"reflect"
 	"strings"
+
+	"github.com/chenyme/grok2api/backend/internal/pkg/tooljson"
 )
 
 func normalizeResponsesTools(payload map[string]json.RawMessage, preserveNativeHistoryStatus bool) (*responsesToolCompatibility, error) {
-	if rawTools := payload["tools"]; len(rawTools) > 0 && strings.Contains(string(rawTools), "automation_update") {
-		slog.Info("DEBUG_RAW_AUTOMATION_TOOLS", "tools", string(rawTools))
-	}
 	compatibility := newResponsesToolCompatibility()
 	compatibility.preserveNativeHistoryStatus = preserveNativeHistoryStatus
 	tools, hasTools, err := decodeOptionalArray(payload["tools"], "tools")
@@ -40,7 +38,7 @@ func normalizeResponsesTools(payload map[string]json.RawMessage, preserveNativeH
 
 	if rawInput := payload["input"]; !isEmptyJSON(rawInput) {
 		var input any
-		if err := json.Unmarshal(rawInput, &input); err != nil {
+		if err := tooljson.Decode(rawInput, &input); err != nil {
 			return nil, &responsesRequestError{Message: "input 必须是字符串或数组", Param: "input", Code: "invalid_parameter"}
 		}
 		if items, ok := input.([]any); ok {
@@ -71,9 +69,6 @@ func normalizeResponsesTools(payload map[string]json.RawMessage, preserveNativeH
 			compatibility.addWarning("parallel_tool_calls_without_tools_ignored")
 		}
 		compatibility.changed = true
-	}
-	if rawTools := payload["tools"]; len(rawTools) > 0 && strings.Contains(string(rawTools), "automation_update") {
-		slog.Info("DEBUG_NORMALIZED_AUTOMATION_TOOLS", "tools", string(rawTools))
 	}
 	if err := compatibility.normalizeToolChoice(payload, normalizedTools); err != nil {
 		return nil, err
@@ -115,7 +110,7 @@ func decodeOptionalArray(raw json.RawMessage, param string) ([]any, bool, error)
 		return nil, false, nil
 	}
 	var values []any
-	if err := json.Unmarshal(raw, &values); err != nil {
+	if err := tooljson.Decode(raw, &values); err != nil {
 		return nil, false, &responsesRequestError{Message: param + " 必须是数组", Param: param, Code: "invalid_parameter"}
 	}
 	return values, true, nil
@@ -685,8 +680,16 @@ func finiteSchemaValues(schema map[string]any, doc map[string]any, seen map[stri
 }
 
 func finiteSchemaValueKey(value any) (string, bool) {
-	switch value.(type) {
-	case nil, bool, float64, string:
+	switch number := value.(type) {
+	case json.Number:
+		return tooljson.NumberKey(number)
+	case float64:
+		raw, err := json.Marshal(number)
+		if err != nil {
+			return "", false
+		}
+		return tooljson.NumberKey(json.Number(raw))
+	case nil, bool, string:
 		raw, err := json.Marshal(value)
 		return string(raw), err == nil
 	default:

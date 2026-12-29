@@ -140,6 +140,20 @@ func TestConsoleToolChoiceRequiresNonEmptyTools(t *testing.T) {
 	}
 }
 
+func TestNormalizeRequestPreservesToolNumbers(t *testing.T) {
+	body := []byte(`{"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"integer","enum":[9007199254740993]}}}}],
+		"input":[{"type":"function_call","name":"lookup","call_id":"c1","arguments":{"id":9007199254740993}},
+		{"type":"function_call_output","call_id":"c1","output":"done"}]}`)
+	spec, _ := Resolve("grok-4.7")
+	got, err := normalizeRequest(body, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(got), "9007199254740993") != 2 {
+		t.Fatalf("tool number changed: %s", got)
+	}
+}
+
 func TestNormalizeRequestDropsToolChoiceWhenToolsEmpty(t *testing.T) {
 	spec, ok := Resolve("grok-4.5")
 	if !ok {

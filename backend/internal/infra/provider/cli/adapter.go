@@ -49,7 +49,6 @@ type Config struct {
 	UserAgent                                       string
 	DisableNativeSearchToolInjection                bool
 	PreserveNativeResponsesHistoryStatus            bool
-	ExperimentalToolHistoryMessages                 bool
 	DisableNativeResponsesEncryptedReasoningInclude bool
 	DisableNativeResponsesToolChoiceAutoInjection   bool
 	DisableNativeResponsesPromptCacheKeyInjection   bool
@@ -255,7 +254,6 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	}
 	body := request.Body
 	var toolCompatibility *responsesToolCompatibility
-	var toolHistoryMessages bool
 	var conversationOptions conversation.ResponseOptions
 	cacheRoute := buildPromptCacheRoute{}
 	compactionRequested := false
@@ -282,14 +280,10 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 				body, request.Model, request.NormalizedMetadata, responsesNormalizationOptions{
 					preserveNativeHistoryStatus:                     adapterConfig.PreserveNativeResponsesHistoryStatus,
 					disableNativeResponsesEncryptedReasoningInclude: adapterConfig.DisableNativeResponsesEncryptedReasoningInclude,
-					disableNativeResponsesToolChoiceAutoInjection:   adapterConfig.DisableNativeResponsesToolChoiceAutoInjection,
 				},
 			)
 			if toolCompatibility != nil {
 				compactionRequested = toolCompatibility.compactionRequested
-				toolHistoryMessages = adapterConfig.ExperimentalToolHistoryMessages && !toolCompatibility.skipToolHistoryMessages &&
-					request.Method == http.MethodPost && request.Path == "/responses" &&
-					(request.Operation == "" || request.Operation == conversation.OperationResponses)
 				if driftedCompactions > 0 {
 					toolCompatibility.addWarning("compaction_session_drifted")
 				}
@@ -361,18 +355,6 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	prepareOutbound := func(planeBase string) ([]byte, string) {
 		filtered := request.FilterReasoningHistory(replayBaseBody, a.reasoningOwner(request, planeBase), a.logger)
 		outbound, key, diagnostics := a.applyReasoningReplay(ctx, request, filtered, planeBase)
-		if toolHistoryMessages {
-			var rounds int
-			outbound, rounds = rewriteEarlierToolHistory(outbound, toolCompatibility.toolHistoryFormat)
-			if rounds > 0 {
-				toolCompatibility.addWarning("experimental_tool_history_messages")
-				if a.logger != nil {
-					a.logger.Info("responses_tool_history_messages", "request_id", request.RequestID,
-						"quality_attempt", request.QualityAttempt, "converted_rounds", rounds,
-						"history_format", toolCompatibility.toolHistoryFormat)
-				}
-			}
-		}
 		// Rebuild from the unmodified base on a 403 fallback. An XAI request
 		// must not inherit the Build-only default or its monitoring signal.
 		if request.DefaultReasoningSummary {
@@ -499,7 +481,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	}
 	// Capture or clear reasoning replay in the upstream Responses shape before protocol conversion.
 	if a.shouldCaptureReplay(request, resp, replayKey) {
-		resp.Body = a.replay.CaptureBody(resp.Body, request.Model, replayKey, request.Streaming, isCompactPath(request.Path))
+		resp.Body = a.replay.CaptureForDelivery(resp.Body, request.Model, replayKey, request.Streaming, isCompactPath(request.Path), request.ReplayDelivery)
 	}
 	// Replay must read the raw upstream output. Hide xAI native search subcalls from downstream clients
 	// only after capture wrapping has completed.
@@ -542,6 +524,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		}
 	}
 	if request.Operation == conversation.OperationChat || request.Operation == conversation.OperationMessages {
+		conversationOptions.ReplayDelivery = request.ReplayDelivery
 		if request.InspectConversation != nil && isHTTPSuccess(resp.StatusCode) && recoveredPrimaryFailure == nil && len(reasoningRecovery.attempts) == 0 {
 			resp.Body = request.InspectConversation(resp.Body)
 		}
@@ -600,7 +583,7 @@ func recoveredAttempts(primary *provider.RecoveredAttempt, recovery reasoningRec
 // ClearReasoningReplay drops reasoning cached for both inference planes.
 // A withheld degraded completion must not be injected into the next account.
 func (a *Adapter) ClearReasoningReplay(ctx context.Context, model, replaySeed string, credential account.Credential) {
-	if a == nil || a.replay == nil || strings.TrimSpace(model) == "" || strings.TrimSpace(replaySeed) == "" {
+	if a == nil || strings.TrimSpace(model) == "" || strings.TrimSpace(replaySeed) == "" {
 		return
 	}
 	request := provider.ResponseResourceRequest{ReasoningReplayKey: replaySeed, Credential: credential}
@@ -614,8 +597,18 @@ func (a *Adapter) ClearReasoningReplay(ctx context.Context, model, replaySeed st
 			continue
 		}
 		seen[key] = struct{}{}
+		a.clearPlaneReplay(ctx, model, key)
+	}
+}
+
+func (a *Adapter) clearPlaneReplay(ctx context.Context, model, key string) {
+	if key == "" {
+		return
+	}
+	if a.replay != nil {
 		a.replay.Clear(ctx, model, key)
 	}
+	a.conversationReasoningCache.ClearScope(conversationScopeForKey(key, model))
 }
 
 func (a *Adapter) shouldCaptureReplay(request provider.ResponseResourceRequest, resp *http.Response, replayKey string) bool {
@@ -669,8 +662,14 @@ func (a *Adapter) reasoningOwner(request provider.ResponseResourceRequest, base 
 }
 
 func (a *Adapter) conversationReasoningScope(request provider.ResponseResourceRequest, base string) string {
-	key := a.scopedReasoningReplayKey(request, base)
-	model := strings.ToLower(strings.TrimSpace(request.Model))
+	if a.replay != nil && !a.replay.Enabled() {
+		return ""
+	}
+	return conversationScopeForKey(a.scopedReasoningReplayKey(request, base), request.Model)
+}
+
+func conversationScopeForKey(key, model string) string {
+	model = strings.ToLower(strings.TrimSpace(model))
 	if key == "" || model == "" {
 		return ""
 	}

@@ -20,6 +20,32 @@ func TestStoreSkipsZeroReasoningToolDecision(t *testing.T) {
 	}
 }
 
+func TestReplayRetiresOnlyReusedCallWithoutProof(t *testing.T) {
+	r := New(memory.NewReasoningReplayStore(16), Config{Enabled: true}, nil)
+	for i, id := range []string{"keep", "reuse"} {
+		r.StoreFromCompleted(t.Context(), "grok-4.7", "same", []byte(`{"output":[{"type":"reasoning","encrypted_content":"`+validEncrypted(byte(i+1))+`"},{"type":"function_call","call_id":"`+id+`","name":"old","arguments":"{}"}]}`))
+	}
+	r.StoreFromCompleted(t.Context(), "grok-4.7", "same", []byte(`{"output":[{"type":"function_call","call_id":"toolu_reuse","name":"other","arguments":"{}"}]}`))
+	for _, id := range []string{"reuse", "keep"} {
+		body := []byte(`{"input":[{"type":"function_call_output","call_id":"` + id + `","output":"done"}]}`)
+		got, d := r.ApplyWithDiagnostics(t.Context(), "grok-4.7", "same", body)
+		if id == "reuse" && !bytes.Equal(got, body) || id == "keep" && d.InjectedItems != 2 {
+			t.Errorf("wrong replay for %s: %+v", id, d)
+		}
+	}
+}
+
+func TestReplaySkipsUnfinishedEnvelopes(t *testing.T) {
+	for _, status := range []string{`"status":"incomplete"`, `"status":"failed"`, `"error":{"code":"stalled"}`} {
+		r := New(memory.NewReasoningReplayStore(16), Config{Enabled: true}, nil)
+		r.StoreFromCompleted(t.Context(), "grok-4.7", "same", []byte(`{"response":{`+status+`,"output":[{"type":"reasoning","encrypted_content":"`+validEncrypted(1)+`"},{"type":"function_call","call_id":"id","name":"lookup","arguments":"{}"}]}}`))
+		_, d := r.ApplyWithDiagnostics(t.Context(), "grok-4.7", "same", []byte(`{"input":[{"type":"function_call_output","call_id":"id","output":"done"}]}`))
+		if d.CachedItems != 0 {
+			t.Errorf("unfinished envelope stored: %s", status)
+		}
+	}
+}
+
 func TestReplaySkipsUnmatchedHistory(t *testing.T) {
 	const (
 		call    = `{"type":"function_call","call_id":"next","name":"lookup","arguments":"{}"}`
@@ -33,9 +59,15 @@ func TestReplaySkipsUnmatchedHistory(t *testing.T) {
 		{"repeated request after tool call", call, history},
 		{"repeated request after text", message, history},
 		{"different result ID", call, `{"type":"function_call_output","call_id":"prior","output":"done"}`},
+		{"same ID different function", call, `{"type":"function_call","call_id":"next","name":"write","arguments":"{}"}`},
+		{"same ID different arguments", call, `{"type":"function_call","call_id":"toolu_next","name":"lookup","arguments":"{\"row\":2}"}`},
+		{"same ID different tool kind", call, `{"type":"custom_tool_call_output","call_id":"next","output":"done"}`},
+		{"same ID different custom input", `{"type":"custom_tool_call","call_id":"next","name":"patch","input":"a"}`,
+			`{"type":"custom_tool_call","call_id":"next","name":"patch","input":"b"}`},
 		{"custom tool history", message, `{"type":"custom_tool_call","call_id":"prior","name":"search","input":"q"}`},
 		{"custom tool result", call, `{"type":"custom_tool_call_output","call_id":"prior","output":"done"}`},
 		{"unrelated assistant", call, `{"role":"assistant","content":"other answer"}`},
+		{"ambiguous assistant text", message, message + `,{"role":"user","content":"next"},` + message},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			replay := New(memory.NewReasoningReplayStore(16), Config{Enabled: true}, nil)
@@ -47,6 +79,42 @@ func TestReplaySkipsUnmatchedHistory(t *testing.T) {
 				t.Fatalf("unmatched replay changed request or diagnostics: %+v", d)
 			}
 		})
+	}
+}
+
+func TestReplayChecksEveryParallelCall(t *testing.T) {
+	const first = `{"type":"function_call","call_id":"a","name":"read","arguments":"{}"}`
+	const second = `{"type":"function_call","call_id":"b","name":"lookup","arguments":"{\"id\":9007199254740993,\"row\":2.0}"}`
+	group := [][]byte{[]byte(`{"type":"reasoning","encrypted_content":"` + validEncrypted(1) + `"}`), []byte(first), []byte(second)}
+	for _, tc := range []struct {
+		id   string
+		want int
+	}{
+		{"9007199254740993", 1},
+		{"9007199254740992", 0},
+	} {
+		body := []byte(`{"input":[` + first + `,{"type":"function_call","call_id":"b","name":"lookup","arguments":"{ \"row\": 2, \"id\": ` + tc.id + `}"}]}`)
+		got, injected, _ := applyReplayItemsToBody(body, group)
+		if injected != tc.want || (tc.want == 0 && !bytes.Equal(got, body)) {
+			t.Fatalf("id %s: injected %d, want %d", tc.id, injected, tc.want)
+		}
+	}
+}
+
+func TestReplayDoesNotStackDifferentReasoningOnClientHistory(t *testing.T) {
+	const (
+		call    = `{"type":"function_call","call_id":"same","name":"lookup","arguments":"{}"}`
+		message = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking"}]}`
+	)
+	for _, anchor := range []string{call, message, message + "," + call} {
+		replay := New(memory.NewReasoningReplayStore(16), Config{Enabled: true}, nil)
+		replay.StoreFromCompleted(t.Context(), "grok-4.7", "client", []byte(`{"output":[
+			{"type":"reasoning","encrypted_content":"`+validEncrypted(1)+`"},`+anchor+`]}`))
+		body := []byte(`{"input":[{"type":"reasoning","encrypted_content":"` + validEncrypted(2) + `"},` + anchor + `]}`)
+		got, d := replay.ApplyWithDiagnostics(t.Context(), "grok-4.7", "client", body)
+		if !bytes.Equal(got, body) || d.InjectedItems != 0 || d.CachedGroups != 1 {
+			t.Errorf("stacked cached reasoning on %s: %+v", anchor, d)
+		}
 	}
 }
 

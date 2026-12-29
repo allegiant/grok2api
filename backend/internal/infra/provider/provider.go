@@ -14,6 +14,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/media"
 	modeldomain "github.com/chenyme/grok2api/backend/internal/domain/model"
+	"github.com/chenyme/grok2api/backend/internal/pkg/reasoningreplay"
 )
 
 var (
@@ -374,6 +375,7 @@ type ResponseResourceRequest struct {
 	PromptCacheKey string
 	// ReasoningReplayKey comes only from explicit client session identity; soft cache identity must not replay ciphertext.
 	ReasoningReplayKey string
+	ReplayDelivery     *reasoningreplay.Delivery `json:"-"`
 	// Set on pooled conversation requests, including those without a session key.
 	ReasoningOrigins *ReasoningOrigins
 	// AllowClientToolCacheRoute allows the Build native cache route to supplement existing client tools.
@@ -485,6 +487,8 @@ type Response struct {
 	QuotaUnits  int
 	UpstreamURL string
 	Diagnostic  *DiagnosticResponse
+	// The gateway accepts replay writes only for the selected attempt.
+	ReplayDelivery *reasoningreplay.Delivery `json:"-"`
 	// ReasoningRecoveryFailed is an internal retry hint emitted only after the Build
 	// adapter exhausts same-account recovery for an opaque reasoning 400. Gateway
 	// policy must not infer this state from an upstream-controlled response header.

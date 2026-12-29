@@ -4,7 +4,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
+
+func lastClientToolResult(items []any) int {
+	for i := len(items) - 1; i >= 0; i-- {
+		item, _ := items[i].(map[string]any)
+		if provider.IsClientToolResult(strings.TrimSpace(stringField(item, "type")), stringField(item, "call_id")) {
+			return i
+		}
+	}
+	return -1
+}
 
 // normalizeInputItems 将 Codex/Responses 扩展历史降级为 Grok Build 可接受的结构，
 // 同时收集 tool_search 或 additional_tools 动态加载的工具定义。
@@ -12,6 +24,7 @@ func (c *responsesToolCompatibility) normalizeInputItems(items []any) ([]any, []
 	rewritten := make([]any, 0, len(items))
 	loadedTools := make([]any, 0)
 	visibleTools := make([]any, 0)
+	lastResult := lastClientToolResult(items)
 	for index, rawItem := range items {
 		item, ok := rawItem.(map[string]any)
 		if !ok {
@@ -24,17 +37,6 @@ func (c *responsesToolCompatibility) normalizeInputItems(items []any) ([]any, []
 		// 避免无类型对象直接进入 ModelInput。
 		if itemType == "" && strings.TrimSpace(stringField(item, "role")) != "" {
 			itemType = "message"
-		}
-		// Check before normalization drops status or maps non-function tools to
-		// function aliases. Only native, completed calls are experiment inputs.
-		switch itemType {
-		case "message", "reasoning":
-		case "function_call", "function_call_output":
-			if status := stringField(item, "status"); status != "" && status != "completed" {
-				c.skipToolHistoryMessages = true
-			}
-		default:
-			c.skipToolHistoryMessages = true
 		}
 		switch itemType {
 		case "message":
@@ -59,8 +61,13 @@ func (c *responsesToolCompatibility) normalizeInputItems(items []any) ([]any, []
 			c.changed = true
 			rewritten = append(rewritten, converted)
 		case "reasoning":
-			converted := sanitizeReasoningInput(item, c.preserveNativeHistoryStatus)
 			c.changed = true
+			// Summary-only items would otherwise become assistant messages
+			// before the ownership filter can recognize them as reasoning.
+			if index < lastResult && strings.TrimSpace(stringField(item, "encrypted_content")) == "" {
+				continue
+			}
+			converted := sanitizeReasoningInput(item, c.preserveNativeHistoryStatus)
 			if converted != nil {
 				rewritten = append(rewritten, converted)
 			}

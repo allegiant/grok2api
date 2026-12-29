@@ -69,6 +69,12 @@ type reasoningItem struct {
 	Summary   json.RawMessage
 }
 
+// IsClientToolResult marks the same history boundary for both providers
+// and for Build retries after an upstream reasoning decode error.
+func IsClientToolResult(kind, callID string) bool {
+	return (kind == "function_call_output" || kind == "custom_tool_call_output") && strings.TrimSpace(callID) != ""
+}
+
 // A real tool result supersedes planning notes before it. Ignore nested
 // tool-shaped data and keep any later, unfinished text turn independent.
 func lastClientToolResult(input []json.RawMessage) int {
@@ -80,8 +86,7 @@ func lastClientToolResult(input []json.RawMessage) int {
 			Type   string
 			CallID string `json:"call_id"`
 		}
-		if json.Unmarshal(input[i], &item) == nil && strings.TrimSpace(item.CallID) != "" &&
-			(item.Type == "function_call_output" || item.Type == "custom_tool_call_output") {
+		if json.Unmarshal(input[i], &item) == nil && IsClientToolResult(item.Type, item.CallID) {
 			return i
 		}
 	}

@@ -11,6 +11,10 @@ import (
 )
 
 func (r *ReasoningReplay) CaptureBody(body io.ReadCloser, model, sessionKey string, streaming, compact bool) io.ReadCloser {
+	return r.CaptureForDelivery(body, model, sessionKey, streaming, compact, nil)
+}
+
+func (r *ReasoningReplay) CaptureForDelivery(body io.ReadCloser, model, sessionKey string, streaming, compact bool, delivery *Delivery) io.ReadCloser {
 	if !r.Enabled() || body == nil || strings.TrimSpace(sessionKey) == "" || strings.TrimSpace(model) == "" {
 		return body
 	}
@@ -21,10 +25,12 @@ func (r *ReasoningReplay) CaptureBody(body io.ReadCloser, model, sessionKey stri
 		session:   sessionKey,
 		streaming: streaming,
 		compact:   compact,
+		delivery:  delivery,
 	}
 }
 
 type replayCaptureBody struct {
+	delivery  *Delivery
 	inner     io.ReadCloser
 	replay    *ReasoningReplay
 	model     string
@@ -66,24 +72,25 @@ func (b *replayCaptureBody) Close() error {
 		return closeErr
 	}
 	payload := b.buf.Bytes()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if b.compact {
-		if b.sawEOF && b.readErr == nil {
-			b.replay.Clear(ctx, b.model, b.session)
+	if b.streaming && !b.compact {
+		var ok bool
+		payload, ok = extractCompletedPayloadFromSSE(payload)
+		if !ok {
+			return closeErr
 		}
+	} else if !b.sawEOF || b.readErr != nil {
 		return closeErr
 	}
-	if b.streaming {
-		if completed, ok := extractCompletedPayloadFromSSE(payload); ok {
-			b.replay.StoreFromCompleted(ctx, b.model, b.session, completed)
+	replay, model, session, compact := b.replay, b.model, b.session, b.compact
+	b.delivery.OnAccept(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if compact {
+			replay.Clear(ctx, model, session)
+		} else {
+			replay.StoreFromCompleted(ctx, model, session, payload)
 		}
-		return closeErr
-	}
-	if !b.sawEOF || b.readErr != nil {
-		return closeErr
-	}
-	b.replay.StoreFromCompleted(ctx, b.model, b.session, payload)
+	})
 	return closeErr
 }
 

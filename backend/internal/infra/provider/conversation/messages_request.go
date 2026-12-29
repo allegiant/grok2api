@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/chenyme/grok2api/backend/internal/pkg/tooljson"
 )
 
 const anthropicBillingHeaderPrefix = "x-anthropic-billing-header: "
@@ -204,22 +206,11 @@ func convertAnthropicMessagesWithReasoningReplay(messages []anthropicMessage, de
 	usedCalls := make(map[string]struct{})
 	serverSearches := make(map[string]map[string]any)
 	seenReasoningIDs := make(map[string]struct{})
-	seenReasoningEncrypted := make(map[string]struct{})
 	// A client is allowed to preserve an Anthropic thinking block in a
 	// different order from the tool_use block.  Pre-scan explicit signatures so
 	// a cached bridge item is not emitted first and then duplicated when that
 	// explicit block is encountered later in the same history.
-	explicitReasoningEncrypted := anthropicExplicitReasoningProofs(messages)
-	appendCachedReasoning := func(item responseItem) {
-		if item.ID == "" || item.Encrypted == "" || reasoningAlreadyEmitted(seenReasoningIDs, seenReasoningEncrypted, item) {
-			return
-		}
-		if _, exists := explicitReasoningEncrypted[strings.TrimSpace(item.Encrypted)]; exists {
-			return
-		}
-		input = append(input, reasoningInputItem(item))
-		markReasoningEmitted(seenReasoningIDs, seenReasoningEncrypted, item)
-	}
+	seenReasoningEncrypted := anthropicExplicitReasoningProofs(messages)
 	for messageIndex, message := range messages {
 		role := strings.ToLower(strings.TrimSpace(message.Role))
 		if role == "system" || role == "developer" {
@@ -250,6 +241,7 @@ func convertAnthropicMessagesWithReasoningReplay(messages []anthropicMessage, de
 		if json.Unmarshal(message.Content, &blocks) != nil {
 			return nil, nil, fmt.Errorf("messages[%d].content 必须是字符串或内容块数组", messageIndex)
 		}
+		turnStart := len(input)
 		hadPending := len(pendingCalls) > 0
 		regularBeforeResult := false
 		messageParts := make([]any, 0, len(blocks))
@@ -295,18 +287,13 @@ func convertAnthropicMessagesWithReasoningReplay(messages []anthropicMessage, de
 					Name  string         `json:"name"`
 					Input map[string]any `json:"input"`
 				}
-				if encoded, _ := json.Marshal(block); json.Unmarshal(encoded, &value) != nil || strings.TrimSpace(value.ID) == "" || strings.TrimSpace(value.Name) == "" || value.Input == nil {
+				if encoded, _ := json.Marshal(block); tooljson.Decode(encoded, &value) != nil || strings.TrimSpace(value.ID) == "" || strings.TrimSpace(value.Name) == "" || value.Input == nil {
 					return nil, nil, fmt.Errorf("%s 缺少有效 id、name 或 object input", path)
 				}
 				if _, exists := usedCalls[value.ID]; exists {
 					return nil, nil, fmt.Errorf("%s 包含重复 tool_use id %q", path, value.ID)
 				}
 				arguments, _ := json.Marshal(value.Input)
-				if cache != nil && strings.TrimSpace(scope) != "" {
-					if reasoning, found := cache.GetScoped(scope, value.ID); found && reasoning.ID != "" && reasoning.Encrypted != "" {
-						appendCachedReasoning(reasoning)
-					}
-				}
 				input = append(input, map[string]any{"type": "function_call", "call_id": value.ID, "name": value.Name, "arguments": string(arguments)})
 				pendingCalls[value.ID] = struct{}{}
 				usedCalls[value.ID] = struct{}{}
@@ -402,6 +389,10 @@ func convertAnthropicMessagesWithReasoningReplay(messages []anthropicMessage, de
 			}
 		}
 		flushMessage()
+		if role == "assistant" && len(pendingCalls) > 0 {
+			turn := restoreReasoningForCalls(input[turnStart:], cache, scope, seenReasoningIDs, seenReasoningEncrypted)
+			input = append(input[:turnStart], turn...)
+		}
 		if hadPending && len(pendingCalls) > 0 {
 			return nil, nil, fmt.Errorf("messages[%d] 必须返回全部待处理 tool_use", messageIndex)
 		}
@@ -670,7 +661,7 @@ func convertAnthropicTools(tools []map[string]json.RawMessage) ([]any, error) {
 		}
 		var schema any = map[string]any{"type": "object", "properties": map[string]any{}}
 		if raw := tool["input_schema"]; !isEmptyJSON(raw) {
-			if json.Unmarshal(raw, &schema) != nil {
+			if tooljson.Decode(raw, &schema) != nil {
 				return nil, fmt.Errorf("tool %q 的 input_schema 无效", name)
 			}
 		}

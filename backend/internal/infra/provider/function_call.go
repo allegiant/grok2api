@@ -4,7 +4,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
-	"io"
+
+	"github.com/chenyme/grok2api/backend/internal/pkg/tooljson"
 )
 
 // FunctionArguments decodes either an inline object or a JSON-encoded object.
@@ -18,10 +19,8 @@ func FunctionArguments(raw json.RawMessage) (map[string]any, bool) {
 		}
 		raw = []byte(encoded)
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
 	var args map[string]any
-	if decoder.Decode(&args) != nil || args == nil || decoder.Decode(new(any)) != io.EOF {
+	if tooljson.Decode(raw, &args) != nil || args == nil {
 		return nil, false
 	}
 	return args, true

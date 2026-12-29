@@ -17,6 +17,53 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
 )
 
+func TestBuildToolHistoryDoesNotPromoteEarlierPlans(t *testing.T) {
+	const prior = `{"type":"reasoning","summary":[{"type":"summary_text","text":"old plan"}]}`
+	const proof = `{"type":"reasoning","summary":[{"type":"summary_text","text":"verified plan"}],"encrypted_content":"test-proof"}`
+	const tail = `{"type":"reasoning","summary":[{"type":"summary_text","text":"unfinished plan"}]}`
+	const history = `{"type":"message","role":"assistant","content":"real answer"},
+		{"type":"function_call","name":"lookup","arguments":"{}","call_id":"c1"},
+		{"type":"function_call_output","call_id":"c1","output":"done"}`
+	body := []byte(`{"input":[` + prior + "," + proof + "," + history + "," + tail + `]}`)
+	t.Run("normalization", func(t *testing.T) {
+		got, _, err := normalizeResponsesRequest(body, "grok-4.7")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(got)
+		if strings.Contains(s, "old plan") || !strings.Contains(s, "test-proof") || !strings.Contains(s, "verified plan") ||
+			!strings.Contains(s, "unfinished plan") || !strings.Contains(s, "real answer") || strings.Count(s, "c1") != 2 {
+			t.Fatalf("unexpected normalized history: %s", s)
+		}
+	})
+	t.Run("decode recovery", func(t *testing.T) {
+		got, changed := stripReasoningEncryptedContent(body)
+		s := string(got)
+		if !changed || strings.Contains(s, "old plan") || strings.Contains(s, "test-proof") || strings.Contains(s, "verified plan") ||
+			!strings.Contains(s, "unfinished plan") || !strings.Contains(s, "real answer") || strings.Count(s, "c1") != 2 {
+			t.Fatalf("unexpected recovered history: %s", s)
+		}
+	})
+}
+
+func TestBuildPreservesToolNumbers(t *testing.T) {
+	body := []byte(`{"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"integer","enum":[9007199254740993]}}}}],
+		"input":[{"type":"reasoning","encrypted_content":"test-proof","content":[{"text":"prior"}]},
+		{"type":"function_call","name":"lookup","call_id":"c1","arguments":{"id":9007199254740993}},
+		{"type":"function_call_output","call_id":"c1","output":"done"}]}`)
+	got, _, err := normalizeResponsesRequest(body, "grok-4.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(got), "9007199254740993") != 2 {
+		t.Fatalf("tool number changed: %s", got)
+	}
+	recovered, changed := stripReasoningEncryptedContent(got)
+	if !changed || strings.Count(string(recovered), "9007199254740993") != 2 {
+		t.Fatalf("tool number changed during recovery: %s", recovered)
+	}
+}
+
 func TestStripReasoningEncryptedContentPreservesOnlyPortableHistory(t *testing.T) {
 	body := []byte(`{
 		"input":[

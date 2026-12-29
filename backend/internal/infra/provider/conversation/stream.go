@@ -433,7 +433,7 @@ func (c *streamConverter) handle(event string, data []byte) error {
 		if status == "" && typeName == "response.incomplete" {
 			status = "incomplete"
 		}
-		c.terminalEvent = true
+		c.terminalEvent = typeName == "response.completed" && response.Error == nil && (status == "" || status == "completed")
 		return c.done(status)
 	case "error", "response.failed":
 		return c.streamError(data)
@@ -545,7 +545,7 @@ func (c *streamConverter) commitReasoningReplay() {
 	if c == nil || c.options.reasoningCache == nil || strings.TrimSpace(c.options.reasoningScope) == "" || len(c.outputItems) == 0 {
 		return
 	}
-	c.options.reasoningCache.RememberReasoningForEnvelope(c.options.reasoningScope, responseEnvelope{Output: c.outputItems})
+	c.options.rememberReasoning(responseEnvelope{Output: c.outputItems})
 }
 
 func (c *streamConverter) mergeOutputItems(output []responseItem) []responseItem {

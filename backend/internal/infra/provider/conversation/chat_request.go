@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/chenyme/grok2api/backend/internal/pkg/tooljson"
 )
 
 // convertChatRequest 将 Chat Completions 请求完整转换为标准 Responses 输入。
@@ -132,7 +134,7 @@ func convertChatMessagesWithReasoningReplay(messages []chatMessage, cache *Reaso
 				if err != nil {
 					return nil, err
 				}
-				input = append(input, restoreReasoningForCalls(calls, cache, scope)...)
+				input = append(input, restoreReasoningForCalls(calls, cache, scope, nil, nil)...)
 			}
 		case "tool":
 			if strings.TrimSpace(message.ToolCallID) == "" {
@@ -279,7 +281,7 @@ func convertChatTools(raw json.RawMessage) ([]any, error) {
 		_ = json.Unmarshal(tool["type"], &typeName)
 		if typeName != "function" {
 			var value any
-			_ = json.Unmarshal(mustJSON(tool), &value)
+			_ = tooljson.Decode(mustJSON(tool), &value)
 			object, _ := value.(map[string]any)
 			switch typeName {
 			case "web_search", "web_search_preview", "web_search_preview_2025_03_11", "web_search_2025_08_26":
@@ -294,7 +296,7 @@ func convertChatTools(raw json.RawMessage) ([]any, error) {
 			continue
 		}
 		var function map[string]any
-		if json.Unmarshal(tool["function"], &function) != nil {
+		if tooljson.Decode(tool["function"], &function) != nil || function == nil {
 			return nil, errors.New("function tool 格式无效")
 		}
 		function["type"] = "function"
@@ -415,25 +417,52 @@ func convertChatToolChoice(raw json.RawMessage) (json.RawMessage, error) {
 	return mustJSON(map[string]any{"type": "function", "name": function.Name}), nil
 }
 
-func restoreReasoningForCalls(calls []any, cache *ReasoningCache, scope string) []any {
+func restoreReasoningForCalls(calls []any, cache *ReasoningCache, scope string, seenIDs, seenEncrypted map[string]struct{}) []any {
 	if cache == nil || strings.TrimSpace(scope) == "" {
 		return calls
+	}
+	// Validate the whole assistant turn before inserting anything. An
+	// explicit thinking block may follow a tool use in Messages.
+	var matches map[int]responseItem
+	for i, raw := range calls {
+		call, _ := raw.(map[string]any)
+		if call["type"] == "reasoning" {
+			return calls
+		}
+		if call["type"] != "function_call" {
+			continue
+		}
+		id, _ := call["call_id"].(string)
+		item, saved, found := cache.lookupScoped(scope, id)
+		if !found {
+			continue
+		}
+		name, _ := call["name"].(string)
+		args, _ := call["arguments"].(string)
+		if saved != (cachedInvocation{}) && saved != invocation(name, args) {
+			return calls
+		}
+		if matches == nil {
+			matches = make(map[int]responseItem)
+		}
+		matches[i] = item
+	}
+	if len(matches) == 0 {
+		return calls
+	}
+	if seenIDs == nil {
+		seenIDs = make(map[string]struct{})
+	}
+	if seenEncrypted == nil {
+		seenEncrypted = make(map[string]struct{})
 	}
 	// A cached reasoning item may be inserted before each call, so the final
 	// slice can be larger than calls. Use the input size as a safe initial
 	// capacity and let append grow it; len(calls)+1 is unnecessary and can
 	// overflow for a maximally sized input slice.
 	result := make([]any, 0, len(calls))
-	seenIDs := make(map[string]struct{})
-	seenEncrypted := make(map[string]struct{})
-	for _, raw := range calls {
-		callMap, ok := raw.(map[string]any)
-		if !ok {
-			result = append(result, raw)
-			continue
-		}
-		callID, _ := callMap["call_id"].(string)
-		if item, found := cache.GetScoped(scope, callID); found && item.ID != "" && item.Encrypted != "" && !reasoningAlreadyEmitted(seenIDs, seenEncrypted, item) {
+	for i, raw := range calls {
+		if item, found := matches[i]; found && !reasoningAlreadyEmitted(seenIDs, seenEncrypted, item) {
 			result = append(result, reasoningInputItem(item))
 			markReasoningEmitted(seenIDs, seenEncrypted, item)
 		}

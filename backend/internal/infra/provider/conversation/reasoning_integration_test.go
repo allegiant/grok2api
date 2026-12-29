@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/pkg/neterror"
+	"github.com/chenyme/grok2api/backend/internal/pkg/reasoningreplay"
 )
 
 func TestChatMultiTurnReasoningRestoration(t *testing.T) {
@@ -105,6 +106,54 @@ func TestChatMultiTurnReasoningRestoration(t *testing.T) {
 				t.Fatalf("opaque reasoning replay must omit content: %#v", item)
 			}
 		}
+	}
+}
+
+func TestReplayChecksConvertedToolHistory(t *testing.T) {
+	const scope = "test/build"
+	cache := newReasoningCache(10, time.Hour)
+	call := responseItem{Type: "function_call", CallID: "c", Name: "lookup", Arguments: `{"id":9007199254740993,"row":2.0}`}
+	cache.RememberReasoningForEnvelope(scope, responseEnvelope{Output: []responseItem{
+		{ID: "rs1", Type: "reasoning", Encrypted: "old-proof"}, call,
+	}})
+	const chat = `{"messages":[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"lookup","arguments":"{\"row\":2,\"id\":9007199254740993}"}}]},{"role":"tool","tool_call_id":"c","content":"done"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"id":{"enum":[9007199254740993]}}}}}]}`
+	const messages = `{"max_tokens":100,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_c","name":"lookup","input":{"row":2,"id":9007199254740993}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_c","content":"done"}]}],"tools":[{"name":"lookup","input_schema":{"type":"object","properties":{"id":{"enum":[9007199254740993]}}}}]}`
+	for _, tc := range []struct{ op, body string }{{OperationChat, chat}, {OperationMessages, messages}} {
+		t.Run(tc.op, func(t *testing.T) {
+			check := func(body string, want bool) string {
+				t.Helper()
+				got, _, err := ConvertRequestWithReasoningReplay([]byte(body), "grok-4.7", tc.op, cache, scope)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if bytes.Contains(got, []byte("old-proof")) != want {
+					t.Errorf("replayed wrong proof for %s", body)
+				}
+				return string(got)
+			}
+			if got := check(tc.body, true); strings.Count(got, "9007199254740993") != 2 {
+				t.Errorf("lost argument or schema precision: %s", got)
+			}
+			check(strings.ReplaceAll(tc.body, "lookup", "write"), false)
+			check(strings.ReplaceAll(tc.body, "9007199254740993", "9007199254740992"), false)
+			if tc.op == OperationMessages {
+				got := check(strings.Replace(tc.body, `"content":[`, `"content":[{"type":"thinking","thinking":"fresh","signature":"client-proof"},`, 1), false)
+				if !strings.Contains(got, "client-proof") {
+					t.Fatal("lost client proof")
+				}
+			}
+		})
+	}
+	cache.RememberReasoningForEnvelope(scope, responseEnvelope{Output: []responseItem{call}})
+	if _, ok := cache.GetScoped(scope, "c"); ok {
+		t.Error("old proof survived a new call without reasoning")
+	}
+}
+
+func TestMessagesPreservesIntegerOnToolReturn(t *testing.T) {
+	got, err := ConvertResponseJSON([]byte(`{"status":"completed","output":[{"type":"function_call","call_id":"c","name":"lookup","arguments":"{\"id\":9007199254740993}"}]}`), OperationMessages)
+	if err != nil || !bytes.Contains(got, []byte("9007199254740993")) {
+		t.Fatalf("tool result: %s (%v)", got, err)
 	}
 }
 
@@ -396,6 +445,32 @@ func TestAnthropicExplicitThinkingSignatureSuppressesCachedDuplicate(t *testing.
 	}
 	if reasoningCount != 1 {
 		t.Fatalf("cached proof duplicated explicit thinking: %#v", input)
+	}
+}
+
+func TestConversationReplayRequiresDeliveryAndCompletion(t *testing.T) {
+	const scope = "session"
+	const response = `{"status":"completed","output":[{"type":"reasoning","encrypted_content":"proof","id":"rs"},{"type":"function_call","name":"read","call_id":"c","arguments":"{}"}]}`
+	for _, op := range []string{OperationChat, OperationMessages} {
+		for _, status := range []string{"completed", "incomplete"} {
+			cache := newReasoningCache(10, time.Hour)
+			gate := new(reasoningreplay.Delivery)
+			opts := ResponseOptions{ReplayDelivery: gate}.WithReasoningReplay(cache, scope)
+			wire := "data: " + strings.ReplaceAll(`{"type":"response.completed","response":`+response+`}`, "completed", status) + "\n\n"
+			out := ConvertResponseStreamWithOptions(io.NopCloser(strings.NewReader(wire)), op, opts)
+			_, err := io.ReadAll(out)
+			out.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := cache.GetScoped(scope, "c"); ok {
+				t.Errorf("%s stored before acceptance", op)
+			}
+			gate.Accept()
+			if _, ok := cache.GetScoped(scope, "c"); ok != (status == "completed") {
+				t.Errorf("%s stored %s = %t", op, status, ok)
+			}
+		}
 	}
 }
 

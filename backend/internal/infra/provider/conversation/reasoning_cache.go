@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/chenyme/grok2api/backend/internal/pkg/tooljson"
 )
 
 const (
@@ -15,12 +17,25 @@ const (
 type reasoningCacheEntry struct {
 	key       string
 	item      responseItem
+	call      cachedInvocation
 	createdAt time.Time
+}
+
+type cachedInvocation struct {
+	name      string
+	arguments [32]byte
+}
+
+func invocation(name, arguments string) cachedInvocation {
+	if strings.TrimSpace(arguments) == "" {
+		arguments = "{}"
+	}
+	return cachedInvocation{name: name, arguments: tooljson.ComparisonKey([]byte(arguments))}
 }
 
 // ReasoningCache stores only short-lived, scoped reasoning proofs. A scope is
 // supplied by the caller and must identify the client conversation and the
-// upstream plane; a call_id by itself is never a sufficient cache key.
+// upstream plane. Captured calls also bind the tool name and argument digest.
 type ReasoningCache struct {
 	mu       sync.Mutex
 	entries  map[string]*list.Element
@@ -92,6 +107,10 @@ func reasoningCallIDCandidates(callID string) []string {
 
 // SetScoped records one proof under a conversation/plane scope.
 func (c *ReasoningCache) SetScoped(scope, callID string, item responseItem) {
+	c.storeScoped(scope, callID, item, cachedInvocation{})
+}
+
+func (c *ReasoningCache) storeScoped(scope, callID string, item responseItem, call cachedInvocation) {
 	if c == nil || item.Type != "reasoning" || strings.TrimSpace(item.ID) == "" || strings.TrimSpace(item.Encrypted) == "" {
 		return
 	}
@@ -106,6 +125,7 @@ func (c *ReasoningCache) SetScoped(scope, callID string, item responseItem) {
 	if element, exists := c.entries[key]; exists {
 		entry := element.Value.(*reasoningCacheEntry)
 		entry.item = cloneResponseItem(item)
+		entry.call = call
 		entry.createdAt = now
 		c.order.MoveToFront(element)
 		return
@@ -117,7 +137,7 @@ func (c *ReasoningCache) SetScoped(scope, callID string, item responseItem) {
 		}
 		c.removeElementLocked(c.order.Back())
 	}
-	entry := &reasoningCacheEntry{key: key, item: cloneResponseItem(item), createdAt: now}
+	entry := &reasoningCacheEntry{key: key, item: cloneResponseItem(item), call: call, createdAt: now}
 	c.entries[key] = c.order.PushFront(entry)
 }
 
@@ -125,8 +145,13 @@ func (c *ReasoningCache) SetScoped(scope, callID string, item responseItem) {
 // Reads refresh recency, making the bounded cache an actual LRU rather than a
 // FIFO queue.
 func (c *ReasoningCache) GetScoped(scope, callID string) (responseItem, bool) {
+	item, _, ok := c.lookupScoped(scope, callID)
+	return item, ok
+}
+
+func (c *ReasoningCache) lookupScoped(scope, callID string) (responseItem, cachedInvocation, bool) {
 	if c == nil || strings.TrimSpace(scope) == "" {
-		return responseItem{}, false
+		return responseItem{}, cachedInvocation{}, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -143,9 +168,32 @@ func (c *ReasoningCache) GetScoped(scope, callID string) (responseItem, bool) {
 			continue
 		}
 		c.order.MoveToFront(element)
-		return cloneResponseItem(entry.item), true
+		return cloneResponseItem(entry.item), entry.call, true
 	}
-	return responseItem{}, false
+	return responseItem{}, cachedInvocation{}, false
+}
+
+// ClearScope removes only this model, conversation and upstream plane.
+func (c *ReasoningCache) ClearScope(scope string) {
+	if c == nil || strings.TrimSpace(scope) == "" {
+		return
+	}
+	prefix := strings.TrimSpace(scope) + "\x00"
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, element := range c.entries {
+		if strings.HasPrefix(key, prefix) {
+			c.removeElementLocked(element)
+		}
+	}
+}
+
+func (c *ReasoningCache) forgetCall(scope, callID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, candidate := range reasoningCallIDCandidates(callID) {
+		c.removeElementLocked(c.entries[scopedReasoningCacheKey(scope, candidate)])
+	}
 }
 
 func (c *ReasoningCache) removeElementLocked(element *list.Element) {
@@ -173,7 +221,8 @@ func (c *ReasoningCache) removeExpiredOrOldestLocked(now time.Time) {
 // precede several parallel calls; separate reasoning items are never all
 // collapsed onto the last call.
 func (c *ReasoningCache) RememberReasoningForEnvelope(scope string, envelope responseEnvelope) {
-	if c == nil || strings.TrimSpace(scope) == "" || len(envelope.Output) == 0 {
+	if c == nil || strings.TrimSpace(scope) == "" || len(envelope.Output) == 0 ||
+		envelope.Error != nil || (envelope.Status != "" && envelope.Status != "completed") {
 		return
 	}
 	var current *responseItem
@@ -187,9 +236,14 @@ func (c *ReasoningCache) RememberReasoningForEnvelope(scope string, envelope res
 			copy := cloneResponseItem(item)
 			current = &copy
 		case "function_call":
-			if current != nil && item.CallID != "" {
-				c.SetScoped(scope, item.CallID, *current)
+			if item.CallID == "" {
+				continue
 			}
+			if current == nil || current.ID == "" {
+				c.forgetCall(scope, item.CallID)
+				continue
+			}
+			c.storeScoped(scope, item.CallID, *current, invocation(item.Name, item.Arguments))
 		}
 	}
 }

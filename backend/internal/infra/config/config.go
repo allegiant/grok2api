@@ -167,9 +167,6 @@ type BuildProviderConfig struct {
 	// PreserveNativeResponsesHistoryStatus keeps status and identity fields emitted
 	// by the official Responses client in historical input items for an A/B test.
 	PreserveNativeResponsesHistoryStatus bool `yaml:"preserveNativeResponsesHistoryStatus"`
-	// ExperimentalToolHistoryMessages encodes older complete function rounds
-	// as untrusted assistant history on stateless native Responses continuations.
-	ExperimentalToolHistoryMessages bool `yaml:"experimentalToolHistoryMessages"`
 	// DisableNativeResponsesEncryptedReasoningInclude stops the Build adapter
 	// from adding reasoning.encrypted_content when the client omitted include.
 	// It is an experimental A/B switch and defaults to false.
@@ -398,7 +395,7 @@ func (d Duration) String() string {
 	return value
 }
 
-func removeLegacyQualityRetryFields(data []byte) ([]byte, error) {
+func removeLegacyConfigFields(data []byte) ([]byte, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	var document yaml.Node
 	if err := decoder.Decode(&document); err != nil {
@@ -418,6 +415,7 @@ func removeLegacyQualityRetryFields(data []byte) ([]byte, error) {
 		return data, nil
 	}
 	root := document.Content[0]
+	removeNestedMappingKey(root, "provider", "build", "experimentalToolHistoryMessages")
 	removeNestedMappingKey(root, "qualityGuard", "requestRetry", "zeroReasoningToolEfforts")
 	return yaml.Marshal(&document)
 }
@@ -451,7 +449,7 @@ func Load(path string) (Config, error) {
 		}
 		if err == nil {
 			loadedFrom = path
-			data, err = removeLegacyQualityRetryFields(data)
+			data, err = removeLegacyConfigFields(data)
 			if err != nil {
 				return Config{}, fmt.Errorf("解析配置文件: %w", err)
 			}

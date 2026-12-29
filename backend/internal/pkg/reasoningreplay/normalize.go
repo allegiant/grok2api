@@ -17,16 +17,25 @@ func previousResponseIDPresent(body []byte) bool {
 	return strings.TrimSpace(payload.PreviousResponseID) != ""
 }
 
+func completeEnvelope(root map[string]json.RawMessage) bool {
+	if raw := root["error"]; len(raw) != 0 && string(raw) != "null" {
+		return false
+	}
+	var status string
+	raw := root["status"]
+	return len(raw) == 0 || json.Unmarshal(raw, &status) == nil && status == "completed"
+}
+
 func extractReplayItemsFromPayload(payload []byte) ([][]byte, bool) {
 	var root map[string]json.RawMessage
-	if json.Unmarshal(payload, &root) != nil {
+	if json.Unmarshal(payload, &root) != nil || !completeEnvelope(root) {
 		return nil, false
 	}
 	outputRaw, outputExists := root["output"]
 	if !outputExists {
 		if respRaw, ok := root["response"]; ok {
 			var nested map[string]json.RawMessage
-			if json.Unmarshal(respRaw, &nested) != nil {
+			if json.Unmarshal(respRaw, &nested) != nil || !completeEnvelope(nested) {
 				return nil, false
 			}
 			outputRaw, outputExists = nested["output"]
@@ -218,11 +227,7 @@ func normalizeCustomToolCallItem(raw map[string]json.RawMessage) ([]byte, bool) 
 	if json.Unmarshal(raw["status"], &status) == nil && strings.TrimSpace(status) != "" {
 		out["status"] = status
 	}
-	var input any
-	if json.Unmarshal(raw["input"], &input) != nil {
-		return nil, false
-	}
-	out["input"] = input
+	out["input"] = raw["input"]
 	data, err := json.Marshal(out)
 	return data, err == nil
 }

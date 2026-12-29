@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"github.com/chenyme/grok2api/backend/internal/pkg/reasoningreplay"
 )
 
 // ResponseOptions 保留无法直接交给 Responses 上游执行的下游协议语义。
@@ -26,6 +28,16 @@ type ResponseOptions struct {
 	// call_id is not sufficient to restore encrypted reasoning safely.
 	reasoningCache *ReasoningCache
 	reasoningScope string
+	ReplayDelivery *reasoningreplay.Delivery `json:"-"`
+}
+
+func (o ResponseOptions) rememberReasoning(envelope responseEnvelope) {
+	if o.reasoningCache == nil || o.reasoningScope == "" {
+		return
+	}
+	o.ReplayDelivery.OnAccept(func() {
+		o.reasoningCache.RememberReasoningForEnvelope(o.reasoningScope, envelope)
+	})
 }
 
 // WithReasoningReplay attaches a provider-owned, scoped reasoning cache to
@@ -142,7 +154,7 @@ func ConvertResponseJSONWithOptions(body []byte, operation string, options Respo
 		}
 		return body, nil
 	}
-	options.reasoningCache.RememberReasoningForEnvelope(options.reasoningScope, envelope)
+	options.rememberReasoning(envelope)
 	parsed := parseResponse(envelope)
 	if operation == OperationMessages || operation == OperationChat {
 		parsed.Text, parsed.StopSequence = applyStopSequences(parsed.Text, options.StopSequences)

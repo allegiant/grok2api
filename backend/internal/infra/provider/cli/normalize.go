@@ -10,12 +10,12 @@ import (
 	modeldomain "github.com/chenyme/grok2api/backend/internal/domain/model"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider/conversation"
+	"github.com/chenyme/grok2api/backend/internal/pkg/tooljson"
 )
 
 type responsesNormalizationOptions struct {
 	preserveNativeHistoryStatus                     bool
 	disableNativeResponsesEncryptedReasoningInclude bool
-	disableNativeResponsesToolChoiceAutoInjection   bool
 }
 
 // normalizeResponsesRequest 改写路由字段和兼容别名，并为上游不支持的新工具协议建立请求级映射。
@@ -33,8 +33,6 @@ func normalizeResponsesRequestWithMetadataAndOptions(body []byte, model string, 
 		return nil, nil, fmt.Errorf("解析 Responses 请求: %w", err)
 	}
 	payload["model"] = mustJSON(model)
-	// Build normalization strips client_metadata before tool processing.
-	clientMetadata := payload["client_metadata"]
 	if _, err := normalizeBuildRequestPayloadWithMetadataAndOptions(payload, model, conversation.OperationResponses, metadata, options.disableNativeResponsesEncryptedReasoningInclude); err != nil {
 		return nil, nil, err
 	}
@@ -66,9 +64,6 @@ func normalizeResponsesRequestWithMetadataAndOptions(body []byte, model string, 
 	compatibility, err := normalizeResponsesTools(payload, options.preserveNativeHistoryStatus)
 	if err != nil {
 		return nil, nil, err
-	}
-	if compatibility != nil {
-		compatibility.toolHistoryFormat = requestedToolHistoryFormat(clientMetadata)
 	}
 	normalized, err := json.Marshal(payload)
 	if err != nil {
@@ -318,7 +313,7 @@ func patchReasoningTextTypes(payload map[string]json.RawMessage) {
 		return
 	}
 	var items []any
-	if json.Unmarshal(raw, &items) != nil {
+	if tooljson.Decode(raw, &items) != nil {
 		return // 字符串输入或其他合法简写不需要处理。
 	}
 	changed := false

@@ -10,6 +10,7 @@ import (
 	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
+	"github.com/chenyme/grok2api/backend/internal/pkg/tooljson"
 )
 
 var reasoningDecodeFailureMarkers = [][]byte{
@@ -121,9 +122,10 @@ func (a *Adapter) recoverReasoningDecodeFailure(
 	out := reasoningRecoveryOutcome{}
 	// 一旦上游明确拒绝 opaque reasoning，立即清理该账号/平面的服务端回放，
 	// 防止下次请求再次注入同一份已失效密文。成功响应会按正常 Capture 流程写回新状态。
-	if a.replay != nil && replayKey != "" {
-		a.replay.Clear(ctx, request.Model, replayKey)
+	if replayKey == "" {
+		replayKey = a.scopedReasoningReplayKey(request, base)
 	}
+	a.clearPlaneReplay(ctx, request.Model, replayKey)
 
 	portableBody, encryptedChanged := stripReasoningEncryptedContent(body)
 	if encryptedChanged {
@@ -311,12 +313,12 @@ func hasCompactionInputItem(body []byte) bool {
 }
 
 // stripReasoningEncryptedContent removes only undecodable opaque reasoning.
-// Readable reasoning summaries are kept as portable assistant messages; empty
+// Only summaries after the last client tool result remain portable. Empty
 // encrypted-only reasoning items are dropped. Compaction items are client-held
 // upstream state and must never be rewritten by reasoning recovery.
 func stripReasoningEncryptedContent(body []byte) ([]byte, bool) {
 	var payload map[string]any
-	if json.Unmarshal(body, &payload) != nil {
+	if tooljson.Decode(body, &payload) != nil {
 		return body, false
 	}
 	input, ok := payload["input"].([]any)
@@ -325,13 +327,18 @@ func stripReasoningEncryptedContent(body []byte) ([]byte, bool) {
 	}
 	changed := false
 	rebuilt := make([]any, 0, len(input))
-	for _, raw := range input {
+	lastResult := lastClientToolResult(input)
+	for i, raw := range input {
 		item, ok := raw.(map[string]any)
 		if !ok {
 			rebuilt = append(rebuilt, raw)
 			continue
 		}
 		if stringField(item, "type") == "reasoning" {
+			if i < lastResult {
+				changed = true
+				continue
+			}
 			encrypted, hasEncrypted := item["encrypted_content"].(string)
 			if !hasEncrypted || strings.TrimSpace(encrypted) == "" {
 				if portable, ok := portableReasoningSummaryMessage(item); ok {

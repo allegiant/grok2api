@@ -167,9 +167,9 @@ func (r *ReasoningReplay) StoreFromCompleted(ctx context.Context, model, session
 	normalized, ok := normalizeReplayItems(items)
 	// A client tool call without encrypted reasoning is not a replayable
 	// reasoning turn. In particular, do not cache a zero-reasoning tool decision
-	// that the quality guard may reject before the client ever executes it. Keep
-	// any prior valid replay intact instead of replacing it with this bad turn.
-	if ok && hasToolCallReplayItem(normalized) && !hasEncryptedReasoningReplayItem(normalized) {
+	// that the quality guard may reject before the client ever executes it.
+	// A reused ID must still retire the prior turn with that ID.
+	if ok && hasToolCallReplayItem(normalized) && !hasEncryptedReasoningReplayItem(normalized) && !replayGroupOverlap(existing, normalized) {
 		r.logger.Debug("reasoning_replay_store_skipped", "model", model, "reason", "tool_without_reasoning")
 		return
 	}

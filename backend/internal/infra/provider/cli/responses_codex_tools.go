@@ -259,8 +259,8 @@ func normalizeLegacyLocalShellOutputInput(item map[string]any, param string) (ma
 		if strings.EqualFold(stringField(item, "status"), "failed") {
 			exitCode = 1
 		}
-		if number, ok := item["exit_code"].(float64); ok {
-			exitCode = int(number)
+		if number, ok := shellExitCode(item["exit_code"]); ok {
+			exitCode = number
 		}
 		output = []any{map[string]any{
 			"stdout": value, "stderr": "",
@@ -501,6 +501,9 @@ func shellExitCode(value any) (int, bool) {
 	case int64:
 		return int(typed), true
 	case json.Number:
+		if integer, changed := normalizeIntegralNumber(typed); changed {
+			typed = integer
+		}
 		parsed, err := typed.Int64()
 		return int(parsed), err == nil
 	default:

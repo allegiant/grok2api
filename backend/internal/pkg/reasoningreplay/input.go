@@ -1,8 +1,11 @@
 package reasoningreplay
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
+
+	"github.com/chenyme/grok2api/backend/internal/pkg/tooljson"
 )
 
 func filterReplayItemsForInput(body []byte, items [][]byte) [][]byte {
@@ -295,30 +298,68 @@ func insertReplayItems(body []byte, replayItems [][]byte, allCachedItems ...[][]
 	return updated, true
 }
 
-func collectReplayCallIDs(items [][]byte, dst map[string]bool) {
-	for _, item := range items {
-		var typed struct {
-			Type   string `json:"type"`
-			CallID string `json:"call_id"`
+type replayToolCall struct {
+	Type      string          `json:"type"`
+	CallID    string          `json:"call_id"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+	Input     json.RawMessage `json:"input"`
+}
+
+func (call *replayToolCall) conflicts(kind string, item map[string]json.RawMessage) bool {
+	if strings.TrimSuffix(kind, "_output") != call.Type {
+		return true
+	}
+	// A result alone can still recover the omitted invocation.
+	if kind != call.Type {
+		return false
+	}
+	var name string
+	_ = json.Unmarshal(item["name"], &name)
+	if name != "" && call.Name != "" && name != call.Name {
+		return true
+	}
+	if kind == "custom_tool_call" {
+		return !replayInputsMatch(call.Input, item["input"], false)
+	}
+	return !replayInputsMatch(call.Arguments, item["arguments"], true)
+}
+
+func replayInputsMatch(left, right json.RawMessage, arguments bool) bool {
+	if len(left) == 0 || len(right) == 0 || bytes.Equal(left, right) {
+		return true
+	}
+	decode := func(raw json.RawMessage) []byte {
+		var text string
+		if arguments && raw[0] == '"' && json.Unmarshal(raw, &text) == nil {
+			return []byte(text)
 		}
+		return raw
+	}
+	return tooljson.ComparisonKey(decode(left)) == tooljson.ComparisonKey(decode(right))
+}
+
+func collectReplayCalls(items [][]byte, dst map[string]*replayToolCall) {
+	for _, item := range items {
+		var typed replayToolCall
 		if json.Unmarshal(item, &typed) != nil {
 			continue
 		}
 		if typed.Type == "function_call" || typed.Type == "custom_tool_call" {
 			for _, id := range comparableReplayCallIDs(typed.CallID) {
-				dst[id] = true
+				dst[id] = &typed
 			}
 		}
 	}
 }
 
 func replayInsertIndex(input []json.RawMessage, replayItems [][]byte, allCachedItems ...[][]byte) int {
-	replayCallIDs := map[string]bool{}
-	collectReplayCallIDs(replayItems, replayCallIDs)
+	replayCalls := map[string]*replayToolCall{}
+	collectReplayCalls(replayItems, replayCalls)
 	for _, group := range allCachedItems {
-		collectReplayCallIDs(group, replayCallIDs)
+		collectReplayCalls(group, replayCalls)
 	}
-	if len(replayCallIDs) > 0 {
+	if len(replayCalls) > 0 {
 		for index, raw := range input {
 			var typed struct {
 				Type   string `json:"type"`
@@ -341,7 +382,7 @@ func replayInsertIndex(input []json.RawMessage, replayItems [][]byte, allCachedI
 				continue
 			}
 			for _, callID := range callIDs {
-				if replayCallIDs[callID] {
+				if replayCalls[callID] != nil {
 					return index
 				}
 			}
@@ -510,18 +551,18 @@ func mergeReplayTurnGroups(existing, normalized [][]byte, normalizedOK bool, max
 			kept = append(kept, group)
 		}
 	}
-	if normalizedOK && groupHasReasoning(normalized) {
+	if normalizedOK {
 		for _, newGroup := range splitReplayTurnGroups(normalized) {
-			if !groupHasReasoning(newGroup) {
-				continue
-			}
 			filteredKept := make([][][]byte, 0, len(kept)+1)
 			for _, prior := range kept {
 				if !replayGroupOverlap(prior, newGroup) {
 					filteredKept = append(filteredKept, prior)
 				}
 			}
-			kept = append(filteredKept, newGroup)
+			kept = filteredKept
+			if groupHasReasoning(newGroup) {
+				kept = append(kept, newGroup)
+			}
 		}
 	}
 	if maxGroups > 0 && len(kept) > maxGroups {
@@ -656,13 +697,13 @@ func injectAnchoredReplayGroup(body []byte, group [][]byte) ([]byte, int, bool) 
 		}
 	}
 
-	groupCallIDs := map[string]bool{}
-	collectReplayCallIDs(group, groupCallIDs)
+	groupCalls := map[string]*replayToolCall{}
+	collectReplayCalls(group, groupCalls)
 	cachedAssistant, hasCachedAssistant := replayAssistantMessage(group)
 
 	insertAt := -1
 	matchedByToolCall := false
-	if len(groupCallIDs) > 0 {
+	if len(groupCalls) > 0 {
 		for idx, item := range inputItems {
 			if item == nil {
 				continue
@@ -674,15 +715,16 @@ func injectAnchoredReplayGroup(body []byte, group [][]byte) ([]byte, int, bool) 
 			if typeName != "function_call" && typeName != "custom_tool_call" && typeName != "function_call_output" && typeName != "custom_tool_call_output" {
 				continue
 			}
-			for _, candidate := range comparableReplayCallIDs(callID) {
-				if groupCallIDs[candidate] {
+			// Check every parallel call, even after finding an anchor.
+			// A reused ID must not attach an unrelated cached turn.
+			if call := groupCalls[strings.TrimSpace(callID)]; call != nil {
+				if call.conflicts(typeName, item) {
+					return body, 0, true
+				}
+				if !matchedByToolCall {
 					insertAt = idx
 					matchedByToolCall = true
-					break
 				}
-			}
-			if matchedByToolCall {
-				break
 			}
 		}
 	}
@@ -690,7 +732,7 @@ func injectAnchoredReplayGroup(body []byte, group [][]byte) ([]byte, int, bool) 
 		if hasCachedAssistant && insertAt > 0 && inputItems[insertAt-1] != nil && isAssistantMessageItem(inputItems[insertAt-1]) && assistantContentEqual(inputItems[insertAt-1], cachedAssistant) {
 			insertAt--
 		}
-	} else if len(groupCallIDs) == 0 && hasCachedAssistant {
+	} else if len(groupCalls) == 0 && hasCachedAssistant {
 		for idx, item := range inputItems {
 			if item == nil || !isAssistantMessageItem(item) || isPortableReasoningSummaryItem(item) {
 				continue
@@ -698,19 +740,18 @@ func injectAnchoredReplayGroup(body []byte, group [][]byte) ([]byte, int, bool) 
 			if !assistantContentEqual(item, cachedAssistant) {
 				continue
 			}
-			if insertAt < 0 {
-				insertAt = idx
+			if insertAt >= 0 {
+				// Repeated assistant text does not identify a unique turn.
+				return body, 0, true
 			}
-			if idx == 0 || !isEncryptedReasoningItem(inputItems[idx-1]) {
-				insertAt = idx
-				break
-			}
+			insertAt = idx
 		}
 	}
 	if insertAt < 0 {
 		return body, 0, false
 	}
 
+	hasClientReasoning := insertAt > 0 && isEncryptedReasoningItem(inputItems[insertAt-1])
 	toInsert := make([][]byte, 0, len(group))
 	for _, item := range group {
 		var typed struct {
@@ -727,6 +768,11 @@ func injectAnchoredReplayGroup(body []byte, group [][]byte) ([]byte, int, bool) 
 			enc := strings.TrimSpace(typed.EncryptedContent)
 			if enc == "" || existingEncrypted[enc] {
 				continue
+			}
+			if hasClientReasoning {
+				// An existing native item takes precedence over a different
+				// cached proof, even when the visible message or call matches.
+				return body, 0, true
 			}
 			existingEncrypted[enc] = true
 			toInsert = append(toInsert, item)

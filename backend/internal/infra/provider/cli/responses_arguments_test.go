@@ -134,6 +134,48 @@ func TestResponsesIntegerArgumentsNormalizedInJSONResponse(t *testing.T) {
 	}
 }
 
+func TestBuildToolStreamKeepsReasoningTextAndArgumentValues(t *testing.T) {
+	request := []byte(`{"stream":true,"tools":[{"type":"function","name":"lookup","parameters":{
+		"type":"object","properties":{"id":{"type":"integer"},"timeout":{"type":"integer"}}}}]}`)
+	_, compat, err := normalizeResponsesRequest(request, "grok-4.7")
+	if err != nil || compat == nil {
+		t.Fatalf("expected tool adapter, err = %v", err)
+	}
+	stream := strings.Join([]string{
+		`data: {"type":"response.reasoning_summary_text.delta","delta":"  检查 <A&B>\n"}`,
+		`data: {"type":"response.reasoning_text.delta","delta":"保留 60000.0 和空格  "}`,
+		`data: {"type":"response.output_item.added","item":{"id":"fc1","type":"function_call","call_id":"c1","name":"lookup","arguments":""}}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc1","delta":"{\"id\":9007199254740993,\"timeout\":60000.0}"}`,
+		`data: {"type":"response.function_call_arguments.done","item_id":"fc1","arguments":"{\"id\":9007199254740993,\"timeout\":60000.0}"}`,
+	}, "\n\n") + "\n\n"
+	body, err := io.ReadAll(compat.normalizeResponseStream(io.NopCloser(strings.NewReader(stream))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const args = `{"id":9007199254740993,"timeout":60000}`
+	want := map[string]string{
+		"response.reasoning_summary_text.delta":  "  检查 <A&B>\n",
+		"response.reasoning_text.delta":          "保留 60000.0 和空格  ",
+		"response.function_call_arguments.delta": args,
+		"response.function_call_arguments.done":  args,
+	}
+	for _, line := range strings.Split(string(body), "\n") {
+		if data, ok := strings.CutPrefix(line, "data:"); ok {
+			var event struct{ Type, Delta, Arguments string }
+			if err := json.Unmarshal([]byte(data), &event); err != nil {
+				t.Fatal(err)
+			}
+			if value := event.Delta + event.Arguments; value != want[event.Type] {
+				t.Fatalf("%s = %q, want %q", event.Type, value, want[event.Type])
+			}
+			delete(want, event.Type)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing events: %v", want)
+	}
+}
+
 func TestResponsesIntegerArgumentsNormalizedInStream(t *testing.T) {
 	request := []byte(`{
 		"model":"public",

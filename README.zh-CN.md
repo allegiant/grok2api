@@ -316,6 +316,10 @@ Responses 与 Chat Completions 按 OpenAI 语义报告输入总量；Messages �
 
 加密推理按上游端点和团队隔离，缺少团队 ID 时按账号隔离。对于客户端回传的推理，每个进程只保存最近 32,768 个不同的归属指纹。换号、进程重启或指纹过期后，网关会跳过无法确认归属的加密推理，保留普通消息、工具调用和工具结果。对于这些被跳过的推理，最后一条客户端工具结果之前的摘要不会再转成助手消息。其后的可读摘要和无工具结果时的可读摘要仍会保留。`reasoning_history_filtered` 日志中的 `tool_summaries_skipped` 和 `tool_summary_bytes_skipped` 分别记录省略的旧摘要条数和文本字节数。
 
+Build 处理纯摘要或在上游拒绝加密推理后重试时，也会跳过最后一条客户端工具结果之前的旧摘要。启用推理复用后，如果同一 `call_id` 对应的工具类型、名称或参数发生冲突，Build 会跳过这组缓存。只有工具结果时，仍可用匹配的调用 ID 补回缺失的调用。若对应位置已有不同的加密推理，或仅凭重复的助手文本无法确定轮次，Build 会保留客户端历史，跳过该组回放。
+
+Build 的 Responses、Chat 和 Messages 只为网关选定交付且上游已完成的回复写入推理缓存。被拦下的回复不会进入重试历史。关闭 `routing.reasoningReplayEnabled` 会同时停用原生回放和 Chat、Messages 的工具推理缓存，客户端自行提供的历史仍按归属规则处理。
+
 ## API
 
 推理接口使用客户端密钥：
@@ -467,12 +471,6 @@ Web、Console、手动刷新和定时维护共用一个浏览器任务名额。�
 ## 配置与部署
 
 `config.yaml` 保存启动配置；Provider 和运维参数由管理端维护，未标记“重启生效”的设置支持热加载。
-
-**Build 工具历史实验（默认关闭）** 在 `config.yaml` 中设置 `provider.build.experimentalToolHistoryMessages` 后重启网关。设为 `true` 时，无状态原生 Responses 请求若以完整工具回执结束且包含至少两轮函数调用，网关会保留最近一轮原生调用和回执，将更早的记录编码为标记了不可信来源的助手 JSON 消息。原有推理项保持不变。转换时日志会记录 `responses_tool_history_messages` 和转换轮数。
-
-开启实验后，可在单次 `POST /v1/responses` 请求中将 `client_metadata.grok2api_tool_history_format` 设为 `"paired"`。网关会按 `call_id` 匹配较早的调用和回执，在每条助手消息中按调用顺序写入 `[[调用, 回执], ...]`。默认格式 `"flat"` 保留原记录顺序。省略选项或传入未知值时沿用默认格式。网关会在转发前移除 `client_metadata`，转换日志中的 `history_format` 记录实际格式。
-
-仅建议在隔离环境验证。即使记录完整，改变消息角色也可能影响模型理解工具数据的方式。不完整的调用、含图片或文件的回执以及服务端保存的会话不参与实验。将开关设为 `false` 或移除该配置并重启即可恢复原生格式。
 
 **Build 工具续接只返回文字时重试一次**
 

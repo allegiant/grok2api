@@ -412,27 +412,40 @@ func TestBuildResponseHeaderTimeoutIsRuntimeOnly(t *testing.T) {
 	}
 }
 
-func TestExperimentalToolHistoryMessagesRequiresOptIn(t *testing.T) {
-	if defaultConfig().Provider.Build.ExperimentalToolHistoryMessages {
-		t.Fatal("tool history experiment enabled by default")
-	}
+func TestLoadIgnoresRetiredToolHistoryFlag(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	data := []byte(`provider:
+	const data = `provider:
   build:
-    experimentalToolHistoryMessages: true
+    userIdentityScope: adapter
+    preserveNativeResponsesHistoryStatus: true
+    disableNativeResponsesEncryptedReasoningInclude: true
+    disableNativeResponsesToolChoiceAutoInjection: true
+    disableNativeResponsesPromptCacheKeyInjection: true
 secrets:
   jwtSecret: "12345678901234567890123456789012"
   credentialEncryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-`)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
+`
+	loadBuild := func(extra string) BuildProviderConfig {
+		t.Helper()
+		body := strings.Replace(data, "  build:\n", "  build:\n"+extra, 1)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.Provider.Build
 	}
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatal(err)
+	want := loadBuild("")
+	if want.AgentIdentityScope != "adapter" || want.UserIdentityScope != "adapter" || !want.PreserveNativeResponsesHistoryStatus ||
+		!want.DisableNativeResponsesEncryptedReasoningInclude || !want.DisableNativeResponsesToolChoiceAutoInjection || !want.DisableNativeResponsesPromptCacheKeyInjection {
+		t.Fatal("unexpected effective Build settings")
 	}
-	if !cfg.Provider.Build.ExperimentalToolHistoryMessages {
-		t.Fatal("tool history experiment was not enabled")
+	for _, value := range []string{"false", "true"} {
+		if got := loadBuild("    agentIdentityScope: adapter\n    experimentalToolHistoryMessages: " + value + "\n"); got != want {
+			t.Fatalf("retired setting changed Build settings for %s", value)
+		}
 	}
 }
 
