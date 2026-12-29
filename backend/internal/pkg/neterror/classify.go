@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"fmt"
 	"net"
 	"strings"
 )
@@ -30,10 +29,6 @@ var ErrUpstreamOutputLoop = errors.New("model output loop detected")
 
 // ErrReasoningStall marks a stream stuck generating only summaries.
 var ErrReasoningStall = errors.New("reasoning summaries stalled before output")
-
-// ErrToolResumeStall shares the stall review policy but distinguishes a
-// bounded client resume from a cycle or a provider request deadline.
-var ErrToolResumeStall = fmt.Errorf("%w: tool resume summary budget exhausted", ErrReasoningStall)
 
 const ReasoningStallCode = "upstream_reasoning_stall"
 

@@ -174,8 +174,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	}
 	owner := provider.ReasoningOwner(request.Credential, "console")
 	filtered := request.FilterReasoningHistory(body, owner, a.logger())
-	// Apply the shorter summary budget only when this physical attempt
-	// could not reuse the original reasoning. Defaulting summary is unrelated.
+	// Record filtered resumes for diagnostics before applying summary defaults.
 	filteredResume := request.GuardSummaryOnly && request.BareToolResume && !request.SingleAttempt && !bytes.Equal(filtered, body)
 	body = request.ApplyDefaultReasoningSummary(filtered)
 	cfg := a.config()

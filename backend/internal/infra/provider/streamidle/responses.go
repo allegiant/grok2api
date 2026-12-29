@@ -207,9 +207,6 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 			if p.stallDeferred || !r.detector.partialEvent() {
 				p.StallReason = reason
 				r.detector.loopErr = neterror.ErrReasoningStall
-				if reason == toolResumeBudget {
-					r.detector.loopErr = neterror.ErrToolResumeStall
-				}
 			} else {
 				p.stallDeferred = true
 			}

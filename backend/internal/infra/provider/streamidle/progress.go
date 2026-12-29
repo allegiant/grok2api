@@ -30,6 +30,7 @@ type ResponsesProgress struct {
 	MaxRepeatedRun    int         `json:"max_repeated_run"`
 	LongSummaryOnlyMS int64       `json:"long_summary_only_ms,omitempty"`
 	FilteredResume    bool        `json:"filtered_tool_resume,omitempty"`
+	ResumeSummaryMS   int64       `json:"resume_summary_only_ms,omitempty"`
 	StallReason       string      `json:"stall_reason,omitempty"`
 	Summary           DeltaCounts `json:"summary"`
 	Reasoning         DeltaCounts `json:"reasoning"`
@@ -68,11 +69,9 @@ func (p *progressTracker) summaryOnly() bool {
 	return p != nil && p.guardSummaryOnly && p.Terminal == "" && !p.Done && p.Skipped == 0 && p.Summary.Count > p.Summary.Blank
 }
 
-const toolResumeBudget = "tool_resume_summary_budget"
-
 // Check after a complete read so a coalesced tool or terminal event wins.
-// Providers chunk summaries differently. Record the first crossing of the
-// former cutoff for comparison with the eventual outcome, never as a failure.
+// These time and volume thresholds are diagnostic only. Even a filtered
+// resume can deliver a valid tool call after several minutes of summaries.
 func (p *progressTracker) summaryStallReason() string {
 	if !p.summaryOnly() {
 		return ""
@@ -81,13 +80,11 @@ func (p *progressTracker) summaryStallReason() string {
 	if p.LongSummaryOnlyMS == 0 && p.readWait >= 5*time.Minute && events >= 128 && p.summaryBytes >= 12<<10 {
 		p.LongSummaryOnlyMS = p.readWait.Milliseconds()
 	}
+	if p.FilteredResume && p.ResumeSummaryMS == 0 && p.readWait >= 2*time.Minute && events >= 64 && p.summaryBytes >= 8<<10 {
+		p.ResumeSummaryMS = p.readWait.Milliseconds()
+	}
 	if events >= 3 && p.sentences != nil && p.sentences.cycling(p.SummarySentences) {
 		return "sentence_cycle"
-	}
-	// Only a bare tool resume with filtered history has this limit. Never
-	// charge downstream backpressure or ordinary long reasoning to it.
-	if p.FilteredResume && p.readWait >= 2*time.Minute && events >= 64 && p.summaryBytes >= 8<<10 {
-		return toolResumeBudget
 	}
 	return ""
 }

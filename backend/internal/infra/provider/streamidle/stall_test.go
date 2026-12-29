@@ -132,7 +132,36 @@ func TestReasoningStallSplitBoundary(t *testing.T) {
 	}
 }
 
-func TestFilteredToolResumeSummaryBudget(t *testing.T) {
+func TestFilteredToolResumeLateResult(t *testing.T) {
+	// The 14:14 Console stream was cut off here with no repeated sentences.
+	// Simulate a later tool or answer on a different transport read.
+	for _, kind := range []string{"response.function_call_arguments.delta", "response.output_text.delta"} {
+		t.Run(kind, func(t *testing.T) {
+			start := summaryFrames(70, 11462)
+			tail := fmt.Sprintf("data: {\"type\":%q,\"delta\":\"{}\"}\n\ndata: {\"type\":\"response.completed\"}\n\n", kind)
+			r := WrapResponsesWithOptions(io.NopCloser(strings.NewReader(start+tail)), 2*time.Minute, nil, ResponsesOptions{
+				GuardSummaryOnly: true, FilteredResume: true,
+			}).(*semanticIdleReadCloser)
+			defer r.Close()
+			p := r.detector.progress
+			p.readWait = 120493 * time.Millisecond
+			buf := make([]byte, len(start))
+			if n, err := r.Read(buf); err != nil || n != len(buf) || string(buf) != start {
+				t.Fatalf("lost filtered resume after %d summaries: %v", p.Summary.Count, err)
+			}
+			if p.ResumeSummaryMS < 120493 {
+				t.Fatalf("missing resume diagnostic: %+v", p.ResponsesProgress)
+			}
+			got, err := io.ReadAll(r)
+			if err != nil || string(got) != tail || p.Terminal != "response.completed" || p.StallReason != "" ||
+				p.Text.Count+p.Tool.Count != 1 {
+				t.Fatalf("lost result: %+v %v", p.ResponsesProgress, err)
+			}
+		})
+	}
+}
+
+func TestFilteredToolResumeSummaryDiagnostic(t *testing.T) {
 	const text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"html\"}\n\n"
 	const tool = "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"x\"}}\n\n"
 	const blank = "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"   \"}\n\n"
@@ -140,13 +169,15 @@ func TestFilteredToolResumeSummaryBudget(t *testing.T) {
 		name                  string
 		seconds, events, size int
 		tail                  string
-		stop                  bool
+		marked                bool
 	}{
 		{"11:40 snapshot", 62, 42, 5522, "", false},
 		{"11:41 snapshot", 123, 86, 10295, "", true},
 		{"10:10 snapshot", 123, 140, 12824, "", true},
 		{"13:06 after tool results", 60, 50, 4962, "", false},
 		{"13:07 after tool results", 120, 126, 11065, "", true},
+		{"14:14 filtered resume", 120, 70, 11462, "", true},
+		{"later successful tool timing", 121, 71, 9074, "", true},
 		{"boundary", 120, 64, 8192, "", true},
 		{"not enough upstream time", 119, 128, 24000, "", false},
 		{"not enough events", 180, 63, 10000, blank, false},
@@ -171,10 +202,8 @@ func TestFilteredToolResumeSummaryBudget(t *testing.T) {
 			r.detector.progress.start = time.Now().Add(-11 * time.Minute)
 			buf := make([]byte, len(input))
 			n, err := r.Read(buf)
-			if n != len(input) || string(buf) != input || errors.Is(err, neterror.ErrReasoningStall) != tc.stop ||
-				errors.Is(err, neterror.ErrToolResumeStall) != tc.stop || (!tc.stop && err != nil) ||
-				r.TimedOut() || (final.StallReason == "tool_resume_summary_budget") != tc.stop ||
-				(inner.closes.Load() > 0) != tc.stop {
+			if n != len(input) || string(buf) != input || err != nil || r.TimedOut() ||
+				final.StallReason != "" || (final.ResumeSummaryMS > 0) != tc.marked || inner.closes.Load() != 0 {
 				t.Fatalf("read=%d err=%v progress=%+v", n, err, final)
 			}
 		})
@@ -261,6 +290,7 @@ func TestSummaryCycle(t *testing.T) {
 			defer r.Close()
 			r.detector.progress.readWait = 20 * time.Second
 			if tc.name == "single" {
+				r.detector.progress.FilteredResume = true
 				r.detector.progress.readWait = 381 * time.Second
 			}
 			b := make([]byte, len(input))
@@ -330,6 +360,7 @@ func TestOnlyProviderDeadlineAfterSummariesTriggersStall(t *testing.T) {
 			var final ResponsesProgress
 			r := WrapResponsesWithOptions(io.NopCloser(body), time.Minute, nil, ResponsesOptions{
 				GuardSummaryOnly:         tc.name != "disabled",
+				FilteredResume:           true,
 				ProviderDeadlineExceeded: func() bool { return tc.name != "parent deadline" },
 				Report:                   func(_ string, p ResponsesProgress) { final = p },
 			})
