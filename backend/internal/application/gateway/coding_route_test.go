@@ -60,8 +60,21 @@ func TestCodingRankingAndReserve(t *testing.T) {
 			t.Fatalf("got %d want %d", got.Credential.ID, want)
 		}
 	}
+	// Reproduce a long editor session after a coding probe timed out. Repeated
+	// inventory passes should only break the tie on non-coding tool traffic.
+	records := []account.PoolInspection{{AccountID: 1, Passes: 8, CodingProbeAt: now.Add(-5 * time.Minute)}, {AccountID: 2, Passes: 1}}
+	p.historyRanks = p.ranks.forToolHistory(records)
+	p.coding = codingPlan(cfg, now, records, p.ranks, &p.status)
+	long := inspectQualityRequest([]byte(strings.ReplaceAll(toolFollowupBody(664), "lookup", "StrReplace")), 64)
+	if !long.coding || !long.longToolHistory {
+		t.Fatal("missed editor tool or deep history")
+	}
+	pick(long, 2)
+	pick(qualityRequest{longToolHistory: true, preferToolBudget: true}, 1)
 	coding := qualityRequest{coding: true, preferToolBudget: true}
 	p.coding = map[uint64]bool{1: true, 2: false}
+	pick(long, 1)
+	p.historyRanks = nil
 	pick(coding, 1)
 	pick(qualityRequest{preferToolBudget: true}, 2)
 	p.status.Mode = "verify"
@@ -89,6 +102,10 @@ func TestCodingRankingAndReserve(t *testing.T) {
 	pick(coding, 2)
 	pick(qualityRequest{longToolHistory: true}, 2)
 	pick(qualityRequest{largeToolInput: true}, 2)
+	p.coding = nil
+	p.historyRanks = p.ranks.forToolHistory(records)
+	pick(long, 2)
+	pick(qualityRequest{longToolHistory: true}, 1)
 	session.values[1].Billing.SyncedAt = now.Add(-time.Hour)
 	if v := taskReserve(session.values[1], nil, now); v != 0 {
 		t.Fatal("stale billing preferred", v)

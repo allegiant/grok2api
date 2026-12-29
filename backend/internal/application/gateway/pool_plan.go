@@ -211,7 +211,9 @@ func (p *poolInspector) rankRequest(ctx context.Context, request qualityRequest)
 		return ctx
 	}
 	ranks := p.ranks
-	if request.longToolHistory && p.historyRanks != nil {
+	// Repeated inventory passes cannot establish coding proficiency. Keep
+	// the base freshness and let coding grades and reserves decide ties.
+	if request.longToolHistory && !request.coding && p.historyRanks != nil {
 		ranks = p.historyRanks
 	}
 	if request.coding && len(p.coding) > 0 {

@@ -3,6 +3,7 @@ package gateway
 import (
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,6 +81,12 @@ func TestConversationQualityRouting(t *testing.T) {
 	run("deep-bound", "grok-4.7", plain, c.ID)
 	run("deep-bound", "grok-4.7", toolFollowupBody(497), c.ID)
 	run("deep-new", "grok-4.7", toolFollowupBody(497), b2)
+	editor := strings.ReplaceAll(toolFollowupBody(664), "lookup", "StrReplace")
+	run("editor-new", "grok-4.7", editor, c.ID)
+	s.pool.coding = map[uint64]bool{b2: true}
+	run("editor-new", "grok-4.7", editor, c.ID) // Preserve an existing binding.
+	run("editor-next", "grok-4.7", editor, b2)
+	s.pool.coding = nil
 	run("ordinary-new", "grok-4.7", toolFollowupBody(2), c.ID)
 	run("deep-explicit", "Console/grok-4.7", toolFollowupBody(497), c.ID)
 	s.pool.historyRanks = nil
