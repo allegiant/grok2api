@@ -5,9 +5,12 @@ import (
 	"errors"
 	"hash/maphash"
 	"io"
+	"net"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/bogdanfinn/fhttp/http2"
 	"github.com/chenyme/grok2api/backend/internal/pkg/neterror"
 )
 
@@ -32,6 +35,7 @@ type ResponsesProgress struct {
 	FilteredResume    bool        `json:"filtered_tool_resume,omitempty"`
 	ResumeSummaryMS   int64       `json:"resume_summary_only_ms,omitempty"`
 	StallReason       string      `json:"stall_reason,omitempty"`
+	ReadFailure       string      `json:"read_failure,omitempty"`
 	Summary           DeltaCounts `json:"summary"`
 	Reasoning         DeltaCounts `json:"reasoning"`
 	Text              DeltaCounts `json:"text"`
@@ -247,6 +251,30 @@ func (s *summaryRepeats) observe(delta string, p *ResponsesProgress) {
 	s.add(delta[start:])
 }
 
+// Emit only fixed categories. Peer debug data and network error strings can
+// carry addresses, arbitrary content or credentials.
+func readFailureKind(err error) string {
+	var goAway http2.GoAwayError
+	var stream http2.StreamError
+	var network net.Error
+	switch {
+	case errors.As(err, &goAway):
+		return "http2_goaway"
+	case errors.As(err, &stream):
+		return "http2_stream_error"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "unexpected_eof"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "connection_reset"
+	case errors.Is(err, net.ErrClosed), errors.Is(err, io.ErrClosedPipe):
+		return "closed"
+	case errors.As(err, &network) && network.Timeout():
+		return "network_timeout"
+	default:
+		return "other"
+	}
+}
+
 // Take an immutable snapshot under the reader lock. Emit it after unlocking,
 // on the next read per minute and once at end, without a reporting goroutine.
 func (p *progressTracker) snapshot(err error, timeout, closed bool) func() {
@@ -278,6 +306,9 @@ func (p *progressTracker) snapshot(err error, timeout, closed bool) func() {
 		return nil
 	}
 	out, emit := p.ResponsesProgress, p.report
+	if state == "read_error" {
+		out.ReadFailure = readFailureKind(err)
+	}
 	out.ElapsedMS = elapsed.Milliseconds()
 	out.ReadMS = p.readWait.Milliseconds()
 	if state == "reading" {

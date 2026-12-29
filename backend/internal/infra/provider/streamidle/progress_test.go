@@ -6,13 +6,45 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"time"
 
+	"github.com/bogdanfinn/fhttp/http2"
 	"github.com/chenyme/grok2api/backend/internal/pkg/neterror"
 )
+
+func TestResponsesProgressReadFailureCategories(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		kind string
+	}{
+		{http2.GoAwayError{DebugData: "private"}, "http2_goaway"},
+		{http2.StreamError{Code: http2.ErrCodeCancel, Cause: errors.New("private")}, "http2_stream_error"},
+		{&net.OpError{Op: "private", Err: syscall.ECONNRESET}, "connection_reset"},
+		{os.ErrDeadlineExceeded, "network_timeout"},
+		{io.ErrClosedPipe, "closed"},
+		{errors.New("private"), "other"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			var state string
+			var got ResponsesProgress
+			report := func(s string, p ResponsesProgress) { state, got = s, p }
+			broken := fmt.Errorf("private: %w", tc.err)
+			body := WrapResponsesWithOptions(io.NopCloser(iotest.ErrReader(broken)), time.Minute, nil, ResponsesOptions{Report: report})
+			defer body.Close()
+			_, err := io.ReadAll(body)
+			raw, marshalErr := json.Marshal(got)
+			if err != broken || state != "read_error" || got.ReadFailure != tc.kind || marshalErr != nil || strings.Contains(string(raw), "private") {
+				t.Fatalf("read error preserved=%t state=%q category=%q", err == broken, state, got.ReadFailure)
+			}
+		})
+	}
+}
 
 func TestResponsesProgressSplitEvents(t *testing.T) {
 	input := strings.Join([]string{

@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bogdanfinn/fhttp/httptrace"
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
@@ -313,6 +314,7 @@ func (a *Adapter) doDPoPRequestWithContentType(
 }
 
 type dpopRequestOptions struct {
+	gotConn       func(httptrace.GotConnInfo)
 	contentType   string
 	accept        string
 	referer       string
@@ -391,6 +393,10 @@ func (a *Adapter) doDPoPRequestWithOptions(
 			request.GetBody = nil
 			// Skip both the 401 DPoP replay and 403/429 API key repair.
 			return lease.DoDeferredForbidden(request)
+		}
+		// Trace only the inference request, excluding session and API key lookups.
+		if options.gotConn != nil {
+			request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{GotConn: options.gotConn}))
 		}
 		response, err := lease.DoDeferredForbidden(request)
 		if err != nil {

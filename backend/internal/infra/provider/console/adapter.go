@@ -194,8 +194,11 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		cancel()
 		return nil, err
 	}
-	response, err := a.doDPoPRequestWithOptions(requestCtx, request.Credential, token, lease, http.MethodPost, consoleEndpoint(cfg.BaseURL), body,
-		dpopRequestOptions{accept: "*/*", singleAttempt: request.SingleAttempt})
+	options := dpopRequestOptions{accept: "*/*", singleAttempt: request.SingleAttempt}
+	if request.Streaming && !request.SingleAttempt && request.RequestID != "" {
+		options.gotConn = traceStreamConnection(a.logger(), request.RequestID, lease.NodeID)
+	}
+	response, err := a.doDPoPRequestWithOptions(requestCtx, request.Credential, token, lease, http.MethodPost, consoleEndpoint(cfg.BaseURL), body, options)
 	if err != nil {
 		a.egress.FeedbackForScope(context.WithoutCancel(ctx), egressdomain.ScopeConsole, lease.NodeID, 0, err)
 		lease.Release()
