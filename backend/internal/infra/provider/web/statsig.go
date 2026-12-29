@@ -29,11 +29,12 @@ const (
 	statsigCacheTTL         = time.Hour
 	statsigCacheMaxEntries  = 4096
 	statsigFailureTTL       = 15 * time.Second
+	statsigMissingQuotaTTL  = 5 * time.Minute
 	statsigMetaBodyLimit    = 4 << 20
 	statsigResponseLimit    = 4 << 10
 )
 
-var errStatsigMetaMissing = errors.New("Grok index 缺少 grok-site-verification")
+var errStatsigMetaMissing = errors.New("缺少 grok-site-verification")
 var errStatsigFailureCached = errors.New("statsig failure cached")
 
 type statsigCacheEntry struct {
@@ -42,9 +43,10 @@ type statsigCacheEntry struct {
 }
 
 type statsigFailureEntry struct {
-	err      error
-	until    time.Time
-	reported bool
+	err        error
+	until      time.Time
+	quotaUntil time.Time
+	reported   bool
 }
 
 // cachedStatsigError is a shared homepage or signer failure. Later callers
@@ -62,9 +64,8 @@ func (e *cachedStatsigError) Error() string {
 
 func (e *cachedStatsigError) Unwrap() error { return errStatsigFailureCached }
 
-// statsigBlockedError pauses quota refresh while the shared signature failure
-// is still current. Quota workers already treat egress blocks as one shared
-// cool-down instead of a warning per account.
+// statsigBlockedError shares a retry delay across accounts. A missing page
+// field does not mean the upstream rejected an egress node.
 type statsigBlockedError struct {
 	cause      error
 	retryAfter time.Duration
@@ -77,7 +78,13 @@ func (e *statsigBlockedError) Error() string {
 	return "Grok Web 签名暂不可用: " + e.cause.Error()
 }
 
-func (e *statsigBlockedError) Unwrap() error                     { return provider.ErrEgressBlocked }
+func (e *statsigBlockedError) Unwrap() error {
+	if e != nil && errors.Is(e.cause, errStatsigMetaMissing) {
+		return provider.ErrWebQuotaMetadataMissing
+	}
+	return provider.ErrEgressBlocked
+}
+
 func (e *statsigBlockedError) RetryAfterDuration() time.Duration { return e.retryAfter }
 
 type statsigSignResult struct {
@@ -137,10 +144,12 @@ func (s *statsigSigner) Sign(ctx context.Context, baseURL, signerURL, token stri
 		}
 		fresh, refreshErr := s.freshSignature(ctx, baseURL, signerURL, token, lease, method, path)
 		if refreshErr != nil {
-			if stale, ok := s.stale(key); ok {
-				return statsigSignResult{value: stale, source: "stale"}, nil
+			if !errors.Is(refreshErr, errStatsigMetaMissing) {
+				if stale, ok := s.stale(key); ok {
+					return statsigSignResult{value: stale, source: "stale"}, nil
+				}
 			}
-			s.rememberFailure(statsigFailureKey(baseURL, signerURL), refreshErr, s.now().UTC().Add(statsigFailureTTL))
+			s.rememberFailure(statsigFailureKey(baseURL, signerURL), refreshErr)
 			return statsigSignResult{}, refreshErr
 		}
 		s.clearFailure(statsigFailureKey(baseURL, signerURL))
@@ -178,6 +187,9 @@ func (s *statsigSigner) Warm(ctx context.Context, baseURL, signerURL, token stri
 	}
 	meta, err := s.fetchMeta(ctx, baseURL, token, lease)
 	if err != nil {
+		if errors.Is(err, errStatsigMetaMissing) {
+			s.rememberFailure(statsigFailureKey(baseURL, signerURL), err)
+		}
 		return 0, err
 	}
 	warmed := 0
@@ -189,6 +201,7 @@ func (s *statsigSigner) Warm(ctx context.Context, baseURL, signerURL, token stri
 		s.store(target.key, value, now.Add(statsigCacheTTL), now)
 		warmed++
 	}
+	s.clearFailure(statsigFailureKey(baseURL, signerURL))
 	return warmed, nil
 }
 
@@ -246,21 +259,14 @@ func statsigFailureKey(baseURL, signerURL string) string {
 }
 
 func (s *statsigSigner) recentFailure(baseURL, signerURL string, now time.Time) (error, bool) {
-	cause, _, ok := s.activeFailure(baseURL, signerURL, now)
-	return cause, ok
+	entry := s.failure(baseURL, signerURL)
+	return entry.err, entry.err != nil && now.Before(entry.until)
 }
 
-func (s *statsigSigner) activeFailure(baseURL, signerURL string, now time.Time) (error, time.Time, bool) {
-	if s == nil {
-		return nil, time.Time{}, false
-	}
+func (s *statsigSigner) failure(baseURL, signerURL string) statsigFailureEntry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	entry, ok := s.failures[statsigFailureKey(baseURL, signerURL)]
-	if !ok || entry.err == nil || !now.Before(entry.until) {
-		return nil, time.Time{}, false
-	}
-	return entry.err, entry.until, true
+	return s.failures[statsigFailureKey(baseURL, signerURL)]
 }
 
 // claimFailureReport lets one caller log and record egress feedback for a
@@ -281,7 +287,16 @@ func (s *statsigSigner) claimFailureReport(baseURL, signerURL string) bool {
 	return true
 }
 
-func (s *statsigSigner) rememberFailure(key string, cause error, until time.Time) {
+// Avoid having the whole account pool repeatedly fetch a page missing the
+// same field. Interactive requests keep the shorter retry window.
+func statsigQuotaDelay(cause error) time.Duration {
+	if errors.Is(cause, errStatsigMetaMissing) {
+		return statsigMissingQuotaTTL
+	}
+	return statsigFailureTTL
+}
+
+func (s *statsigSigner) rememberFailure(key string, cause error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failures == nil {
@@ -289,11 +304,11 @@ func (s *statsigSigner) rememberFailure(key string, cause error, until time.Time
 	}
 	now := s.now().UTC()
 	for existingKey, entry := range s.failures {
-		if !now.Before(entry.until) {
+		if !now.Before(entry.quotaUntil) {
 			delete(s.failures, existingKey)
 		}
 	}
-	s.failures[key] = statsigFailureEntry{err: cause, until: until}
+	s.failures[key] = statsigFailureEntry{err: cause, until: now.Add(statsigFailureTTL), quotaUntil: now.Add(statsigQuotaDelay(cause))}
 }
 
 func (s *statsigSigner) clearFailure(key string) {
@@ -406,7 +421,7 @@ func fetchStatsigMetaContentWithDo(ctx context.Context, baseURL, token string, l
 	if index.statusCode >= 200 && index.statusCode < 300 {
 		// A successful index response without the verification meta remains a hard
 		// protocol failure. Falling back here would hide a changed upstream page.
-		return extractStatsigMetaContent(index.body)
+		return index.verification("/index")
 	}
 	if index.statusCode != http.StatusNotFound {
 		return "", statsigMetaStatusError("/index", index.statusCode)
@@ -426,12 +441,20 @@ func fetchStatsigMetaContentWithDo(ctx context.Context, baseURL, token string, l
 	if root.statusCode < 200 || root.statusCode >= 300 {
 		return "", statsigMetaStatusError("/", root.statusCode)
 	}
-	return extractStatsigMetaContent(root.body)
+	return root.verification("/")
 }
 
 type statsigMetaResponse struct {
 	statusCode int
 	body       []byte
+}
+
+func (r statsigMetaResponse) verification(path string) (string, error) {
+	content, err := extractStatsigMetaContent(r.body)
+	if err != nil {
+		return "", fmt.Errorf("Grok %s (HTTP %d) %w", path, r.statusCode, err)
+	}
+	return content, nil
 }
 
 func fetchStatsigMetaResponse(ctx context.Context, baseURL, token string, lease *infraegress.Lease, path string, do func(*http.Request) (*http.Response, error)) (statsigMetaResponse, error) {
@@ -566,28 +589,37 @@ func (a *Adapter) applySignedStatsig(ctx context.Context, request *http.Request,
 
 // cachedStatsigBlock reports a signature failure that is already known, before
 // a quota refresh acquires an egress lease or contacts the homepage again.
-func (a *Adapter) cachedStatsigBlock() error {
-	if a == nil || a.statsig == nil || a.config().StatsigMode == "manual" {
+func (a *Adapter) cachedStatsigBlock(cfg Config, endpoint string) error {
+	if a == nil || a.statsig == nil || cfg.StatsigMode == "manual" {
 		return nil
 	}
-	cfg := a.config()
 	now := a.statsig.now().UTC()
-	cause, until, ok := a.statsig.activeFailure(cfg.BaseURL, cfg.StatsigSignerURL, now)
-	if !ok {
+	entry := a.statsig.failure(cfg.BaseURL, cfg.StatsigSignerURL)
+	if entry.err == nil || !now.Before(entry.quotaUntil) {
 		return nil
 	}
-	return newStatsigBlockedError(cause, until.Sub(now))
+	if errors.Is(entry.err, errStatsigMetaMissing) {
+		// Missing metadata prevents renewal, not use of an unexpired signature
+		// for this exact endpoint. Sign checks it again after lease acquisition.
+		key, _, err := statsigSignatureKey(cfg.BaseURL, cfg.StatsigSignerURL, http.MethodPost, endpoint)
+		if err == nil {
+			if _, ok := a.statsig.cached(key, now); ok {
+				return nil
+			}
+		}
+	}
+	return newStatsigBlockedError(entry.err, entry.quotaUntil.Sub(now))
 }
 
 func statsigQuotaError(err error) error {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, provider.ErrEgressBlocked) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, provider.ErrEgressBlocked) || errors.Is(err, provider.ErrWebQuotaMetadataMissing) {
 		return err
 	}
 	var cached *cachedStatsigError
 	if errors.As(err, &cached) && cached.err != nil {
-		return newStatsigBlockedError(cached.err, statsigFailureTTL)
+		err = cached.err
 	}
-	return newStatsigBlockedError(err, statsigFailureTTL)
+	return newStatsigBlockedError(err, statsigQuotaDelay(err))
 }
 
 func newStatsigBlockedError(cause error, remaining time.Duration) error {

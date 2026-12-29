@@ -231,7 +231,7 @@ func TestAccountGroupedStatusPagination(t *testing.T) {
 }
 
 func TestAccountAvailabilityWebWeeklyWindowWins(t *testing.T) {
-	item := accountResponse{Enabled: true, AuthStatus: "active", QuotaWindows: []quotaWindowResponse{
+	item := accountResponse{Enabled: true, AuthStatus: "active", WebTier: "super", QuotaWindows: []quotaWindowResponse{
 		{Mode: "weekly", Remaining: 0}, {Mode: "daily", Remaining: 100},
 	}}
 	if a := webAvailability(item, time.Now()); a.Available || a.Reason != "waitingReset" {
@@ -240,5 +240,23 @@ func TestAccountAvailabilityWebWeeklyWindowWins(t *testing.T) {
 	item.QuotaWindows[0].Remaining, item.QuotaWindows[1].Remaining = 10, 0
 	if a := webAvailability(item, time.Now()); !a.Available {
 		t.Fatalf("weekly available: %+v", a)
+	}
+}
+
+func TestWebBasicAvailabilityRequiresAllProductsLimited(t *testing.T) {
+	now := time.Now().UTC()
+	future := now.Add(time.Minute)
+	item := accountResponse{Enabled: true, AuthStatus: "active", WebTier: "basic", QuotaWindows: []quotaWindowResponse{
+		{Mode: "weekly"}, {Mode: "fast", ResetAt: &future}, {Mode: "video_720p", ResetAt: &now},
+	}, WebProducts: []webProductResponse{{Mode: "image_pro", RetryAt: &future}}}
+	if a := webAvailability(item, now); !a.Available {
+		t.Fatalf("unknown video must remain eligible: %+v", a)
+	}
+	item.WebProducts = append(item.WebProducts, webProductResponse{Mode: "video_720p", RetryAt: &future})
+	if a := webAvailability(item, now); a.Available || a.Reason != "waitingReset" {
+		t.Fatalf("all limited: %+v", a)
+	}
+	if a := webAvailability(item, future); !a.Available {
+		t.Fatalf("retry due: %+v", a)
 	}
 }

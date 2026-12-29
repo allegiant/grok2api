@@ -8,6 +8,7 @@ import (
 )
 
 var ErrDashboardQuotaUnavailable = errors.New("未确认可用的个人 Dashboard 周额度")
+var ErrDashboardSessionIncomplete = errors.New("未获取到完整的 Dashboard 会话")
 
 // DashboardQuotaAdapter reads the personal dashboard with a Web or Console SSO
 // credential. A Build OAuth credential must not be sent to this interface.

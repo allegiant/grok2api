@@ -1232,6 +1232,12 @@ func (s *Selector) MarkQuotaStateChanged(provider account.Provider, accountIDs .
 		s.invalidateCandidates(provider)
 		return
 	}
+	// Web holds belong to a product. Evicting the account from every cached
+	// product also leaves the old layered base eligible for a cache miss.
+	if provider == account.ProviderWeb && len(accountIDs) == 1 {
+		s.ApplyInvalidation(repository.InvalidationEvent{Kind: repository.InvalidationAccountQuotaChanged, Provider: provider, AccountID: accountIDs[0]})
+		return
+	}
 	for _, accountID := range accountIDs {
 		s.clearQuotaConsumptionAccount(provider, accountID)
 		s.evictCandidate(provider, accountID)
@@ -1272,6 +1278,11 @@ func (s *Selector) quotaConsumptionSnapshot(provider account.Provider) map[accou
 
 func quotaWindowExhausted(candidate account.RoutingCandidate, consumed map[accountQuotaConsumptionKey]int) bool {
 	if candidate.QuotaWindow == nil {
+		return false
+	}
+	// Cached selections can outlive a product's reset time. Free Web quota
+	// becomes unknown at that point and needs no successful legacy re-sync.
+	if candidate.Credential.Provider == account.ProviderWeb && candidate.QuotaWindow.ResetAt != nil && !candidate.QuotaWindow.ResetAt.After(time.Now()) {
 		return false
 	}
 	remaining := candidate.QuotaWindow.Remaining - consumed[accountQuotaConsumptionKey{accountID: candidate.Credential.ID, mode: candidate.QuotaWindow.Mode}]

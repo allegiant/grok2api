@@ -18,6 +18,22 @@ import (
 
 const workosPlanInfoPath = "/dashboard/api/dashboard/get-plan-info"
 
+type dashboardLimitError struct {
+	status int
+	delay  time.Duration
+}
+
+func (e dashboardLimitError) Error() string                     { return fmt.Sprintf("Dashboard 返回 %d", e.status) }
+func (e dashboardLimitError) HTTPStatusCode() int               { return e.status }
+func (e dashboardLimitError) RetryAfterDuration() time.Duration { return e.delay }
+
+func dashboardLimit(response *http.Response) error {
+	if response.StatusCode == http.StatusPaymentRequired || response.StatusCode == http.StatusTooManyRequests {
+		return dashboardLimitError{response.StatusCode, parseConsoleRetryAfterHeader(response.Header.Get("Retry-After"), time.Now())}
+	}
+	return nil
+}
+
 func (a *Adapter) ReadDashboardQuota(ctx context.Context, credential account.Credential) (account.DashboardQuota, error) {
 	if credential.AuthType != account.AuthTypeSSO || (credential.Provider != account.ProviderWeb && credential.Provider != account.ProviderConsole) {
 		return account.DashboardQuota{}, provider.ErrDashboardQuotaUnavailable

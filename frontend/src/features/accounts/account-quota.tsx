@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { AccountDTO, BillingDTO, DashboardQuotaDTO, QuotaDTO } from "@/features/accounts/accounts-api";
-import { currentWindows, weeklyBillingState } from "./quota-freshness";
+import { currentLinkedConsoleQuota, currentWindows, webProducts, webProductStatus, weeklyBillingState } from "./quota-freshness";
 import { cn } from "@/shared/lib/cn";
 import { formatDateTime, formatNumber, formatTokenMillions } from "@/shared/lib/format";
 
@@ -158,11 +158,28 @@ export function ConsoleQuota({ windows, locale }: { windows: NonNullable<Account
   );
 }
 
-export function WebQuota({ windows, locale, tier }: { windows: NonNullable<AccountDTO["quotaWindows"]>; locale: string; tier?: AccountDTO["webTier"] }) {
+export function WebQuota({ windows, locale, tier, linked }: { windows: NonNullable<AccountDTO["quotaWindows"]>; locale: string; tier?: AccountDTO["webTier"]; linked?: AccountDTO["linkedConsoleQuota"] }) {
   const { t } = useTranslation();
-  if (windows.length === 0) return <span className="text-xs text-muted-foreground">{t("accounts.quotaNotSynced")}</span>;
   const current = currentWindows(windows);
-  if (!current.length) return <span className="text-xs text-muted-foreground">{t("dashboardQuota.expired")}</span>;
+  if (!current.length) {
+    const reference = currentLinkedConsoleQuota(linked);
+    if (!reference) return <span className="text-xs text-muted-foreground">{t(windows.length ? "dashboardQuota.expired" : "accounts.quotaNotSynced")}</span>;
+    const synced = formatDateTime(reference.syncedAt, locale);
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button type="button" className="flex w-full items-center justify-between gap-2 text-left text-[11px]">
+            <span className="text-muted-foreground">{t("dashboardQuota.linkedConsoleRemaining")}</span>
+            <span className="tabular-nums">{formatUSDCents(reference.remainingCents, locale)} / {formatUSDCents(reference.budgetCents, locale)}</span>
+          </button>
+        </TooltipTrigger>
+        <TooltipContent>
+          <div>{t("dashboardQuota.linkedConsoleHint", { synced })}</div>
+          <div>{t("accounts.quotaResetAt", { time: formatDateTime(reference.resetAt, locale) })}</div>
+        </TooltipContent>
+      </Tooltip>
+    );
+  }
   const windowsByMode = new Map(current.map((window) => [window.mode, window]));
   const imagineWindows = imagineWindowsOf(current);
   const weekly = windowsByMode.get("weekly");
@@ -191,6 +208,49 @@ export function WebQuota({ windows, locale, tier }: { windows: NonNullable<Accou
       <div className="min-w-0 pl-2">
         <ImagineQuotaRow windows={imagineWindows} locale={locale} t={t} />
       </div>
+    </div>
+  );
+}
+
+export function WebAccountQuota({ account, dashboard, locale }: { account: AccountDTO; dashboard?: DashboardQuotaDTO; locale: string }) {
+  const { t } = useTranslation();
+  if (account.webTier === "super" || account.webTier === "heavy") {
+    return dashboard ? <DashboardQuota quota={dashboard} locale={locale} /> :
+      <WebQuota windows={account.quotaWindows ?? []} locale={locale} tier={account.webTier} linked={account.linkedConsoleQuota} />;
+  }
+  const shared = dashboard && dashboard.budgetCents > 0 ? dashboard : undefined;
+  const linked = shared ? undefined : currentLinkedConsoleQuota(account.linkedConsoleQuota);
+  return (
+    <div className="grid w-full min-w-0 gap-1 text-[11px]">
+      <div className="grid grid-cols-3 divide-x divide-border/70">
+        {webProducts.map(({ mode, label }) => {
+          const product = webProductStatus(account, mode);
+          const limited = product.kind === "limited" || (product.kind === "counter" && product.remaining === 0);
+          const time = "time" in product && product.time ? formatDateTime(product.time, locale) : "";
+          const detail = product.kind === "counter" ? t(time ? "accounts.quotaResetAt" : "accounts.quotaResetUnknown", { time })
+            : product.kind === "limited" ? t(product.estimated ? "webQuota.localRetry" : "webQuota.retry", { time })
+            : t(`webQuota.${product.kind}Hint`, { time });
+          return (
+            <Tooltip key={mode}>
+              <TooltipTrigger asChild>
+                <button type="button" className="flex min-w-0 items-center justify-between gap-1 px-2 first:pl-0 last:pr-0">
+                  <span className="truncate text-muted-foreground">{t(`webQuota.${label}`)}</span>
+                  <span className={cn("shrink-0 tabular-nums", limited && "text-amber-700 dark:text-amber-300", product.kind === "success" && "text-emerald-700 dark:text-emerald-300", product.kind === "unknown" && "text-muted-foreground")}>
+                    {product.kind === "counter" ? formatNumber(product.remaining, locale) : t(`webQuota.${product.kind}`)}
+                  </span>
+                </button>
+              </TooltipTrigger>
+              <TooltipContent><div>{t(`webQuota.${label}Hint`)}</div><div>{detail}</div></TooltipContent>
+            </Tooltip>
+          );
+        })}
+      </div>
+      {shared ? (
+        <div className="flex justify-between gap-2 text-muted-foreground" title={t("accounts.quotaResetAt", { time: formatDateTime(shared.resetAt, locale) })}>
+          <span className="truncate">{t("webQuota.weeklyUsed")}</span>
+          <span className="tabular-nums">{formatUSDCents(shared.usedCents, locale)} / {formatUSDCents(shared.budgetCents, locale)}</span>
+        </div>
+      ) : linked ? <WebQuota windows={[]} linked={linked} locale={locale} /> : null}
     </div>
   );
 }

@@ -154,6 +154,8 @@ func TestQuotaRefreshReturnsSafeCauseAndRequestID(t *testing.T) {
 		{provider.ErrQuotaBinding, false, "quotaRefreshBindingConflict"},
 		{errors.Join(provider.ErrUnauthorized, provider.ErrConsoleUnlinked), false, "quotaRefreshConsoleUnlinked"},
 		{provider.ErrUnauthorized, false, "quotaRefreshAuthRejected"},
+		{provider.ErrWebQuotaMetadataMissing, false, "quotaRefreshWebMetadataMissing"},
+		{errors.Join(provider.ErrDashboardSessionIncomplete, provider.ErrWebQuotaMetadataMissing), false, "quotaRefreshWebSourcesUnavailable"},
 		{provider.ErrEgressBlocked, false, "quotaRefreshEgressBlocked"},
 		{context.DeadlineExceeded, false, "quotaRefreshTimeout"},
 		{provider.ErrUnauthorized, true, "quotaRefreshFollowUpFailed"},

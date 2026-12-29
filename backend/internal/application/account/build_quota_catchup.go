@@ -2,6 +2,7 @@ package account
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -20,6 +21,12 @@ func (s *Service) runBuildQuotaCatchup(ctx context.Context) {
 	if _, ok := s.providers.Billing(accountdomain.ProviderBuild); !ok {
 		return
 	}
+	s.runQuotaCatchup(ctx, "build_quota_catchup", s.refreshNextBuildQuota)
+}
+
+// Each provider runs one serial sweep. A worker that cannot acquire its
+// distributed lock does not advance its cursor.
+func (s *Service) runQuotaCatchup(ctx context.Context, event string, refresh func(context.Context, uint64) (uint64, bool, error)) {
 	var afterID uint64
 	var synced, failed int
 	timer := time.NewTimer(20 * time.Second)
@@ -32,7 +39,7 @@ func (s *Service) runBuildQuotaCatchup(ctx context.Context) {
 		}
 		start := time.Now()
 		work, cancel := context.WithTimeout(infraegress.WithoutBrowserRefresh(ctx), 30*time.Second)
-		next, attempted, err := s.refreshNextBuildQuota(work, afterID)
+		next, attempted, err := refresh(work, afterID)
 		cancel()
 		if ctx.Err() != nil {
 			return
@@ -46,13 +53,18 @@ func (s *Service) runBuildQuotaCatchup(ctx context.Context) {
 		delay := max(0, 6*time.Second-time.Since(start))
 		status := provider.ErrorHTTPStatusOrZero(err)
 		limited := status == http.StatusTooManyRequests || status == http.StatusPaymentRequired
-		if afterID == 0 || (err != nil && !attempted) || synced+failed >= 20 || limited {
-			s.logger.Info("build_quota_catchup", "synced", synced, "failed", failed, "complete", afterID == 0, "limited", limited)
+		blocked := errors.Is(err, provider.ErrEgressBlocked)
+		if afterID == 0 || (err != nil && !attempted) || synced+failed >= 20 || limited || blocked {
+			s.logger.Info(event, "synced", synced, "failed", failed, "complete", afterID == 0, "limited", limited, "blocked", blocked)
 			synced, failed = 0, 0
 		}
-		if err != nil && !attempted {
+		if limited {
+			delay = max(30*time.Minute, provider.ErrorRetryAfter(err))
+		} else if blocked {
+			delay = max(time.Minute, provider.ErrorRetryAfter(err))
+		} else if err != nil && !attempted {
 			delay = time.Minute
-		} else if afterID == 0 || limited {
+		} else if afterID == 0 {
 			delay = 30 * time.Minute
 		}
 		timer.Reset(delay)

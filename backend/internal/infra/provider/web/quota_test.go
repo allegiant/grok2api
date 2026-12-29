@@ -592,14 +592,94 @@ func TestSyncQuotaGroupDoesNotPostWithoutStatsig(t *testing.T) {
 }
 
 func TestSyncQuotaGroupSharesHomepageFailure(t *testing.T) {
+	t.Run("forbidden", func(t *testing.T) {
+		testSharedQuotaFailure(t, http.StatusForbidden, provider.ErrEgressBlocked)
+	})
+	t.Run("missing metadata", func(t *testing.T) {
+		testSharedQuotaFailure(t, http.StatusOK, provider.ErrWebQuotaMetadataMissing)
+	})
+}
+
+func TestQuotaMetadataOutageRespectsFreshSignatureAndBacksOff(t *testing.T) {
+	var posts atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rest/rate-limits" || !validStatsigID(r.Header.Get("x-statsig-id")) {
+			t.Errorf("unexpected quota request to %s or missing signature", r.URL.Path)
+			http.Error(w, "unexpected", http.StatusBadRequest)
+			return
+		}
+		posts.Add(1)
+		_, _ = w.Write([]byte(`{"totalQueries":10,"remainingQueries":4}`))
+	}))
+	defer server.Close()
+	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := cipher.Encrypt("test-sso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewAdapter(Config{BaseURL: server.URL, StatsigSignerURL: "https://signer.example/sign"},
+		infraegress.NewManager(egressRepositoryStub{}, cipher), cipher, nil, nil)
+	stubWorkingStatsig(a)
+	now := time.Now().UTC()
+	a.statsig.now = func() time.Time { return now }
+	ctx := context.Background()
+	cred := account.Credential{ID: 12, EncryptedAccessToken: encrypted}
+	checkChat := func() {
+		t.Helper()
+		window, err := a.SyncQuotaMode(ctx, cred, "fast")
+		if err != nil || window.Remaining != 4 {
+			t.Fatalf("chat quota=%v err=%v", window, err)
+		}
+	}
+	checkChat()
+	now = now.Add(statsigCacheTTL - time.Minute)
+	var fetches int
+	a.statsig.fetchMeta = func(context.Context, string, string, *infraegress.Lease) (string, error) {
+		fetches++
+		return "", errStatsigMetaMissing
+	}
+	checkImagine := func() {
+		t.Helper()
+		_, err := a.SyncQuotaGroup(ctx, cred, account.QuotaGroupWebImagine)
+		if !errors.Is(err, provider.ErrWebQuotaMetadataMissing) {
+			t.Fatalf("expected missing metadata, got %v", err)
+		}
+	}
+	checkImagine()
+	checkChat()
+	now = now.Add(time.Minute)
+	checkImagine()
+	if _, err := a.SyncQuotaMode(ctx, cred, "fast"); !errors.Is(err, provider.ErrWebQuotaMetadataMissing) {
+		t.Fatalf("expired chat signature should not be used: %v", err)
+	}
+	if posts.Load() != 2 || fetches != 1 {
+		t.Fatalf("posts=%d metadata fetches=%d", posts.Load(), fetches)
+	}
+	if _, blocked := a.statsig.recentFailure(server.URL, a.config().StatsigSignerURL, now); blocked {
+		t.Fatal("quota retry delay affected non-quota requests")
+	}
+	now = now.Add(4 * time.Minute)
+	checkImagine()
+	if fetches != 2 {
+		t.Fatalf("metadata fetches after retry window=%d", fetches)
+	}
+	stubWorkingStatsig(a)
+	now = now.Add(5 * time.Minute)
+	checkChat()
+}
+
+func testSharedQuotaFailure(t *testing.T, status int, want error) {
 	var indexCalls atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path == "/index" {
 			indexCalls.Add(1)
-			writer.WriteHeader(http.StatusForbidden)
+			writer.WriteHeader(status)
 			return
 		}
-		if request.URL.Path == "/rest/media/imagine/quota_info" {
+		if request.URL.Path == "/rest/media/imagine/quota_info" || request.URL.Path == "/rest/rate-limits" {
 			t.Errorf("quota refresh continued after a homepage failure")
 		}
 		http.NotFound(writer, request)
@@ -625,15 +705,20 @@ func TestSyncQuotaGroupSharesHomepageFailure(t *testing.T) {
 	if _, second = adapter.SyncQuotaGroup(context.Background(), credential, account.QuotaGroupWebImagine); second == nil {
 		t.Fatal("expected the shared failure to reject the second refresh")
 	}
+	_, fullErr := adapter.SyncQuota(context.Background(), credential)
 	if indexCalls.Load() != 1 {
 		t.Fatalf("index calls=%d, want 1", indexCalls.Load())
 	}
-	if !errors.Is(first, provider.ErrEgressBlocked) || !errors.Is(second, provider.ErrEgressBlocked) {
-		t.Fatalf("first=%v second=%v", first, second)
-	}
-	for _, refreshErr := range []error{first, second} {
+	for _, refreshErr := range []error{first, second, fullErr} {
+		if !errors.Is(refreshErr, want) || errors.Is(refreshErr, provider.ErrEgressBlocked) != (want == provider.ErrEgressBlocked) {
+			t.Fatalf("error=%v, want %v", refreshErr, want)
+		}
 		retryAfter := provider.ErrorRetryAfter(refreshErr)
-		if retryAfter < time.Second || retryAfter > 2*statsigFailureTTL {
+		delay := statsigFailureTTL
+		if want == provider.ErrWebQuotaMetadataMissing {
+			delay = 5 * time.Minute
+		}
+		if retryAfter < delay-time.Second || retryAfter > delay+statsigFailureTTL {
 			t.Fatalf("retry after = %s", retryAfter)
 		}
 	}

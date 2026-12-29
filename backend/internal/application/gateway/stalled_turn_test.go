@@ -1,8 +1,10 @@
 package gateway
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,7 +12,71 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/infra/persistence/relational"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/pkg/neterror"
+	"github.com/chenyme/grok2api/backend/internal/repository"
 )
+
+func TestConsoleContinueAfterInterruptedToolTurn(t *testing.T) {
+	for _, code := range []string{"upstream_stream_idle_timeout", neterror.ReasoningStallCode} {
+		t.Run(code, func(t *testing.T) {
+			ctx := t.Context()
+			f, ids := newStallRetryFixture(t)
+			s := f.service
+			f.accounts.SetInvalidationObserver(func(_ context.Context, e repository.InvalidationEvent) { s.selector.ApplyInvalidation(e) })
+			const text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"页面已打开\"}\n\n"
+			incomplete := text
+			if code == neterror.ReasoningStallCode {
+				incomplete = referenceDelta
+			}
+			for _, id := range ids {
+				f.adapter.responses[id] = []scriptedBuildResponse{{status: 200, body: incomplete}, {status: 200, body: text}}
+			}
+			body := strings.Replace(toolHandoffBody(3), `"ok"`, `"<p>result</p>"`, 1)
+			run := func(body, failure string) {
+				t.Helper()
+				s.pool.ranks = inspectionRanks{ids[0]: inspectionFresh, ids[1]: inspectionValid}
+				r, err := s.CreateResponse(ctx, Input{ClientKey: f.key, PublicModel: "Console/grok-4.7", PromptCacheSeed: "same", RequestID: "resume", Streaming: true, Body: []byte(body)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = io.ReadAll(r.Body)
+				r.Finalize(Usage{OutputObserved: true}, "", failure)
+				r.Body.Close()
+			}
+			run(body, code)
+			// Make the old account eligible again, like a follow-up sent after cooldown.
+			if err := f.accounts.UpdateHealth(ctx, ids[0], account.ProviderConsole, 0, nil, "", true); err != nil {
+				t.Fatal(err)
+			}
+			s.selector.ApplyInvalidation(repository.InvalidationEvent{Kind: repository.InvalidationAccountHealthChanged, Provider: account.ProviderConsole, AccountID: ids[0]})
+			suffix := `,{"role":"user","content":[{"type":"input_text","text":"继续"}]}]}`
+			if code == "upstream_stream_idle_timeout" {
+				suffix = `,{"role":"assistant","content":"页面已打开"}` + suffix
+			}
+			run(strings.TrimSuffix(body, "]}")+suffix, "")
+			if calls := f.adapter.Attempts(); len(calls) != 2 || calls[0] != ids[0] || calls[1] != ids[1] {
+				t.Fatalf("wanted one request per client turn on verified alternatives: %v", calls)
+			}
+		})
+	}
+}
+
+func TestStallResumeRequiresUnchangedHistory(t *testing.T) {
+	body := toolHandoffBody(3)
+	digest, ok := stallInput([]byte(body))
+	if !ok {
+		t.Fatal("expected a self-contained request")
+	}
+	for _, tail := range []string{
+		`{"role":"user","content":"继续做别的"}`,
+		`{"role":"user","content":[{"type":"input_text","text":"继续"},{"type":"input_image"}]}`,
+		`{"type":"function_call_output","output":"new"},{"role":"user","content":"继续"}`,
+		`{"role":"assistant","content":[{"type":"tool_call"}]},{"role":"user","content":"继续"}`,
+	} {
+		if resumesStalledToolTurn([]byte(strings.TrimSuffix(body, "]}")+","+tail+"]}"), digest) {
+			t.Fatalf("incorrect retry match for %s", tail)
+		}
+	}
+}
 
 func TestSameTurnRetryAfterStall(t *testing.T) {
 	ok := scriptedBuildResponse{status: 200, body: "data: {}\n\n"}

@@ -673,7 +673,7 @@ func (s *Service) runVideoJob(parent context.Context, job media.Job, route model
 			}
 			failureHandled = true
 			retriableCreate = safeCreateFailure
-		} else if hasStatus {
+		} else if hasStatus && !provider.IsMediaPostProcessingError(err) {
 			switch {
 			case status == http.StatusUnauthorized && lease.Credential.AuthType == account.AuthTypeSSO:
 				s.markSSOCredentialRejected(failureCtx, lease.Credential, fmt.Sprintf("%s SSO credential rejected", lease.Credential.Provider))
@@ -698,8 +698,12 @@ func (s *Service) runVideoJob(parent context.Context, job media.Job, route model
 				failureHandled = true
 				retriableCreate = safeCreateFailure && !account.IsBuildSuper(lease.Credential, lease.Billing)
 			case (status == http.StatusPaymentRequired || status == http.StatusTooManyRequests) && lease.QuotaMode != "":
-				state, reconcileErr := s.accounts.ReconcileRateLimit(failureCtx, lease.Credential.ID, lease.QuotaMode, 0)
-				s.applyRateLimitReconciliation(failureCtx, lease.Credential, status, 0, state, reconcileErr)
+				var retryAfter time.Duration
+				if lease.Credential.TracksWebProduct(lease.QuotaMode) {
+					retryAfter = provider.ErrorRetryAfter(err)
+				}
+				state, reconcileErr := s.accounts.ReconcileProductLimit(failureCtx, lease.Credential, lease.QuotaMode, retryAfter)
+				s.applyRateLimitReconciliation(failureCtx, lease.Credential, status, retryAfter, state, reconcileErr)
 				failureHandled = true
 				retriableCreate = safeCreateFailure
 			case status == http.StatusTooManyRequests || status == http.StatusPaymentRequired:
@@ -770,7 +774,7 @@ func (s *Service) runVideoJob(parent context.Context, job media.Job, route model
 	refreshMode, decrementMode, availabilityMode := quotaFinalizationModes(lease.QuotaMode, quotaRefreshGroup)
 	if decrementMode != "" && decrementMode != "weekly" {
 		quotaCtx, quotaCancel := context.WithTimeout(context.Background(), accountStateWriteTimeout)
-		updated, quotaErr := s.accounts.DecrementQuota(quotaCtx, job.AccountID, decrementMode, 1)
+		updated, quotaErr := s.accounts.RecordQuotaConsumption(quotaCtx, lease.Credential, decrementMode, 1)
 		quotaCancel()
 		if quotaErr != nil {
 			s.logger.Warn("video_quota_decrement_failed", "provider", route.Provider, "account_id", job.AccountID, "mode", decrementMode, "error", quotaErr)

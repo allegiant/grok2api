@@ -27,6 +27,35 @@ export function currentWindows<T extends { resetAt?: string }>(windows: T[], now
   return windows.filter((window) => !window.resetAt || Date.parse(window.resetAt) > now);
 }
 
+export const webProducts = [
+  { mode: "fast", label: "chat" },
+  { mode: "image_pro", label: "image" },
+  { mode: "video_720p", label: "video" },
+] as const;
+
+// A successful request confirms access only at the time of use. Do not
+// convert it to a balance or declare the product available after a timer.
+export function webProductStatus(account: Pick<AccountDTO, "quotaWindows" | "webProducts">, mode: string, now = Date.now()) {
+  const observed = account.webProducts?.find(o => o.mode === mode && Date.parse(o.observedAt) <= now);
+  const window = currentWindows(account.quotaWindows ?? [], now).find(w => w.mode === mode && w.source === "upstream");
+  const retryAt = Date.parse(observed?.retryAt ?? "");
+  if (observed && retryAt > now && (!window || window.remaining > 0 || (window.resetAt && Date.parse(window.resetAt) < retryAt))) {
+    return { kind: "limited", time: observed.retryAt, estimated: observed.estimated } as const;
+  }
+  if (window) return { kind: "counter", remaining: window.remaining, time: window.resetAt } as const;
+  if (retryAt <= now) return { kind: "due" } as const;
+  if (observed && !observed.retryAt && now - Date.parse(observed.observedAt) < 86_400_000) {
+    return { kind: "success", time: observed.observedAt } as const;
+  }
+  return { kind: "unknown" } as const;
+}
+
+export function currentLinkedConsoleQuota(linked: AccountDTO["linkedConsoleQuota"], now = Date.now()) {
+  if (!linked || !(Date.parse(linked.syncedAt) <= now && now < Date.parse(linked.resetAt))) return undefined;
+  if (linked.budgetCents <= 0 || linked.remainingCents < 0 || linked.remainingCents > linked.budgetCents) return undefined;
+  return linked;
+}
+
 // The shared Dashboard and provider balances are separate snapshots. Never
 // use their difference to derive a remaining amount or a recovery decision.
 export function quotaForDisplay(account: Pick<AccountDTO, "provider" | "dashboardQuota" | "billing" | "quotaWindows">, now = Date.now()) {

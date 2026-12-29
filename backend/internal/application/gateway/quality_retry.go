@@ -489,6 +489,7 @@ type qualityRequest struct {
 	localShell       bool
 	hostedShell      bool
 	longToolHistory  bool
+	preferToolBudget bool
 	shortFollowup    bool
 	handoffFollowup  bool
 	agentAction      bool
@@ -567,8 +568,9 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	}
 	// Heavily tool-driven conversations are especially sensitive to early
 	// text-only stops. Count actual result items, never text inside a message.
-	if results >= 64 && request.declaresFunction && !request.hosted && !request.store &&
-		payload["previous_response_id"] == nil && payload["conversation"] == nil {
+	request.preferToolBudget = request.declaresFunction && !request.hosted && !request.store &&
+		payload["previous_response_id"] == nil && payload["conversation"] == nil
+	if results >= 64 && request.preferToolBudget {
 		request.longToolHistory = true
 		if choice := payload["tool_choice"]; choice == nil || choice == "auto" {
 			if request.afterToolResult {

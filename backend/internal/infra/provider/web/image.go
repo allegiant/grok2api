@@ -361,6 +361,7 @@ func (a *Adapter) generateLiteImage(ctx context.Context, request provider.ImageG
 }
 
 type liteUpstreamError struct {
+	RetryAfter string
 	StatusCode int
 	Status     string
 	Body       []byte
@@ -371,7 +372,11 @@ func (e *liteUpstreamError) Error() string {
 }
 
 func (e *liteUpstreamError) Response() *provider.Response {
-	return &provider.Response{StatusCode: e.StatusCode, Status: e.Status, Header: jsonHeaders(), Body: io.NopCloser(bytes.NewReader(e.Body))}
+	header := jsonHeaders()
+	if provider.ParseRetryAfterHeader(e.RetryAfter, time.Now().UTC()) > 0 {
+		header.Set("Retry-After", e.RetryAfter)
+	}
+	return &provider.Response{StatusCode: e.StatusCode, Status: e.Status, Header: header, Body: io.NopCloser(bytes.NewReader(e.Body))}
 }
 
 func (a *Adapter) generateLiteImageURL(ctx context.Context, credential account.Credential, spec ModelSpec, prompt string) (string, error) {
@@ -406,7 +411,7 @@ func (a *Adapter) generateLiteImageURL(ctx context.Context, credential account.C
 			}
 			a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, upstream.StatusCode, nil)
 			lease.Release()
-			return "", &liteUpstreamError{StatusCode: upstream.StatusCode, Status: upstream.Status, Body: body}
+			return "", &liteUpstreamError{StatusCode: upstream.StatusCode, Status: upstream.Status, Body: body, RetryAfter: upstream.Header.Get("Retry-After")}
 		}
 		firstImage := ""
 		capture := &boundedCapture{limit: 8 << 20}
@@ -693,6 +698,7 @@ func (a *Adapter) generateWSImageAttempt(ctx context.Context, request provider.I
 				body = body[:webMediaDiagnosticBodyLimit]
 			}
 			upstreamErr := newWebMediaUpstreamError(response.StatusCode, body, truncated)
+			upstreamErr.retryAfter = http.Header(response.Header).Get("Retry-After")
 			if isClearanceRefreshableMediaError(upstreamErr) {
 				lease.InvalidateClearance()
 			}
@@ -887,6 +893,7 @@ func (a *Adapter) editImageAttempt(ctx context.Context, request provider.ImageEd
 			body = body[:webMediaDiagnosticBodyLimit]
 		}
 		upstreamErr := newWebMediaUpstreamError(response.StatusCode, body, truncated)
+		upstreamErr.retryAfter = http.Header(response.Header).Get("Retry-After")
 		a.logWebMediaUpstreamRejection("image_edit_generate", response, upstreamErr)
 		return nil, upstreamErr
 	}
@@ -1293,6 +1300,7 @@ func (a *Adapter) uploadFileV2Direct(ctx context.Context, cfg Config, lease *egr
 			responseBody = responseBody[:webMediaDiagnosticBodyLimit]
 		}
 		upstreamErr := newWebMediaUpstreamError(response.StatusCode, responseBody, truncated)
+		upstreamErr.retryAfter = http.Header(response.Header).Get("Retry-After")
 		if isClearanceRefreshableMediaError(upstreamErr) {
 			lease.InvalidateClearance()
 		}
@@ -1445,6 +1453,7 @@ func (a *Adapter) postJSONWithReferer(ctx context.Context, cfg Config, lease *eg
 				body = body[:webMediaDiagnosticBodyLimit]
 			}
 			upstreamErr := newWebMediaUpstreamError(response.StatusCode, body, truncated)
+			upstreamErr.retryAfter = http.Header(response.Header).Get("Retry-After")
 			response.Body = io.NopCloser(bytes.NewReader(body))
 			response.ContentLength = int64(len(body))
 			if isClearanceRefreshableMediaError(upstreamErr) {

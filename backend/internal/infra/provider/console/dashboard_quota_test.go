@@ -68,3 +68,24 @@ func TestParseDashboardQuotaDistinguishesMissingUsageFromZero(t *testing.T) {
 		t.Fatalf("explicit zero: quota=%+v err=%v", quota, err)
 	}
 }
+
+func TestDashboardLimitStopsBeforeFollowup(t *testing.T) {
+	for _, status := range []int{http.StatusPaymentRequired, http.StatusTooManyRequests} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.Header().Set("Retry-After", "123")
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			a, c := newConsoleTestAdapter(t, server.URL)
+			a.UpdateConfig(Config{BaseURL: server.URL, SessionBaseURL: server.URL, TimeoutSeconds: 5})
+			c.Provider = account.ProviderWeb
+			_, err := a.ReadDashboardQuota(t.Context(), c)
+			if calls != 1 || provider.ErrorHTTPStatusOrZero(err) != status || provider.ErrorRetryAfter(err) != 123*time.Second {
+				t.Fatalf("calls=%d err=%v delay=%v", calls, err, provider.ErrorRetryAfter(err))
+			}
+		})
+	}
+}

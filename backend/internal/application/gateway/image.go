@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	accountapp "github.com/chenyme/grok2api/backend/internal/application/account"
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/domain/clientkey"
@@ -249,7 +250,11 @@ func (s *Service) executeImage(
 				lease.Release()
 				continue
 			}
-			if !provider.IsMediaPostProcessingError(err) {
+			if status := provider.ErrorHTTPStatusOrZero(err); credential.TracksWebProduct(lease.QuotaMode) && !provider.IsMediaPostProcessingError(err) && (status == http.StatusTooManyRequests || status == http.StatusPaymentRequired) {
+				delay := provider.ErrorRetryAfter(err)
+				state, reconcileErr := s.accounts.ReconcileProductLimit(ctx, credential, lease.QuotaMode, delay)
+				s.applyRateLimitReconciliation(ctx, credential, status, delay, state, reconcileErr)
+			} else if !provider.IsMediaPostProcessingError(err) {
 				s.selector.MarkFailure(ctx, credential, 0, 0)
 			}
 			lease.Release()
@@ -288,11 +293,11 @@ func (s *Service) executeImage(
 			lease.Release()
 			continue
 		}
-		if quotaKind, _ := s.providers.QuotaKind(credential.Provider); quotaKind == provider.QuotaRemoteWindow && response.StatusCode == http.StatusTooManyRequests && lease.QuotaMode != "" {
+		if quotaKind, _ := s.providers.QuotaKind(credential.Provider); quotaKind == provider.QuotaRemoteWindow && (response.StatusCode == http.StatusTooManyRequests || credential.TracksWebProduct(lease.QuotaMode) && response.StatusCode == http.StatusPaymentRequired) && lease.QuotaMode != "" {
 			retryAfter := parseRetryAfter(response.Header.Get("Retry-After"), time.Now().UTC())
-			exhausted, reconcileErr := s.accounts.ReconcileWebRateLimit(ctx, credential.ID, lease.QuotaMode, retryAfter)
+			state, reconcileErr := s.accounts.ReconcileProductLimit(ctx, credential, lease.QuotaMode, retryAfter)
 			s.selector.MarkQuotaStateChanged(credential.Provider, credential.ID)
-			if reconcileErr != nil || !exhausted {
+			if reconcileErr != nil || state != accountapp.RateLimitReconcileExhausted {
 				s.selector.MarkFailure(ctx, credential, response.StatusCode, retryAfter)
 			}
 			if attemptPolicy.hasNext(attempt) {
@@ -348,7 +353,7 @@ func (s *Service) executeImage(
 					var updated bool
 					err := budget.run("quota_decrement", finalizationQuotaBudget, func(stageCtx context.Context) error {
 						var decrementErr error
-						updated, decrementErr = s.accounts.DecrementWebQuota(stageCtx, accountID, decrementMode, units)
+						updated, decrementErr = s.accounts.RecordQuotaConsumption(stageCtx, credential, decrementMode, units)
 						return decrementErr
 					})
 					if err != nil {

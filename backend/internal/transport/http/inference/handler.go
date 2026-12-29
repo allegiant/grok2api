@@ -1557,10 +1557,16 @@ func streamAbortTrailer(protocol streamProtocol, cause error, meta responseMetad
 	switch {
 	case errors.Is(cause, neterror.ErrUpstreamStreamIdleTimeout):
 		code, message = "upstream_stream_idle_timeout", "上游流式响应长时间无数据"
+		if meta.Usage.OutputObserved {
+			message = "上游已开始输出，随后长时间没有新增内容，本轮响应未完成"
+		}
 	case errors.Is(cause, neterror.ErrUpstreamOutputLoop):
 		code, message = "upstream_output_loop", "上游输出陷入循环"
 	case errors.Is(cause, neterror.ErrReasoningStall):
 		code, message = neterror.ReasoningStallCode, "上游持续返回推理摘要，未产生正文或工具调用"
+		if errors.Is(cause, context.DeadlineExceeded) {
+			message = "上游持续返回推理摘要，达到请求时限时仍未产生正文或工具调用"
+		}
 	case errors.Is(cause, neterror.ErrUpstreamStreamIncomplete):
 		code, message = "upstream_stream_incomplete", "上游流式响应未完整结束"
 	}

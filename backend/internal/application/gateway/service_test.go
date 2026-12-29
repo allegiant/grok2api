@@ -2435,6 +2435,12 @@ func TestSpendingLimitBlockedMarksQuotaRecovery(t *testing.T) {
 }
 
 func TestWebRateLimitExhaustsOnlyRequestedQuotaMode(t *testing.T) {
+	for _, tier := range []account.WebTier{account.WebTierSuper, account.WebTierBasic} {
+		t.Run(string(tier), func(t *testing.T) { testWebRateLimit(t, tier) })
+	}
+}
+
+func testWebRateLimit(t *testing.T, tier account.WebTier) {
 	ctx := context.Background()
 	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "web-rate-limit.db"))
 	if err != nil {
@@ -2450,7 +2456,7 @@ func TestWebRateLimitExhaustsOnlyRequestedQuotaMode(t *testing.T) {
 	responseRepo := relational.NewResponseRepository(database)
 	keyRepo := relational.NewClientKeyRepository(database)
 	credential, _, err := accountRepo.UpsertByIdentity(ctx, account.Credential{
-		Provider: account.ProviderWeb, AuthType: account.AuthTypeSSO, WebTier: account.WebTierSuper,
+		Provider: account.ProviderWeb, AuthType: account.AuthTypeSSO, WebTier: tier,
 		Name: "web", SourceKey: "web", EncryptedAccessToken: "encrypted", Enabled: true,
 		AuthStatus: account.AuthStatusActive, MaxConcurrent: 2,
 	})
@@ -2458,11 +2464,13 @@ func TestWebRateLimitExhaustsOnlyRequestedQuotaMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	if err := accountRepo.SaveQuotaWindows(ctx, credential.ID, account.WebTierSuper, now, []account.QuotaWindow{
-		{AccountID: credential.ID, Mode: "fast", Remaining: 3, Total: 20, WindowSeconds: 3600, Source: account.QuotaSourceUpstream},
-		{AccountID: credential.ID, Mode: "auto", Remaining: 4, Total: 10, WindowSeconds: 3600, Source: account.QuotaSourceUpstream},
-	}); err != nil {
-		t.Fatal(err)
+	if tier == account.WebTierSuper {
+		if err := accountRepo.SaveQuotaWindows(ctx, credential.ID, account.WebTierSuper, now, []account.QuotaWindow{
+			{AccountID: credential.ID, Mode: "fast", Remaining: 3, Total: 20, WindowSeconds: 3600, Source: account.QuotaSourceUpstream},
+			{AccountID: credential.ID, Mode: "auto", Remaining: 4, Total: 10, WindowSeconds: 3600, Source: account.QuotaSourceUpstream},
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := modelRepo.UpsertDiscovered(ctx, account.ProviderWeb, []string{"grok-web-test"}); err != nil {
 		t.Fatal(err)
@@ -2474,19 +2482,55 @@ func TestWebRateLimitExhaustsOnlyRequestedQuotaMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter := webRateLimitAdapter{}
+	adapter := webRateLimitAdapter{retryAfter: "3600"}
+	if tier == account.WebTierBasic {
+		adapter.retryAfter = "1"
+	}
 	registry := provider.NewRegistry(adapter)
 	sticky := memory.NewStickyStore()
 	accountService := accountapp.NewService(accountRepo, auditRepo, memory.NewDeviceSessionStore(), sticky, registry, testCipher(t), nil)
 	accountService.SetQuotaRecoveryQueue(memory.NewQuotaRecoveryQueue())
 	selector := NewSelector(accountRepo, memory.NewConcurrencyLimiter(), sticky, registry, time.Hour, time.Second, time.Minute)
 	service := NewService(modelRepo, auditRepo, accountService, clientkeyapp.NewService(nil, nil, nil, 60, 4, nil), registry, selector, responseRepo, 1)
+	checkRoute := func(mode string, expected bool) {
+		t.Helper()
+		lease, err := selector.Acquire(ctx, account.ProviderWeb, 0, "grok-web-test", mode, "", nil, false)
+		if lease != nil {
+			lease.Release()
+		}
+		if (err == nil) != expected {
+			t.Fatalf("mode %s eligible=%v: %v", mode, expected, err)
+		}
+	}
+	if tier == account.WebTierBasic {
+		checkRoute(account.QuotaModeWebImagePro, true)
+		checkRoute(account.QuotaModeWebVideo720p, true)
+	}
 	if _, err := service.CreateResponse(ctx, Input{RequestID: "req-web-429", ClientKey: key, PublicModel: "grok-web-test", Body: []byte(`{"model":"grok-web-test"}`)}); err == nil {
 		t.Fatal("expected rate-limited request to fail")
 	}
 	windows, err := accountRepo.GetQuotaWindows(ctx, []uint64{credential.ID})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if tier == account.WebTierBasic {
+		if len(windows[credential.ID]) != 0 {
+			t.Fatalf("invented counters: %+v", windows)
+		}
+		rows, err := accountRepo.GetWebQuotaObservations(ctx, []uint64{credential.ID})
+		if err != nil || len(rows[credential.ID]) != 1 {
+			t.Fatalf("request observation %v, err=%v", rows, err)
+		}
+		o := rows[credential.ID][0]
+		if o.Mode != "fast" || o.Estimated || o.RetryAt == nil || o.RetryAt.Sub(o.ObservedAt) != time.Second {
+			t.Fatalf("wrong delay %+v", o)
+		}
+		checkRoute("fast", false)
+		checkRoute(account.QuotaModeWebImagePro, true)
+		checkRoute(account.QuotaModeWebVideo720p, true)
+		time.Sleep(time.Until(*o.RetryAt) + time.Millisecond)
+		checkRoute("fast", true)
+		return
 	}
 	remaining := map[string]int{}
 	for _, window := range windows[credential.ID] {
@@ -2858,6 +2902,10 @@ func TestSuccessfulWebChatRefreshesCurrentModeQuota(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for post-success quota refresh")
+	}
+	products, err := accountRepo.GetWebQuotaObservations(ctx, []uint64{credential.ID})
+	if err != nil || len(products[credential.ID]) != 1 || products[credential.ID][0].Mode != "fast" || products[credential.ID][0].RetryAt != nil {
+		t.Fatalf("successful Web request was not recorded: %+v, %v", products, err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -4722,7 +4770,7 @@ func (webStoredResponseAdapter) ForwardResponse(context.Context, provider.Respon
 	}, nil
 }
 
-type webRateLimitAdapter struct{}
+type webRateLimitAdapter struct{ retryAfter string }
 
 type webImageStreamAdapter struct {
 	mu                 sync.Mutex
@@ -4771,9 +4819,9 @@ func (webRateLimitAdapter) QuotaMode(string) string { return "fast" }
 func (webRateLimitAdapter) TierOrder(string) []account.WebTier {
 	return []account.WebTier{account.WebTierBasic, account.WebTierSuper, account.WebTierHeavy}
 }
-func (webRateLimitAdapter) ForwardResponse(context.Context, provider.ResponseResourceRequest) (*provider.Response, error) {
+func (a webRateLimitAdapter) ForwardResponse(context.Context, provider.ResponseResourceRequest) (*provider.Response, error) {
 	header := make(http.Header)
-	header.Set("Retry-After", "3600")
+	header.Set("Retry-After", a.retryAfter)
 	return &provider.Response{StatusCode: http.StatusTooManyRequests, Header: header, Body: io.NopCloser(strings.NewReader(`{"error":"limited"}`))}, nil
 }
 

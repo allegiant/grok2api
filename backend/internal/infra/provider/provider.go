@@ -27,6 +27,8 @@ var (
 	ErrConsoleUnlinked = errors.New("grok console account not linked to cursor")
 	// ErrQuotaBinding means the current binding cannot serve the quota query.
 	ErrQuotaBinding = errors.New("额度刷新需要兼容的出口绑定")
+	// A completed Web page fetch can lack the metadata required for quota reads.
+	ErrWebQuotaMetadataMissing = errors.New("Grok Web 页面缺少额度查询所需的签名信息")
 	// ErrEgressBlocked marks a request skipped locally because its egress is
 	// in a Cloudflare block cool-down; no upstream call was made.
 	ErrEgressBlocked       = errors.New("egress blocked by cloudflare, waiting for cool-down")

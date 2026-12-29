@@ -406,9 +406,12 @@ func (a *Application) runWebQuotaCatchup(ctx context.Context) {
 		ids, err := a.accountRepo.ListStaleWebQuotaAccountIDs(ctx, time.Now().UTC().Add(-webQuotaStaleAfter), 100)
 		if err == nil && len(ids) > 0 {
 			runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			var succeeded int
-			succeeded, _, err = a.accounts.SyncWebQuotaAccounts(runCtx, ids)
+			var succeeded, failed int
+			succeeded, failed, err = a.accounts.SyncWebQuotaAccounts(runCtx, ids)
 			cancel()
+			if err == nil && failed > 0 && ctx.Err() == nil {
+				a.logger.Warn("web_quota_stale_catchup_incomplete", "succeeded", succeeded, "failed", failed)
+			}
 			a.startup.updateReport(func(report *startupReport) {
 				report.StaleWebQuotasFound = len(ids)
 				report.StaleWebQuotasSynced = succeeded

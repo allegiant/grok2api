@@ -122,6 +122,9 @@ func TestDashboardQuotaFallsBackToLegacyWebQuota(t *testing.T) {
 	}
 	legacy := &legacyWebQuotaAdapter{snapshot: provider.QuotaSnapshot{Tier: accountdomain.WebTierBasic, Windows: []accountdomain.QuotaWindow{{Mode: "fast", Remaining: 4, Total: 10, Source: accountdomain.QuotaSourceUpstream}}}}
 	service := NewService(repo, nil, nil, nil, provider.NewRegistry(&dashboardQuotaReaderStub{err: provider.ErrDashboardQuotaUnavailable}, legacy), nil, memory.NewLockStore())
+	if next, attempted, err := service.refreshNextWebDashboard(ctx, 0); !attempted || next != web.ID || !errors.Is(err, provider.ErrDashboardQuotaUnavailable) || legacy.calls != 0 {
+		t.Fatalf("background must advance without a legacy refresh: next=%d attempted=%v calls=%d err=%v", next, attempted, legacy.calls, err)
+	}
 	if err := service.RefreshDashboardQuota(ctx, web.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -131,6 +134,74 @@ func TestDashboardQuotaFallsBackToLegacyWebQuota(t *testing.T) {
 	windows, err := repo.GetQuotaWindows(ctx, []uint64{web.ID})
 	if err != nil || len(windows[web.ID]) != 1 || windows[web.ID][0].Remaining != 4 {
 		t.Fatalf("legacy windows = %#v, err = %v", windows, err)
+	}
+}
+
+func TestWebDashboardCatchupCursorFreshnessAndLinkedConsole(t *testing.T) {
+	ctx := t.Context()
+	db, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "web-dashboard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	repo := relational.NewAccountRepository(db)
+	add := func(p accountdomain.Provider, name, user string) accountdomain.Credential {
+		t.Helper()
+		row, _, err := repo.UpsertByIdentity(ctx, accountdomain.Credential{
+			Provider: p, AuthType: accountdomain.AuthTypeSSO, AuthStatus: accountdomain.AuthStatusActive, Enabled: true,
+			Name: name, SourceKey: name, UserID: user, EncryptedAccessToken: "synthetic-" + name,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	a := add(accountdomain.ProviderWeb, "a", "first")
+	b := add(accountdomain.ProviderWeb, "b", "second")
+	c := add(accountdomain.ProviderConsole, "c", "second")
+	if err := repo.ReconcileProviderLinks(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	source := &dashboardQuotaReaderStub{err: provider.ErrEgressBlocked}
+	s := NewService(repo, nil, nil, nil, provider.NewRegistry(source), nil, memory.NewLockStore())
+	next, attempted, err := s.refreshNextWebDashboard(ctx, 0)
+	if !attempted || next != a.ID || !errors.Is(err, provider.ErrEgressBlocked) {
+		t.Fatalf("first: %d %v %v", next, attempted, err)
+	}
+	source.err = nil
+	source.quota = accountdomain.DashboardQuota{PlanName: "Free", UsedCents: 24, BudgetCents: 100, SyncedAt: now, ResetAt: now.Add(time.Hour)}
+	if id, ran, err := s.refreshNextWebDashboard(ctx, next); !ran || err != nil || id != b.ID || source.source != b.ID {
+		t.Fatalf("second: %d %v %v", id, ran, err)
+	}
+	source.source = 0
+	if id, ran, err := s.refreshNextWebDashboard(ctx, next); ran || err != nil || id != 0 || source.source != 0 {
+		t.Fatalf("rechecked fresh snapshot: %d %v %v", id, ran, err)
+	}
+	if windows, err := repo.GetQuotaWindows(ctx, []uint64{b.ID}); err != nil || len(windows[b.ID]) > 0 {
+		t.Fatalf("unexpected routing data %v %v", windows, err)
+	}
+	reset := now.Add(72 * time.Hour)
+	window := accountdomain.QuotaWindow{Mode: "console", Total: 100, Remaining: 77, WindowSeconds: 604800, Source: accountdomain.QuotaSourceUpstream, SyncedAt: &now, ResetAt: &reset, UpdatedAt: now}
+	if err := repo.SaveQuotaWindows(ctx, c.ID, "", now, []accountdomain.QuotaWindow{window}); err != nil {
+		t.Fatal(err)
+	}
+	refs, err := s.linkedConsoleQuotas(ctx, []accountdomain.Credential{a, b, c})
+	if err != nil || len(refs) != 1 || refs[b.ID] == nil || refs[b.ID].Remaining != 77 || refs[b.ID].AccountID != c.ID {
+		t.Fatalf("wrong linked account: %+v %v", refs, err)
+	}
+	if expired, err := repo.GetLinkedConsoleQuotas(ctx, []uint64{b.ID}, reset); err != nil || len(expired) != 0 {
+		t.Fatalf("expired reference %v %v", expired, err)
+	}
+	window.Source = accountdomain.QuotaSourceEstimated
+	if err := repo.SaveQuotaWindows(ctx, c.ID, "", now, []accountdomain.QuotaWindow{window}); err != nil {
+		t.Fatal(err)
+	}
+	if refs, err := s.linkedConsoleQuotas(ctx, []accountdomain.Credential{b}); err != nil || len(refs) != 0 {
+		t.Fatalf("estimated reference: %v %v", refs, err)
 	}
 }
 

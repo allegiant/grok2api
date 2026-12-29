@@ -29,7 +29,52 @@ func stallInput(body []byte) ([sha256.Size]byte, bool) {
 	if json.Unmarshal(body, &req) != nil || req.Previous != "" || len(req.Conversation) != 0 || len(req.Input) == 0 {
 		return [sha256.Size]byte{}, false
 	}
-	return sha256.Sum256(req.Input), true
+	// Encode exactly like the prefix check, including HTML in tool output.
+	input, err := json.Marshal(req.Input)
+	return sha256.Sum256(input), err == nil
+}
+
+// Clients may append the interrupted text and a bare "continue". Require
+// the exact original history and never skip a new tool result or attachment.
+func resumesStalledToolTurn(body []byte, digest [sha256.Size]byte) bool {
+	var req struct {
+		Input []json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(body, &req) != nil || len(req.Input) < 2 {
+		return false
+	}
+	last := len(req.Input) - 1
+	if t := stallMessageText(req.Input[last], "user"); t != "继续" && !strings.EqualFold(t, "continue") {
+		return false
+	}
+	matches := func(n int) bool {
+		prefix, err := json.Marshal(req.Input[:n])
+		return err == nil && sha256.Sum256(prefix) == digest
+	}
+	return matches(last) || last > 1 && stallMessageText(req.Input[last-1], "assistant") != "" && matches(last-1)
+}
+
+func stallMessageText(item json.RawMessage, role string) string {
+	var msg struct {
+		Type, Role string
+		Content    json.RawMessage
+	}
+	if len(item) > 4096 || json.Unmarshal(item, &msg) != nil || msg.Role != role || (msg.Type != "" && msg.Type != "message") {
+		return ""
+	}
+	var value string
+	if json.Unmarshal(msg.Content, &value) == nil {
+		return strings.TrimSpace(value)
+	}
+	var parts []struct{ Type, Text string }
+	if json.Unmarshal(msg.Content, &parts) != nil || len(parts) != 1 {
+		return ""
+	}
+	p := parts[0]
+	if p.Type == "text" || role == "user" && p.Type == "input_text" || role == "assistant" && p.Type == "output_text" {
+		return strings.TrimSpace(p.Text)
+	}
+	return ""
 }
 
 func (m *continuationMonitor) rememberStall(session *selectionSession, body []byte, id uint64) {
@@ -56,8 +101,18 @@ func (m *continuationMonitor) rememberStall(session *selectionSession, body []by
 	m.stalls.Set(session.stickyKey, old, now)
 }
 
+func (t *qualityTail) interruptedTextOnly() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st := t.state
+	return st != nil && st.hasVisibleText && !st.terminal && !st.toolCall && !st.clientToolOutput && !st.nonTextOutput
+}
+
 // Only react to a client retry while the stalled account is still bound.
-func (s *Service) matchingStall(ctx context.Context, session *selectionSession, body []byte) (stalledTurn, uint64) {
+func (s *Service) matchingStall(ctx context.Context, session *selectionSession, body []byte, toolResume bool) (stalledTurn, uint64) {
 	m := s.continuationCheck
 	if m == nil || !m.cooldown || m.stalls == nil || session.stickyKey == "" || s.selector.sticky == nil || len(session.normalCandidates) == 0 {
 		return stalledTurn{}, 0
@@ -68,7 +123,7 @@ func (s *Service) matchingStall(ctx context.Context, session *selectionSession, 
 		return stalledTurn{}, 0
 	}
 	digest, ok := stallInput(body)
-	if !ok || digest != turn.input {
+	if !ok || digest != turn.input && !(toolResume && session.provider == account.ProviderConsole && resumesStalledToolTurn(body, turn.input)) {
 		return stalledTurn{}, 0
 	}
 	bound, ok, err := s.selector.sticky.Get(ctx, session.stickyKey, now)

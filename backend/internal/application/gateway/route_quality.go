@@ -105,13 +105,13 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 		}
 		if operation == audit.OperationResponses && input.Streaming && !request.hosted && !request.store &&
 			input.PreviousResponseID == "" && route.UpstreamModel == thinkingRecoveryModel {
-			if turn, bound := s.matchingStall(ctx, session, input.Body); bound != 0 {
+			if turn, bound := s.matchingStall(ctx, session, input.Body, request.preferToolBudget && request.hasToolResult); bound != 0 {
 				if shared && route.Provider == account.ProviderConsole && len(ranks) > 0 && portableStalledMessages(input.Body) {
 					if alt, lease := s.reserveBuildAfterConsoleStall(ctx, input, routes, affinityKey, turn, bound); lease != nil {
 						return alt.route, alt.session, lease, nil
 					}
 				}
-				if lease := s.reserveStallAlternative(ctx, session, turn, bound, route.Provider); lease != nil {
+				if lease := s.reserveStallAlternative(session.toolPlanContext(ctx, request.preferToolBudget), session, turn, bound, route.Provider); lease != nil {
 					return route, session, lease, nil
 				}
 			}
@@ -156,7 +156,7 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 		if len(session.normalCandidates) == 0 {
 			continue
 		}
-		plan, err := s.selector.planCandidateIndexes(session.toolPlanContext(ctx, request.longToolHistory), session.values, session.normalCandidates, time.Now().UTC(),
+		plan, err := s.selector.planCandidateIndexes(session.toolPlanContext(ctx, request.preferToolBudget), session.values, session.normalCandidates, time.Now().UTC(),
 			s.selector.resolveTierOrder(session.provider, session.upstreamModel, session.quotaMode))
 		if err != nil || plan.Len() == 0 {
 			continue

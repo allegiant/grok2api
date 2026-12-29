@@ -3,6 +3,7 @@ package account
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strconv"
 	"time"
 
@@ -67,6 +68,10 @@ func currentDashboardQuota(credential accountdomain.Credential, quotas map[uint6
 // yet. This keeps old Web/Build accounts usable without pretending that a local
 // record change completed the upstream Cursor unification.
 func (s *Service) RefreshDashboardQuota(ctx context.Context, id uint64) error {
+	return s.refreshDashboardQuota(ctx, id, true)
+}
+
+func (s *Service) refreshDashboardQuota(ctx context.Context, id uint64, allowLegacy bool) error {
 	credential, err := s.accounts.Get(ctx, id)
 	if err != nil {
 		return mapRepositoryError(err)
@@ -75,16 +80,13 @@ func (s *Service) RefreshDashboardQuota(ctx context.Context, id uint64) error {
 	if s.providers == nil {
 		return provider.ErrDashboardQuotaUnavailable
 	}
-	if !hasStore {
-		return s.refreshLegacyQuotaForDashboard(ctx, credential)
-	}
 	sourceID := dashboardQuotaSourceID(credential)
-	if sourceID == 0 {
-		return s.refreshLegacyQuotaForDashboard(ctx, credential)
-	}
 	adapter, _ := s.providers.Get(accountdomain.ProviderConsole)
 	reader, ok := adapter.(provider.DashboardQuotaAdapter)
-	if !ok {
+	if !allowLegacy && (credential.Provider != accountdomain.ProviderWeb || !credential.Enabled || !hasStore || !ok || sourceID == 0) {
+		return provider.ErrDashboardQuotaUnavailable
+	}
+	if !hasStore || !ok || sourceID == 0 {
 		return s.refreshLegacyQuotaForDashboard(ctx, credential)
 	}
 	// Coalesce only the shared SSO read. Legacy quota endpoints and writes
@@ -119,10 +121,17 @@ func (s *Service) RefreshDashboardQuota(ctx context.Context, id uint64) error {
 	if err == nil || ctx.Err() != nil {
 		return err
 	}
-	if readFailed == true && (dashboardQuotaFallbackAllowed(err) || credential.Provider == accountdomain.ProviderBuild) {
+	if status := provider.ErrorHTTPStatusOrZero(err); status == http.StatusPaymentRequired || status == http.StatusTooManyRequests {
+		return err
+	}
+	if allowLegacy && readFailed == true && (dashboardQuotaFallbackAllowed(err) || credential.Provider == accountdomain.ProviderBuild) {
 		// Build has independent OAuth credentials. A blocked Web source
 		// must not prevent the owner from reading their own weekly usage.
-		return s.refreshLegacyQuotaForDashboard(ctx, credential)
+		legacyErr := s.refreshLegacyQuotaForDashboard(ctx, credential)
+		if errors.Is(err, provider.ErrDashboardSessionIncomplete) && errors.Is(legacyErr, provider.ErrWebQuotaMetadataMissing) {
+			return errors.Join(err, legacyErr)
+		}
+		return legacyErr
 	}
 	return err
 }

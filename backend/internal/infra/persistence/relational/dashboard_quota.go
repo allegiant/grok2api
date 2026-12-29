@@ -22,6 +22,35 @@ type dashboardQuotaModel struct {
 
 func (dashboardQuotaModel) TableName() string { return "account_dashboard_quotas" }
 
+func (r *AccountRepository) GetLinkedConsoleQuotas(ctx context.Context, webIDs []uint64, now time.Time) (map[uint64]*account.QuotaWindow, error) {
+	var rows []struct {
+		WebAccountID uint64
+		Window       quotaWindowModel `gorm:"embedded"`
+	}
+	err := r.db.db.WithContext(ctx).Table("web_console_account_links AS link").
+		Select("link.web_account_id, q.*").
+		Joins("JOIN provider_accounts AS w ON w.id = link.web_account_id").
+		Joins("JOIN provider_accounts AS c ON c.id = link.console_account_id").
+		Joins("JOIN account_quota_windows AS q ON q.account_id = c.id").
+		Where("w.id IN ? AND w.provider = ? AND c.provider = ?", webIDs, account.ProviderWeb, account.ProviderConsole).
+		Where("w.enabled AND c.enabled AND w.auth_status = ? AND c.auth_status = ?", account.AuthStatusActive, account.AuthStatusActive).
+		Where("(w.user_id = '' OR c.user_id = '' OR w.user_id = c.user_id)").
+		Where("q.mode = 'console' AND q.source = ? AND q.window_seconds = 604800", account.QuotaSourceUpstream).
+		Where("q.reset_at > ? AND q.synced_at <= ? AND q.synced_at IS NOT NULL", now.UTC(), now.UTC()).
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[uint64]*account.QuotaWindow, len(rows))
+	for _, row := range rows {
+		q := toRoutingQuotaWindowDomain(row.Window)
+		if q.Total > 0 && q.Remaining >= 0 && q.Remaining <= q.Total && !q.SyncedAt.Before(q.ResetAt.Add(-7*24*time.Hour)) {
+			result[row.WebAccountID] = &q
+		}
+	}
+	return result, nil
+}
+
 func (r *AccountRepository) GetDashboardQuotas(ctx context.Context, sourceIDs []uint64) (map[uint64]account.DashboardQuota, error) {
 	result := make(map[uint64]account.DashboardQuota, len(sourceIDs))
 	if len(sourceIDs) == 0 {

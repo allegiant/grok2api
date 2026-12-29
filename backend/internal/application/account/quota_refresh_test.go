@@ -302,6 +302,57 @@ func TestQuotaRefreshCrossInstanceGenerationTriggersSingleTrailingRefresh(t *tes
 	}
 }
 
+func TestWebQuotaWithoutRetryAfterWaitsForLiveConfirmation(t *testing.T) {
+	ctx := context.Background()
+	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "web-observation.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := relational.NewAccountRepository(database)
+	c, _, err := store.UpsertByIdentity(ctx, accountdomain.Credential{
+		Provider: accountdomain.ProviderWeb, AuthType: accountdomain.AuthTypeSSO,
+		Name: "web-observed", SourceKey: "web-observed", EncryptedAccessToken: "encrypted",
+		Enabled: true, AuthStatus: accountdomain.AuthStatusActive, WebTier: accountdomain.WebTierAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(store, relational.NewAuditRepository(database), nil, nil, provider.NewRegistry(&quotaCountingAdapter{}), nil, nil)
+	now := time.Now().UTC()
+	service.now = func() time.Time { return now }
+	mode := accountdomain.QuotaModeWebVideo720p
+	state, err := service.ReconcileProductLimit(ctx, c, mode, 0)
+	if err != nil || state != RateLimitReconcileExhausted {
+		t.Fatalf("rate limit: %v %v", state, err)
+	}
+	read := func() accountdomain.WebQuotaObservation {
+		t.Helper()
+		v, err := service.Get(ctx, c.ID)
+		if err != nil || len(v.WebProducts) != 1 || len(v.QuotaWindows) != 0 {
+			t.Fatalf("observations %v windows %v err=%v", v.WebProducts, v.QuotaWindows, err)
+		}
+		return v.WebProducts[0]
+	}
+	o := read()
+	if o.Mode != mode || !o.Estimated || o.RetryAt == nil || o.RetryAt.Sub(now) != 5*time.Minute {
+		t.Fatalf("unexpected retry %+v", o)
+	}
+	now = now.Add(5 * time.Minute)
+	if read().RetryAt == nil {
+		t.Fatal("timer must not manufacture a success")
+	}
+	if updated, err := service.RecordQuotaConsumption(ctx, c, mode, 1); err != nil || updated {
+		t.Fatalf("updated=%t err=%v", updated, err)
+	}
+	if o = read(); o.RetryAt != nil || o.Estimated || !o.ObservedAt.Equal(now) {
+		t.Fatalf("live confirmation lost: %+v", o)
+	}
+}
+
 func TestRefreshQuotaModeDoesNotTriggerFullProviderSyncForAutoTier(t *testing.T) {
 	ctx := context.Background()
 	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "quota-mode.db"))

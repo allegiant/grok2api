@@ -36,10 +36,10 @@ type selectionSession struct {
 
 type consoleToolBudgetKey struct{}
 
-// A long tool turn can consume most of a Console window. Break ties on
-// remaining cents only when planning a replacement or a new binding.
-func (session *selectionSession) toolPlanContext(ctx context.Context, long bool) context.Context {
-	if !long || session.provider != account.ProviderConsole || session.upstreamModel != thinkingRecoveryModel {
+// Even the first call of a tool task can consume most of a Console window.
+// Only break ties when planning a replacement or a new binding.
+func (session *selectionSession) toolPlanContext(ctx context.Context, preferBudget bool) context.Context {
+	if !preferBudget || session.provider != account.ProviderConsole || session.upstreamModel != thinkingRecoveryModel {
 		return ctx
 	}
 	return context.WithValue(ctx, consoleToolBudgetKey{}, session.quotaConsumed)

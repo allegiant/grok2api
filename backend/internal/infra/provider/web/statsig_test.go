@@ -73,7 +73,7 @@ func TestFetchStatsigMetaContentDoesNotFallbackWhenSuccessfulIndexHasNoVerificat
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`<html><head></head></html>`)), Header: http.Header{}}, nil
 	}
 	_, err := fetchStatsigMetaContentWithDo(context.Background(), "https://grok.com", "sso-token", &infraegress.Lease{UserAgent: "test-agent"}, do)
-	if !errors.Is(err, errStatsigMetaMissing) {
+	if !errors.Is(err, errStatsigMetaMissing) || !strings.Contains(err.Error(), "/index (HTTP 200)") {
 		t.Fatalf("err=%v", err)
 	}
 	if len(paths) != 1 || paths[0] != "/index" {
@@ -143,7 +143,7 @@ func TestFetchStatsigMetaContentRequiresVerificationOnSuccessfulRoot(t *testing.
 		}, nil
 	}
 	_, err := fetchStatsigMetaContentWithDo(context.Background(), "https://grok.com", "sso-token", &infraegress.Lease{UserAgent: "test-agent"}, do)
-	if !errors.Is(err, errStatsigMetaMissing) {
+	if !errors.Is(err, errStatsigMetaMissing) || !strings.Contains(err.Error(), "/ (HTTP 200)") {
 		t.Fatalf("err=%v", err)
 	}
 }
@@ -377,6 +377,37 @@ func TestStatsigWarmupFetchesMetaOnceForSharedPaths(t *testing.T) {
 	}
 	if warmedAgain, err := signer.Warm(context.Background(), "https://grok.com", "https://signer.example/sign", "token", nil, targets); err != nil || warmedAgain != 0 || fetches != 1 {
 		t.Fatalf("cached warmup=%d fetches=%d err=%v", warmedAgain, fetches, err)
+	}
+}
+
+func TestStatsigWarmupSharesAndClearsQuotaMetadataFailure(t *testing.T) {
+	a := &Adapter{cfg: normalizedConfig(Config{}), statsig: newStatsigSigner()}
+	cfg := a.config()
+	ctx := context.Background()
+	target := cfg.BaseURL + "/rest/rate-limits"
+	other := cfg.BaseURL + "/rest/media/imagine/quota_info"
+	warm := func() error {
+		_, err := a.statsig.Warm(ctx, cfg.BaseURL, cfg.StatsigSignerURL, "test", nil,
+			[]statsigWarmTarget{{method: http.MethodPost, target: target}})
+		return err
+	}
+	a.statsig.fetchMeta = func(context.Context, string, string, *infraegress.Lease) (string, error) {
+		return "", errStatsigMetaMissing
+	}
+	if err := warm(); !errors.Is(err, errStatsigMetaMissing) || a.cachedStatsigBlock(cfg, other) == nil {
+		t.Fatalf("warmup failure was not shared: %v", err)
+	}
+	stubWorkingStatsig(a)
+	if err := warm(); err != nil || a.cachedStatsigBlock(cfg, other) != nil {
+		t.Fatalf("successful warmup left other endpoint blocked: %v", err)
+	}
+	now := a.statsig.now().UTC().Add(statsigCacheTTL)
+	a.statsig.now = func() time.Time { return now }
+	a.statsig.fetchMeta = func(context.Context, string, string, *infraegress.Lease) (string, error) {
+		return "", errStatsigMetaMissing
+	}
+	if value, _, err := a.statsig.Sign(ctx, cfg.BaseURL, cfg.StatsigSignerURL, "test", nil, http.MethodPost, target); value != "" || !errors.Is(err, errStatsigMetaMissing) {
+		t.Fatalf("expected missing metadata instead of an expired signature: %v", err)
 	}
 }
 

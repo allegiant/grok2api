@@ -86,7 +86,7 @@ import {
   type DeviceSessionDTO,
 } from "@/features/accounts/accounts-api";
 import { hasReportedUsage, quotaForDisplay, requestProbeDue } from "@/features/accounts/quota-freshness";
-import { AccountQuota, ConsoleQuota, DashboardQuota, WebQuota } from "@/features/accounts/account-quota";
+import { AccountQuota, ConsoleQuota, DashboardQuota, WebAccountQuota } from "@/features/accounts/account-quota";
 import { AccountNameCell } from "@/features/accounts/account-name-cell";
 import { accountStatusGroup, accountStatusOptions, type AccountStatusGroup } from "@/features/accounts/account-status";
 import { WebAccountScriptsDialog } from "@/features/accounts/web-account-scripts";
@@ -1476,7 +1476,7 @@ export function AccountsPage() {
                 <SortableTableHead field="name" sortBy={sort.field} sortOrder={sort.order} onSort={changeSort}>{t("accounts.account")}</SortableTableHead>
                 <TableHead className="text-center whitespace-nowrap">{t("dashboardQuota.plan")}</TableHead>
                 <SortableTableHead field="status" sortBy={sort.field} sortOrder={sort.order} align="center" onSort={changeSort} className="whitespace-nowrap">{t("accounts.status")}</SortableTableHead>
-                <TableHead className={cn("whitespace-nowrap", provider !== "grok_build" && "px-6")}>{t("dashboardQuota.weekly")}</TableHead>
+                <TableHead className={cn("whitespace-nowrap", provider !== "grok_build" && "px-6")}>{t(provider === "grok_web" ? "webQuota.title" : "dashboardQuota.weekly")}</TableHead>
                 {provider === "grok_build" ? <TableHead className="whitespace-nowrap pl-4">{t("accountCredential.label")}</TableHead> : null}
                 <SortableTableHead field="createdAt" sortBy={sort.field} sortOrder={sort.order} initialOrder="desc" onSort={changeSort} className="whitespace-nowrap">{t("accounts.createdAt")}</SortableTableHead>
                 <TableActionHead />
@@ -1500,7 +1500,7 @@ export function AccountsPage() {
                     </TableCell>
                     <TableCell className="text-center whitespace-nowrap"><AccountStatus account={account} /></TableCell>
                     <TableCell className={provider === "grok_build" ? undefined : "px-6"}>
-                      {dashboard ? <DashboardQuota quota={dashboard} locale={i18n.language} /> : provider === "grok_web" ? <WebQuota windows={account.quotaWindows ?? []} locale={i18n.language} tier={account.webTier} /> : provider === "grok_console" ? <ConsoleQuota windows={account.quotaWindows ?? []} locale={i18n.language} /> : <AccountQuota quota={account.quota} billing={account.billing} locale={i18n.language} />}
+                      {provider === "grok_web" ? <WebAccountQuota account={account} dashboard={dashboard} locale={i18n.language} /> : dashboard ? <DashboardQuota quota={dashboard} locale={i18n.language} /> : provider === "grok_console" ? <ConsoleQuota windows={account.quotaWindows ?? []} locale={i18n.language} /> : <AccountQuota quota={account.quota} billing={account.billing} locale={i18n.language} />}
                     </TableCell>
                     {provider === "grok_build" ? <TableCell className="whitespace-nowrap pl-4 text-xs">
                       {account.refreshable ? (

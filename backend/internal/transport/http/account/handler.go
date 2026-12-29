@@ -342,8 +342,17 @@ type accountResponse struct {
 	Billing                     *billingResponse        `json:"billing,omitempty"`
 	Quota                       quotaResponse           `json:"quota"`
 	QuotaWindows                []quotaWindowResponse   `json:"quotaWindows,omitempty"`
+	WebProducts                 []webProductResponse    `json:"webProducts,omitempty"`
 
-	DashboardQuota *dashboardQuotaResponse `json:"dashboardQuota,omitempty"`
+	DashboardQuota     *dashboardQuotaResponse     `json:"dashboardQuota,omitempty"`
+	LinkedConsoleQuota *linkedConsoleQuotaResponse `json:"linkedConsoleQuota,omitempty"`
+}
+
+type linkedConsoleQuotaResponse struct {
+	Remaining int       `json:"remainingCents"`
+	Total     int       `json:"budgetCents"`
+	ResetAt   time.Time `json:"resetAt"`
+	SyncedAt  time.Time `json:"syncedAt"`
 }
 
 type dashboardQuotaResponse struct {
@@ -360,6 +369,13 @@ type linkedAccountResponse struct {
 	Name     string `json:"name"`
 	Email    string `json:"email,omitempty"`
 	UserID   string `json:"userId,omitempty"`
+}
+
+type webProductResponse struct {
+	Mode       string     `json:"mode"`
+	ObservedAt time.Time  `json:"observedAt"`
+	RetryAt    *time.Time `json:"retryAt,omitempty"`
+	Estimated  bool       `json:"estimated,omitempty"`
 }
 
 type quotaWindowResponse struct {
@@ -505,15 +521,32 @@ func webAvailability(item accountResponse, now time.Time) accountdomain.Availabi
 	case item.Quota.Status == string(accountapp.QuotaStatusWaitingReset):
 		return accountdomain.Availability{Reason: "waitingReset", Until: item.Quota.NextProbeAt}
 	}
-	weekly, weeklyLeft, anyLeft := false, false, false
+	weekly, weeklyLeft, anyLeft, anyCurrent := false, false, false, false
+	held := make(map[string]bool)
 	for _, w := range item.QuotaWindows {
+		if w.ResetAt != nil && !w.ResetAt.After(now) {
+			continue
+		}
+		anyCurrent = true
+		if w.Remaining == 0 {
+			held[w.Mode] = true
+		}
 		anyLeft = anyLeft || w.Remaining > 0
 		if w.Mode == "weekly" {
 			weekly = true
 			weeklyLeft = weeklyLeft || w.Remaining > 0
 		}
 	}
-	if (weekly && !weeklyLeft) || (len(item.QuotaWindows) > 0 && !anyLeft) {
+	for _, o := range item.WebProducts {
+		if o.RetryAt != nil && o.RetryAt.After(now) {
+			held[o.Mode] = true
+		}
+	}
+	exhausted := held["fast"] && held[accountdomain.QuotaModeWebImagePro] && held[accountdomain.QuotaModeWebVideo720p]
+	if accountdomain.WebTier(item.WebTier).UsesWebWeeklyPool() {
+		exhausted = (weekly && !weeklyLeft) || (anyCurrent && !anyLeft)
+	}
+	if exhausted {
 		return accountdomain.Availability{Reason: "waitingReset"}
 	}
 	if item.CooldownUntil != nil && now.Before(*item.CooldownUntil) {
@@ -1324,10 +1357,20 @@ func (h *Handler) refreshQuota(c *gin.Context) {
 }
 
 func (h *Handler) writeQuotaRefreshError(c *gin.Context, err error, snapshotSaved bool) {
-	code, message := "quotaRefreshFailed", "同步账号额度失败"
+	h.writeQuotaSyncError(c, err, snapshotSaved, "quotaRefreshFailed", "同步账号额度失败")
+}
+
+func (h *Handler) writeQuotaSyncError(c *gin.Context, err error, snapshotSaved bool, code, message string) {
+	status := provider.ErrorHTTPStatusOrZero(err)
 	switch {
 	case snapshotSaved:
 		code, message = "quotaRefreshFollowUpFailed", "额度已更新，但后续状态同步失败。请检查账号状态。"
+	case status == http.StatusPaymentRequired || status == http.StatusTooManyRequests:
+		if after := provider.ErrorRetryAfter(err); after > 0 {
+			c.Header("Retry-After", strconv.Itoa(max(1, int(after.Round(time.Second)/time.Second))))
+		}
+		response.Error(c, status, "quotaRefreshLimited", "上游暂时限制了额度查询，请稍后重试。")
+		return
 	case errors.Is(err, egressdomain.ErrClearanceBusy):
 		response.Error(c, http.StatusServiceUnavailable, "clearanceRefreshBusy", egressdomain.ErrClearanceBusy.Error())
 		return
@@ -1337,6 +1380,10 @@ func (h *Handler) writeQuotaRefreshError(c *gin.Context, err error, snapshotSave
 		code, message = "quotaRefreshConsoleUnlinked", "此 Grok Console 账号未与 Cursor 关联，没有可同步的 Console 额度。"
 	case errors.Is(err, provider.ErrUnauthorized):
 		code, message = "quotaRefreshAuthRejected", "上游拒绝了此账号的授权。请检查账号的授权状态。"
+	case errors.Is(err, provider.ErrDashboardSessionIncomplete) && errors.Is(err, provider.ErrWebQuotaMetadataMissing):
+		code, message = "quotaRefreshWebSourcesUnavailable", "个人 Dashboard 会话不完整，Web 分项额度查询也缺少签名信息。"
+	case errors.Is(err, provider.ErrWebQuotaMetadataMissing):
+		code, message = "quotaRefreshWebMetadataMissing", "Grok Web 页面缺少签名信息，无法更新分项额度。"
 	case errors.Is(err, provider.ErrEgressBlocked):
 		code, message = "quotaRefreshEgressBlocked", "上游暂时拒绝了该出口的额度查询。请稍后重试。"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -1688,7 +1735,7 @@ func (h *Handler) refreshDashboardQuota(c *gin.Context) {
 		return
 	}
 	if err := h.service.RefreshDashboardQuota(c.Request.Context(), id); err != nil {
-		h.writeServiceError(c, "dashboardQuotaSyncFailed", err, http.StatusBadGateway, "未能同步个人 Dashboard 额度")
+		h.writeQuotaSyncError(c, err, false, "dashboardQuotaSyncFailed", "未能同步个人 Dashboard 额度")
 		return
 	}
 	h.get(c)
@@ -1754,6 +1801,9 @@ func newAccountResponse(value accountapp.View) accountResponse {
 	for _, linked := range c.LinkedAccounts {
 		result.LinkedAccounts = append(result.LinkedAccounts, linkedAccountResponse{ID: linked.ID, Provider: string(linked.Provider), Name: linked.Name, Email: linked.Email, UserID: linked.UserID})
 	}
+	for _, o := range value.WebProducts {
+		result.WebProducts = append(result.WebProducts, webProductResponse{Mode: o.Mode, ObservedAt: o.ObservedAt, RetryAt: o.RetryAt, Estimated: o.Estimated})
+	}
 	for _, window := range value.QuotaWindows {
 		breakdown := make([]quotaBreakdownResponse, 0, len(window.Breakdown))
 		for _, item := range window.Breakdown {
@@ -1773,6 +1823,11 @@ func newAccountResponse(value accountapp.View) accountResponse {
 	if value.Billing != nil {
 		billing := newBillingResponse(*value.Billing)
 		result.Billing = &billing
+	}
+	if q := value.LinkedConsoleQuota; q != nil && q.SyncedAt != nil && q.ResetAt != nil {
+		result.LinkedConsoleQuota = &linkedConsoleQuotaResponse{
+			Remaining: q.Remaining, Total: q.Total, ResetAt: *q.ResetAt, SyncedAt: *q.SyncedAt,
+		}
 	}
 	if quota := value.DashboardQuota; quota != nil {
 		result.DashboardQuota = &dashboardQuotaResponse{

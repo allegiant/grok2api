@@ -42,7 +42,6 @@ var (
 	// and the session reports cursorMerged=false. Such accounts have no Console
 	// credit pool, so retrying is pointless.
 	errConsoleWorkOSUnlinked = fmt.Errorf("%w: %w: Grok 账号未与 Cursor 关联（cursorMerged=false），无 Console 额度", provider.ErrUnauthorized, provider.ErrConsoleUnlinked)
-	errConsoleWorkOSMissing  = errors.New("Console WorkOS 会话换取未返回完整 Cookie")
 	// errCloudflareRejected marks an HTML Cloudflare block or challenge page:
 	// an egress failure shared by every account on that exit.
 	errCloudflareRejected = errors.New("cloudflare rejected the egress")
@@ -175,6 +174,9 @@ func (a *Adapter) requestDashboardJSON(ctx context.Context, method, path string,
 		return 0, nil, err
 	}
 	defer response.Body.Close()
+	if limit := dashboardLimit(response); limit != nil {
+		return response.StatusCode, nil, limit
+	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, workosBodyLimit))
 	if err != nil {
 		return 0, nil, err
@@ -224,6 +226,10 @@ func (a *Adapter) loginWorkOS(ctx context.Context, ssoToken string, lease *infra
 		if err != nil {
 			return workosSession{}, err
 		}
+		if limit := dashboardLimit(response); limit != nil {
+			_ = response.Body.Close()
+			return workosSession{}, limit
+		}
 		jar.SetCookies(target, response.Cookies())
 		location := response.Header.Get("Location")
 		status := response.StatusCode
@@ -261,10 +267,12 @@ func (a *Adapter) loginWorkOS(ctx context.Context, ssoToken string, lease *infra
 		// An expired SSO also ends here (200 without the cookie triple). Ask the
 		// session endpoint so a dead SSO is reported as unauthorized rather than
 		// as a transient exchange failure.
-		if _, _, sessionErr := a.fetchCursorMerged(ctx, ssoToken, lease); errors.Is(sessionErr, provider.ErrUnauthorized) {
+		if _, _, sessionErr := a.fetchCursorMerged(ctx, ssoToken, lease); provider.ErrorHTTPStatusOrZero(sessionErr) != 0 {
+			return workosSession{}, sessionErr
+		} else if errors.Is(sessionErr, provider.ErrUnauthorized) {
 			return workosSession{}, fmt.Errorf("%w: Grok SSO 会话已失效（unauthenticated）", provider.ErrUnauthorized)
 		}
-		return workosSession{}, fmt.Errorf("%w (status %d)", errConsoleWorkOSMissing, status)
+		return workosSession{}, fmt.Errorf("%w (status %d)", provider.ErrDashboardSessionIncomplete, status)
 	}
 	return workosSession{}, fmt.Errorf("Console WorkOS 跳转次数超过 %d", workosMaxRedirects)
 }
@@ -305,6 +313,9 @@ func (a *Adapter) fetchCursorMerged(ctx context.Context, ssoToken string, lease 
 		return false, false, err
 	}
 	defer response.Body.Close()
+	if limit := dashboardLimit(response); limit != nil {
+		return false, false, limit
+	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, workosBodyLimit))
 	if err != nil {
 		return false, false, err

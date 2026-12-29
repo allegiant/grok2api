@@ -125,6 +125,8 @@ export type AccountDTO = {
   quota: QuotaDTO;
   quotaWindows?: Array<{ mode: string; remaining: number; total: number; usagePercent: number; breakdown?: Array<{ productCode: number; usagePercent: number }>; windowSeconds: number; resetAt?: string; syncedAt?: string; source: "default" | "estimated" | "upstream" }>;
   dashboardQuota?: DashboardQuotaDTO;
+  webProducts?: Array<{ mode: string; observedAt: string; retryAt?: string; estimated?: boolean }>;
+  linkedConsoleQuota?: { remainingCents: number; budgetCents: number; resetAt: string; syncedAt: string };
 };
 
 export type LinkedAccountDTO = {
@@ -194,6 +196,7 @@ const quotaValidator = hasShape({
   nextProbeAt: isOptional(isString), lastConfirmedAt: isOptional(isString),
 });
 const quotaBreakdownValidator = hasShape({ productCode: isNumber, usagePercent: isNumber });
+const webProductValidator = hasShape({ mode: isString, observedAt: isString, retryAt: isOptional(isString), estimated: isOptional(isBoolean) });
 const quotaWindowValidator = hasShape({
   mode: isString, remaining: isNumber, total: isNumber, usagePercent: isNumber, breakdown: isOptional(isArrayOf(quotaBreakdownValidator)),
   windowSeconds: isNumber, resetAt: isOptional(isString), syncedAt: isOptional(isString), source: isOneOf("default", "estimated", "upstream"),
@@ -212,7 +215,9 @@ const accountValidator = hasShape({
   enabledDoesNotClearCooldown: isOptional(isBoolean),
   linkedAccountId: isOptional(isString), linkedAccountName: isOptional(isString), linkedProvider: isOptional(isOneOf("grok_build", "grok_web")), linkedAccounts: isOptional(isArrayOf(linkedAccountValidator)),
   createdAt: isString, billing: isOptional(billingValidator), quota: quotaValidator, quotaWindows: isOptional(isArrayOf(quotaWindowValidator)),
+  webProducts: isOptional(isArrayOf(webProductValidator)),
   dashboardQuota: isOptional(dashboardQuotaValidator),
+  linkedConsoleQuota: isOptional(hasShape({ remainingCents: isNumber, budgetCents: isNumber, resetAt: isString, syncedAt: isString })),
 });
 const decodeAccount = createValidatedDecoder<AccountDTO>("account", accountValidator);
 const decodeAccountPage = createPaginatedDecoder<AccountDTO>(accountValidator);

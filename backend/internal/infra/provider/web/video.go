@@ -21,6 +21,7 @@ import (
 )
 
 type webMediaUpstreamError struct {
+	retryAfter          string
 	status              int
 	summary             string
 	bodyBytes           int
@@ -72,6 +73,10 @@ func isStatsigRefreshableMediaError(e *webMediaUpstreamError, body []byte) bool 
 		strings.Contains(normalized, "page is out of date") || strings.Contains(normalized, "reload to continue")
 }
 
+func (e *webMediaUpstreamError) RetryAfterDuration() time.Duration {
+	return provider.ParseRetryAfterHeader(e.retryAfter, time.Now().UTC())
+}
+
 func (e *webMediaUpstreamError) providerResponse() *provider.Response {
 	if e == nil {
 		return nil
@@ -80,11 +85,15 @@ func (e *webMediaUpstreamError) providerResponse() *provider.Response {
 	if e.status != http.StatusForbidden {
 		code = "upstream_unavailable"
 	}
-	return jsonProviderResponse(e.status, map[string]any{"error": map[string]any{
+	response := jsonProviderResponse(e.status, map[string]any{"error": map[string]any{
 		"message": e.summary,
 		"type":    "upstream_error",
 		"code":    code,
 	}})
+	if e.RetryAfterDuration() > 0 {
+		response.Header.Set("Retry-After", e.retryAfter)
+	}
+	return response
 }
 
 const (
@@ -364,7 +373,9 @@ func parseVideoStream(response *http.Response, progress func(int)) (provider.Vid
 		if truncated {
 			body = body[:webMediaDiagnosticBodyLimit]
 		}
-		return provider.VideoResult{}, "", newWebMediaUpstreamError(response.StatusCode, body, truncated)
+		upstreamErr := newWebMediaUpstreamError(response.StatusCode, body, truncated)
+		upstreamErr.retryAfter = response.Header.Get("Retry-After")
+		return provider.VideoResult{}, "", upstreamErr
 	}
 	var result provider.VideoResult
 	var postID string

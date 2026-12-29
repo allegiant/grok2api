@@ -198,6 +198,8 @@ type View struct {
 	Quota              QuotaView
 	QuotaWindows       []accountdomain.QuotaWindow
 	DashboardQuota     *accountdomain.DashboardQuota
+	LinkedConsoleQuota *accountdomain.QuotaWindow // Web display only. Never part of QuotaWindows.
+	WebProducts        []accountdomain.WebQuotaObservation
 	BuildBotFlagged    bool
 	BuildBotFlagSource int
 	// EnabledChanged is request-scoped update metadata. It is not persisted or
@@ -654,6 +656,14 @@ func (s *Service) List(ctx context.Context, page, pageSize int, search string, f
 	if err != nil {
 		return nil, 0, err
 	}
+	linked, err := s.linkedConsoleQuotas(ctx, values)
+	if err != nil {
+		return nil, 0, err
+	}
+	products, err := s.webProductObservations(ctx, values)
+	if err != nil {
+		return nil, 0, err
+	}
 	now := s.now()
 	views := make([]View, 0, len(values))
 	for _, value := range values {
@@ -669,6 +679,8 @@ func (s *Service) List(ctx context.Context, page, pageSize int, search string, f
 		view.Quota = newQuotaView(view.Billing, observedTokens[value.ID], recovery, value.ObservedModel, value.BuildSuperEntitled && value.Provider == accountdomain.ProviderBuild)
 		view.QuotaWindows = quotaWindows[value.ID]
 		view.DashboardQuota = currentDashboardQuota(value, dashboardQuotas, now)
+		view.LinkedConsoleQuota = linked[value.ID]
+		view.WebProducts = products[value.ID]
 		views = append(views, view)
 	}
 	return views, total, nil
@@ -1126,6 +1138,16 @@ func (s *Service) Get(ctx context.Context, id uint64) (View, error) {
 		return View{}, err
 	}
 	view.DashboardQuota = currentDashboardQuota(value, dashboardQuotas, s.now())
+	linked, err := s.linkedConsoleQuotas(ctx, []accountdomain.Credential{value})
+	if err != nil {
+		return View{}, err
+	}
+	view.LinkedConsoleQuota = linked[id]
+	products, err := s.webProductObservations(ctx, []accountdomain.Credential{value})
+	if err != nil {
+		return View{}, err
+	}
+	view.WebProducts = products[id]
 	return view, nil
 }
 
@@ -3544,7 +3566,11 @@ func (s *Service) wakeQuotaRefreshRecovery() {
 // RunQuotaRefresh uses a fixed worker set to avoid unbounded goroutine creation.
 func (s *Service) RunQuotaRefresh(ctx context.Context) {
 	var workers sync.WaitGroup
-	workers.Add(managedTaskWorkerCeiling + 2)
+	workers.Add(managedTaskWorkerCeiling + 3)
+	go func() {
+		defer workers.Done()
+		s.runWebDashboardCatchup(ctx)
+	}()
 	go func() {
 		defer workers.Done()
 		s.runBuildQuotaCatchup(ctx)
@@ -3722,6 +3748,9 @@ func (s *Service) runQuotaRefresh(parent context.Context, request quotaRefreshRe
 			retryAfter := provider.ErrorRetryAfter(refreshErr)
 			if errors.Is(refreshErr, egressdomain.ErrClearanceBusy) {
 				retryAfter = quotaRefreshBackoffMax
+			} else if errors.Is(refreshErr, provider.ErrWebQuotaMetadataMissing) {
+				// The Web adapter reports the shared failure once per cache window.
+				s.logger.Debug("web_quota_metadata_missing", "mode", refreshMode, "retry_after", retryAfter)
 			} else if errors.Is(refreshErr, provider.ErrEgressBlocked) {
 				// The adapter already logged the egress block once; every
 				// account behind it waits for the shared cool-down.

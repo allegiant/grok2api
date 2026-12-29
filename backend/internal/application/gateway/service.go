@@ -1266,11 +1266,15 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				if missedResponseID != "" {
 					s.noteContinuation(continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}, missedResponseID, shortFollowupStop)
 				}
+				// Only adjust a later client retry. Never replay a delivered stream.
+				partialToolIdle := errorCode == "upstream_stream_idle_timeout" && observeSummaries &&
+					credential.Provider == accountdomain.ProviderConsole && qualityInput.afterToolResult &&
+					qualityInput.declaresFunction && usage.OutputObserved && monitor.interruptedTextOnly()
+				if (reviewStall || partialToolIdle) && ownership == nil && !qualityInput.store {
+					s.continuationCheck.rememberStall(selection, input.Body, credential.ID)
+				}
 				if reviewStall {
 					s.pool.flagReasoningStall(credential.ID, time.Now())
-					if ownership == nil && !qualityInput.store {
-						s.continuationCheck.rememberStall(selection, input.Body, credential.ID)
-					}
 					s.noteContinuation(continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}, eventID, reasoningStall)
 				}
 				if monitor != nil {
@@ -1314,8 +1318,12 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				record.NumServerSideToolsUsed = usage.NumServerSideToolsUsed
 				record.ContextInputTokens = usage.ContextInputTokens
 				record.ContextOutputTokens = usage.ContextOutputTokens
-				if successful && input.Streaming {
+				partialStream := input.Streaming && response.StatusCode == http.StatusOK && usage.OutputObserved &&
+					(errorCode == "upstream_stream_idle_timeout" || errorCode == neterrorpkg.ReasoningStallCode)
+				if input.Streaming && (successful || partialStream) {
 					record.FirstTokenMS = firstToken.milliseconds()
+				}
+				if successful && input.Streaming {
 					buffered := observation.signals.Terminal && observation.signals.ToolCall && observation.signals.VisibleTokens == 0
 					record.BufferedToolCall = &buffered
 				}
@@ -1369,7 +1377,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 						var updated bool
 						err := budget.run("quota_decrement", finalizationQuotaBudget, func(stageCtx context.Context) error {
 							var decrementErr error
-							updated, decrementErr = s.accounts.DecrementQuota(stageCtx, accountID, lease.QuotaMode, units)
+							updated, decrementErr = s.accounts.RecordQuotaConsumption(stageCtx, credential, lease.QuotaMode, units)
 							return decrementErr
 						})
 						if err != nil {
@@ -1389,7 +1397,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 						return s.accounts.ObserveResponseModel(stageCtx, accountID, usage.ResponseModel)
 					})
 				}
-				if successful && lease.QuotaMode != "" {
+				// A partial Console response may have consumed credit without
+				// terminal usage. Reconcile asynchronously, never invent a debit.
+				refreshPartial := partialStream && credential.Provider == accountdomain.ProviderConsole && operation == audit.OperationResponses
+				if (successful || refreshPartial) && lease.QuotaMode != "" {
 					if quotaKind, _ := s.providers.QuotaKind(credential.Provider); quotaKind == provider.QuotaRemoteWindow {
 						s.accounts.QueueQuotaRefresh(accountID, lease.QuotaMode)
 					}
@@ -1490,7 +1501,7 @@ attemptLoop:
 				if (qualityInput.afterToolResult || rankNew) && !qualityInput.hosted && route.UpstreamModel == thinkingRecoveryModel {
 					selectionCtx = s.pool.rankToolHistory(ctx, qualityInput.longToolHistory)
 				}
-				selectionCtx = selection.toolPlanContext(selectionCtx, qualityInput.longToolHistory)
+				selectionCtx = selection.toolPlanContext(selectionCtx, qualityInput.preferToolBudget)
 				lease, err = selection.Acquire(selectionCtx, excluded, !quotaProbeAttempted)
 			}
 		}
@@ -1785,8 +1796,8 @@ attemptLoop:
 				goto handleResponse
 			}
 			failureHandled := false
-			if lease.QuotaMode != "" && (response.StatusCode == http.StatusTooManyRequests || credential.Provider == accountdomain.ProviderConsole && response.StatusCode == http.StatusPaymentRequired) {
-				state, reconcileErr := s.accounts.ReconcileRateLimit(ctx, credential.ID, lease.QuotaMode, retryAfter)
+			if lease.QuotaMode != "" && (response.StatusCode == http.StatusTooManyRequests || (credential.Provider == accountdomain.ProviderConsole || credential.TracksWebProduct(lease.QuotaMode)) && response.StatusCode == http.StatusPaymentRequired) {
+				state, reconcileErr := s.accounts.ReconcileProductLimit(ctx, credential, lease.QuotaMode, retryAfter)
 				s.applyRateLimitReconciliation(ctx, credential, response.StatusCode, retryAfter, state, reconcileErr)
 				failureHandled = true
 			} else if used, limit, exhausted := parseFreeQuotaExhaustion(body); exhausted {
@@ -1852,6 +1863,13 @@ attemptLoop:
 				transientRetry++
 			}
 			continue
+		}
+		// A Web server can explicitly forbid replay via X-Should-Retry. Keep
+		// the response intact and still honor the product's Retry-After.
+		if credential.TracksWebProduct(lease.QuotaMode) && (response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusPaymentRequired) {
+			delay := parseRetryAfter(response.Header.Get("Retry-After"), time.Now().UTC())
+			state, reconcileErr := s.accounts.ReconcileProductLimit(ctx, credential, lease.QuotaMode, delay)
+			s.applyRateLimitReconciliation(ctx, credential, response.StatusCode, delay, state, reconcileErr)
 		}
 		var heldObservation qualityObservation
 		if response.StatusCode >= 200 && response.StatusCode < 300 {

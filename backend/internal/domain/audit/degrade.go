@@ -89,7 +89,7 @@ func MeasureOutputSpeed(outputTokens, reasoningTokens, firstTokenMS, durationMS 
 // For older short Build responses, a single millisecond without reasoning
 // cannot distinguish a buffered flush from clock rounding.
 func (r Record) HasOutputSpeedSample() bool {
-	if r.FirstTokenMS == nil || r.OutputTokens <= 0 || r.DurationMS <= *r.FirstTokenMS {
+	if r.ErrorCode != "" || r.FirstTokenMS == nil || r.OutputTokens <= 0 || r.DurationMS <= *r.FirstTokenMS {
 		return false
 	}
 	if r.BufferedToolCall != nil {

@@ -569,7 +569,7 @@ func nonNegative(value int64) int64 {
 }
 
 func normalizedFirstToken(value audit.Record) *int64 {
-	if value.FirstTokenMS == nil || !value.Streaming || value.StatusCode < 200 || value.StatusCode >= 300 || value.ErrorCode != "" {
+	if value.FirstTokenMS == nil || !value.Streaming || value.StatusCode < 200 || value.StatusCode >= 300 {
 		return nil
 	}
 	normalized := nonNegative(*value.FirstTokenMS)
@@ -973,7 +973,7 @@ func (r *AuditRepository) SummarizeDegrade(ctx context.Context, input repository
 // Mirrors audit.Record.HasOutputSpeedSample. Only legacy rows need the
 // one-millisecond fallback. Keep independent upstream probes unchanged.
 func auditSpeedSampleSQL(prefix string) string {
-	return fmt.Sprintf(`%[1]sfirst_token_ms IS NOT NULL AND %[1]soutput_tokens > 0 AND %[1]sduration_ms > %[1]sfirst_token_ms
+	return fmt.Sprintf(`%[1]sfirst_token_ms IS NOT NULL AND COALESCE(%[1]serror_code, '') = '' AND %[1]soutput_tokens > 0 AND %[1]sduration_ms > %[1]sfirst_token_ms
 		AND NOT COALESCE(%[1]sbuffered_tool_call, (%[1]sprovider = 'grok_build' AND %[1]soperation = 'responses'
 		AND %[1]sreasoning_tokens = 0 AND %[1]soutput_tokens < %[2]d AND %[1]sduration_ms - %[1]sfirst_token_ms = 1))`, prefix, audit.DefaultDegradeMinOutput)
 }

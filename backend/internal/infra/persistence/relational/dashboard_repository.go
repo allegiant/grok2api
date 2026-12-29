@@ -29,8 +29,8 @@ var dashboardUsageAggregateSelect = `
 	` + auditCountedUsageSum("reasoning_tokens") + ` AS reasoning_tokens,
 	` + auditCountedUsageSum("total_tokens") + ` AS tokens,
 	COALESCE(SUM(CASE WHEN cost_in_usd_ticks > 0 THEN cost_in_usd_ticks ELSE estimated_cost_in_usd_ticks END), 0) AS billed_cost_usd_ticks,
-	COUNT(first_token_ms) AS first_token_samples,
-	COALESCE(SUM(first_token_ms), 0) AS first_token_total_ms,
+	COUNT(CASE WHEN ` + auditSuccessPredicate + ` THEN first_token_ms END) AS first_token_samples,
+	COALESCE(SUM(CASE WHEN ` + auditSuccessPredicate + ` THEN first_token_ms END), 0) AS first_token_total_ms,
 	COALESCE(SUM(CASE WHEN ` + dashboardSpeedSample + ` THEN 1 ELSE 0 END), 0) AS throughput_samples,
 	COALESCE(SUM(CASE WHEN ` + dashboardSpeedSample + ` THEN ` + dashboardSpeedTokens + ` ELSE 0 END), 0) AS throughput_tokens,
 	COALESCE(SUM(CASE WHEN ` + dashboardSpeedSample + ` THEN ` + dashboardSpeedWindow + ` ELSE 0 END), 0) AS generation_total_ms`

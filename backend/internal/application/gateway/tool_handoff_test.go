@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
+	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/infra/persistence/relational"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/repository"
@@ -59,6 +60,62 @@ type budgetConsoleAdapter struct{ inspectionConsoleAdapter }
 
 func (budgetConsoleAdapter) QuotaMode(string) string            { return "console" }
 func (budgetConsoleAdapter) TierOrder(string) []account.WebTier { return nil }
+
+type meteredConsoleAdapter struct{ budgetConsoleAdapter }
+
+func (a meteredConsoleAdapter) Definition() provider.Definition {
+	d := a.budgetConsoleAdapter.Definition()
+	d.Quota = provider.QuotaRemoteWindow
+	return d
+}
+
+func TestConsoleShortToolTurnWithInterruptedOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, body string
+		output           bool
+	}{
+		{"text before idle", "upstream_stream_idle_timeout", toolHandoffBody(3), true},
+		{"summary before deadline", "upstream_reasoning_stall", toolFollowupBody(3), true},
+		{"no output", "upstream_stream_idle_timeout", toolHandoffBody(0), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f, ids := newStallRetryFixture(t)
+			s := f.service
+			s.providers = provider.NewRegistry(f.adapter, meteredConsoleAdapter{budgetConsoleAdapter{inspectionConsoleAdapter{f.adapter}}})
+			now := time.Now().UTC()
+			for i, cents := range []int{4, 8, 98} {
+				id := ids[i]
+				if err := f.accounts.SaveQuotaWindows(ctx, id, "", now, []account.QuotaWindow{{
+					AccountID: id, Mode: "console", Remaining: cents, Total: 100, Source: account.QuotaSourceUpstream, SyncedAt: &now,
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				f.adapter.responses[id] = []scriptedBuildResponse{{status: 200, body: "data: {}\n\n"}}
+			}
+			r, err := s.CreateResponse(ctx, Input{ClientKey: f.key, PublicModel: "Console/grok-4.7", RequestID: "short-tool", PromptCacheSeed: "session", Streaming: true, Body: []byte(tc.body)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Body.Close()
+			_, _ = io.ReadAll(r.Body)
+			if tc.output {
+				r.MarkFirstToken()
+			}
+			r.Finalize(Usage{OutputObserved: tc.output}, "", tc.code)
+			if calls := f.adapter.Attempts(); len(calls) != 1 || calls[0] != ids[2] {
+				t.Errorf("expected one call on funded account %d, got %v", ids[2], calls)
+			}
+			rows, _, err := f.audits.List(ctx, 0, 10)
+			if err != nil || len(rows) != 1 || rows[0].ErrorCode != tc.code || (rows[0].FirstTokenMS != nil) != tc.output || rows[0].UsageSource != audit.UsageSourceNone || rows[0].HasOutputSpeedSample() {
+				t.Errorf("interrupted output audit: %+v, %v", rows, err)
+			}
+			if got := s.accounts.QuotaRefreshStats(); (got.Queued == 1) != tc.output {
+				t.Errorf("unexpected quota queue: %+v", got)
+			}
+		})
+	}
+}
 
 func TestToolHandoffReviewScope(t *testing.T) {
 	body := toolHandoffBody(565)

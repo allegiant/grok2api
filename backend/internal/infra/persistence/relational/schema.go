@@ -34,6 +34,7 @@ var schemaModels = []any{
 	&webConsoleAccountLinkModel{},
 	&webAccountProfileModel{},
 	&quotaWindowModel{},
+	&webQuotaObservationModel{},
 	&billingModel{},
 	&dashboardQuotaModel{},
 	&quotaRecoveryModel{},

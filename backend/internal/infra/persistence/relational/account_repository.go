@@ -50,13 +50,25 @@ const (
 	accountPaidBillingSignals   = `(` + accountPaidPlanSignal + ` OR billing.monthly_limit > 0 OR billing.on_demand_cap > 0 OR billing.on_demand_used > 0 OR billing.prepaid_balance > 0)`
 	accountPaidBillingPredicate = `EXISTS (SELECT 1 FROM account_billing_snapshots billing WHERE billing.account_id = provider_accounts.id AND ` + accountPaidBillingSignals + `)`
 	// 仅 grok_build 的管理员确认 Super entitlement；与 domain.IsBuildSuper 对齐。
-	accountBuildSuperEntitledPredicate        = `(provider_accounts.provider = 'grok_build' AND provider_accounts.build_super_entitled = TRUE)`
-	accountBuildSuperPredicate                = `(` + accountPaidBillingPredicate + ` OR ` + accountBuildSuperEntitledPredicate + `)`
-	accountInferredFreeBillingSignal          = `(TRIM(billing.plan_code) = '' AND TRIM(billing.plan_name) = '' AND billing.synced_at IS NOT NULL AND billing.monthly_limit = 0 AND billing.used = 0 AND billing.on_demand_cap = 0 AND billing.on_demand_used = 0 AND billing.prepaid_balance = 0 AND billing.credit_usage_reported = TRUE AND billing.credit_usage_percent = 0)`
-	accountFreeBillingSignal                  = `(` + accountFreePlanSignal + ` OR ` + accountInferredFreeBillingSignal + `)`
-	accountFreeSignalPredicate                = `(provider_accounts.provider = 'grok_build' AND (LOWER(TRIM(provider_accounts.observed_model)) LIKE '%-build-free' OR EXISTS (SELECT 1 FROM account_billing_snapshots billing WHERE billing.account_id = provider_accounts.id AND ` + accountFreeBillingSignal + `)))`
-	accountRecoveryPredicate                  = `EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status IN ('exhausted', 'probing'))`
-	providerQuotaExhaustedPredicate           = `((provider_accounts.provider = 'grok_web' AND ((EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id AND quota.mode = 'weekly') AND NOT EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id AND quota.mode = 'weekly' AND quota.remaining > 0)) OR (NOT EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id AND quota.mode = 'weekly') AND EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id) AND NOT EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id AND quota.remaining > 0)))) OR (provider_accounts.provider = 'grok_console' AND EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id AND quota.mode = 'console') AND NOT EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id AND quota.mode = 'console' AND quota.remaining > 0)))`
+	accountBuildSuperEntitledPredicate = `(provider_accounts.provider = 'grok_build' AND provider_accounts.build_super_entitled = TRUE)`
+	accountBuildSuperPredicate         = `(` + accountPaidBillingPredicate + ` OR ` + accountBuildSuperEntitledPredicate + `)`
+	accountInferredFreeBillingSignal   = `(TRIM(billing.plan_code) = '' AND TRIM(billing.plan_name) = '' AND billing.synced_at IS NOT NULL AND billing.monthly_limit = 0 AND billing.used = 0 AND billing.on_demand_cap = 0 AND billing.on_demand_used = 0 AND billing.prepaid_balance = 0 AND billing.credit_usage_reported = TRUE AND billing.credit_usage_percent = 0)`
+	accountFreeBillingSignal           = `(` + accountFreePlanSignal + ` OR ` + accountInferredFreeBillingSignal + `)`
+	accountFreeSignalPredicate         = `(provider_accounts.provider = 'grok_build' AND (LOWER(TRIM(provider_accounts.observed_model)) LIKE '%-build-free' OR EXISTS (SELECT 1 FROM account_billing_snapshots billing WHERE billing.account_id = provider_accounts.id AND ` + accountFreeBillingSignal + `)))`
+	accountRecoveryPredicate           = `EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status IN ('exhausted', 'probing'))`
+	// An unknown Basic product can still be tried. Keep filters and summary
+	// aligned with webAvailability even when only one counter is present.
+	webPaidPredicate = `EXISTS (SELECT 1 FROM web_account_profiles p WHERE p.account_id = provider_accounts.id AND p.tier IN ('super','heavy'))`
+	webCurrentQuota  = ` FROM account_quota_windows q WHERE q.account_id = provider_accounts.id AND (q.reset_at IS NULL OR q.reset_at > CURRENT_TIMESTAMP)`
+	webPaidExhausted = `(EXISTS (SELECT 1` + webCurrentQuota + ` AND q.mode = 'weekly' AND q.remaining = 0) OR
+		(NOT EXISTS (SELECT 1` + webCurrentQuota + ` AND q.mode = 'weekly') AND EXISTS (SELECT 1` + webCurrentQuota + `) AND NOT EXISTS (SELECT 1` + webCurrentQuota + ` AND q.remaining > 0)))`
+	webBasicExhausted = `(SELECT COUNT(DISTINCT mode) FROM (
+		SELECT q.mode FROM account_quota_windows q WHERE q.account_id = provider_accounts.id AND q.remaining = 0 AND (q.reset_at IS NULL OR q.reset_at > CURRENT_TIMESTAMP)
+		UNION ALL SELECT o.mode FROM web_quota_observations o WHERE o.account_id = provider_accounts.id AND o.retry_at > CURRENT_TIMESTAMP
+	) AS held WHERE held.mode IN ('fast','image_pro','video_720p')) = 3`
+	providerQuotaExhaustedPredicate = `((provider_accounts.provider = 'grok_web' AND
+		(CASE WHEN ` + webPaidPredicate + ` THEN ` + webPaidExhausted + ` ELSE ` + webBasicExhausted + ` END))
+		OR (provider_accounts.provider = 'grok_console' AND EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id AND quota.mode = 'console' AND quota.remaining = 0)))`
 	accountTypeSortExpression                 = `CASE WHEN provider_accounts.provider = 'grok_web' THEN COALESCE((SELECT profile.tier FROM web_account_profiles profile WHERE profile.account_id = provider_accounts.id), 'auto') WHEN ` + accountBuildSuperPredicate + ` THEN 'paid' WHEN ` + accountFreeSignalPredicate + ` THEN 'free' ELSE 'unknown' END`
 	accountStatusSortExpression               = `CASE WHEN provider_accounts.enabled = FALSE THEN 4 WHEN provider_accounts.auth_status = 'reauthRequired' THEN 5 WHEN EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'probing') THEN 3 WHEN EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'exhausted') OR ` + providerQuotaExhaustedPredicate + ` THEN 2 WHEN provider_accounts.cooldown_until > CURRENT_TIMESTAMP THEN 1 ELSE 0 END`
 	accountUnclassifiedRefreshReauthPredicate = `NOT EXISTS (SELECT 1 FROM account_credentials credential WHERE credential.account_id = provider_accounts.id AND credential.refresh_permanent = FALSE AND credential.refresh_unclassified_auth_failures > 0)`
@@ -758,7 +770,12 @@ func (r *AccountRepository) getRoutingQuotaWindows(ctx context.Context, provider
 	for _, credential := range credentials {
 		webTiers[credential.ID] = credential.WebTier
 	}
+	now := time.Now().UTC()
 	for _, row := range rows {
+		if provider == account.ProviderWeb && (row.ResetAt != nil && !row.ResetAt.After(now) ||
+			row.Mode == "weekly" && !webTiers[row.AccountID].UsesWebWeeklyPool()) {
+			continue
+		}
 		if webImagineMode {
 			tier := webTiers[row.AccountID]
 			productMode := quotaMode
@@ -779,6 +796,11 @@ func (r *AccountRepository) getRoutingQuotaWindows(ctx context.Context, provider
 		}
 		if _, exists := result[row.AccountID]; !exists {
 			result[row.AccountID] = toRoutingQuotaWindowDomain(row)
+		}
+	}
+	if provider == account.ProviderWeb && quotaMode != "" {
+		if err := r.applyWebProductLimits(ctx, quotaMode, credentials, result, now); err != nil {
+			return nil, err
 		}
 	}
 	return result, nil
@@ -3008,8 +3030,12 @@ func (r *AccountRepository) DecrementQuotaWindowBy(ctx context.Context, accountI
 	if amount <= 0 {
 		amount = 1
 	}
-	result := r.db.db.WithContext(ctx).Model(&quotaWindowModel{}).
-		Where("account_id = ? AND mode = ? AND remaining > 0", accountID, mode).
+	query := r.db.db.WithContext(ctx).Model(&quotaWindowModel{}).
+		Where("account_id = ? AND mode = ? AND remaining > 0", accountID, mode)
+	if mode == "fast" || account.IsWebImagineQuotaMode(mode) {
+		query = query.Where("reset_at IS NULL OR reset_at > ?", now)
+	}
+	result := query.
 		Updates(map[string]any{
 			"remaining":  gorm.Expr("CASE WHEN remaining <= ? THEN 0 ELSE remaining - ? END", amount, amount),
 			"updated_at": now,

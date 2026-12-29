@@ -96,7 +96,8 @@ func (a *Adapter) SyncQuotaGroup(ctx context.Context, credential account.Credent
 	if err != nil {
 		return provider.QuotaGroupSnapshot{}, err
 	}
-	if blocked := a.cachedStatsigBlock(); blocked != nil {
+	endpoint := cfg.BaseURL + "/rest/media/imagine/quota_info"
+	if blocked := a.cachedStatsigBlock(cfg, endpoint); blocked != nil {
 		return provider.QuotaGroupSnapshot{}, blocked
 	}
 	lease, err := a.egress.AcquireCredential(ctx, domainegress.ScopeWeb, credential)
@@ -104,7 +105,6 @@ func (a *Adapter) SyncQuotaGroup(ctx context.Context, credential account.Credent
 		return provider.QuotaGroupSnapshot{}, err
 	}
 	defer lease.Release()
-	endpoint := cfg.BaseURL + "/rest/media/imagine/quota_info"
 	requestCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.QuotaTimeoutSeconds)*time.Second)
 	defer cancel()
 	var response *http.Response
@@ -337,7 +337,8 @@ func (a *Adapter) SyncQuotaMode(ctx context.Context, credential account.Credenti
 	if err != nil {
 		return account.QuotaWindow{}, err
 	}
-	if blocked := a.cachedStatsigBlock(); blocked != nil {
+	endpoint := cfg.BaseURL + "/rest/rate-limits"
+	if blocked := a.cachedStatsigBlock(cfg, endpoint); blocked != nil {
 		return account.QuotaWindow{}, blocked
 	}
 	lease, err := a.egress.AcquireCredential(ctx, domainegress.ScopeWeb, credential)
@@ -348,7 +349,6 @@ func (a *Adapter) SyncQuotaMode(ctx context.Context, credential account.Credenti
 	payload, _ := json.Marshal(map[string]string{"modelName": mode})
 	requestCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.QuotaTimeoutSeconds)*time.Second)
 	defer cancel()
-	endpoint := cfg.BaseURL + "/rest/rate-limits"
 	var response *http.Response
 	var body []byte
 	for attempt := 0; attempt < 2; attempt++ {
