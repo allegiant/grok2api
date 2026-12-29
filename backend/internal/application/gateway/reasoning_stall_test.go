@@ -90,8 +90,8 @@ func TestReasoningStallRankRecovery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &poolInspector{status: PoolInspectionStatus{Enabled: true, Mode: "cooldown"}}
-			p.flagReasoningStall(1, now)
-			p.flagReasoningStall(2, now)
+			p.flagStalledTurn(1, now)
+			p.flagStalledTurn(2, now)
 			st := PoolInspectionStatus{Fresh: 1}
 			ranks := inspectionRanks{1: inspectionFresh, 2: -1}
 			p.applyStalls(now.Add(tc.age), []account.PoolInspection{{AccountID: 1, LastPass: now.Add(tc.pass)}}, ranks, &st)

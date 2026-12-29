@@ -97,9 +97,9 @@ func (s *Service) UpdatePoolInspection(cfg settings.PoolInspectionConfig) {
 	}
 }
 
-// Remove only the routing bonus. A stalled summary stream by itself must
-// never count as a wrong answer or prevent the same-account verification.
-func (p *poolInspector) flagReasoningStall(id uint64, now time.Time) {
+// Remove only the routing bonus. A summary stall or an unverified edit
+// claim must not count as a wrong answer or block same-account verification.
+func (p *poolInspector) flagStalledTurn(id uint64, now time.Time) {
 	if p == nil {
 		return
 	}

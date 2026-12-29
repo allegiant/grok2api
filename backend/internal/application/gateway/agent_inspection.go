@@ -12,6 +12,7 @@ import (
 // replayable attempt of an action request may hold a short prefix.
 type agentInspection struct {
 	ctx          context.Context
+	startedAt    time.Time
 	stream, peek bool
 	sample       continuationSample
 	monitor      *qualityTail
@@ -47,6 +48,7 @@ func (a *agentInspection) wrap(body io.ReadCloser) io.ReadCloser {
 }
 
 const agentPrefixLimit = 96 << 10
+const agentRetryWindow = 30 * time.Second
 
 // Report only what the gateway observed. A completed call does not prove
 // correct arguments or execution by the client. Never log the arguments.
@@ -84,14 +86,28 @@ func agentRetryOutcome(t *qualityTail, delivered bool) string {
 func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.ReadCloser {
 	pump := newQualityReadPump(body)
 	var buf bytes.Buffer
-	timer := time.NewTimer(12 * time.Second)
-	defer timer.Stop()
+	start := a.startedAt
+	if start.IsZero() {
+		start = time.Now()
+	}
+	deadline := start.Add(agentRetryWindow)
+	initial := 12 * time.Second
 	limit, wait := agentPrefixLimit, 800*time.Millisecond
 	if st.continuation.agentTools.editFeedback {
 		// Long CLI sessions may echo the tool catalog in the SSE prefix.
-		// Keep the larger cap local to corrections after an edit.
+		// First text can also arrive late. Keep the original request
+		// deadline and the short wait once visible text starts.
 		limit, wait = 384<<10, 2*time.Second
+		initial = agentRetryWindow
 	}
+	if a.peek {
+		initial = min(initial, time.Until(deadline))
+		if initial <= 0 {
+			return newPrefixReplay(&buf, pump)
+		}
+	}
+	timer := time.NewTimer(initial)
+	defer timer.Stop()
 	shortWait := false
 	for buf.Len() < limit {
 		select {
@@ -150,6 +166,9 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 			}
 			if !shortWait && (st.hasVisibleText || reasoned) {
 				shortWait = true
+				if a.peek {
+					wait = min(wait, time.Until(deadline))
+				}
 				timer.Reset(wait)
 			}
 		}

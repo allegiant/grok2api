@@ -138,11 +138,18 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 	case st.continuation.requiredOnly:
 		return
 	case (st.continuation.shortFollowup && st.continuation.eligible || st.continuation.missedAction) &&
-		st.continuation.textRunes > 0 && st.continuation.textRunes < 256 &&
+		st.continuation.textRunes > 0 && (st.continuation.textRunes < 256 || st.continuation.missedAction) &&
 		(zero || st.continuation.unfulfilledCall()) && !st.nonTextOutput && !st.toolCall && !st.clientToolOutput && !st.awaitToolChoice:
 		// A short status answer can be legitimate. The background check
 		// uses independent data and never runs the user's tools.
 		signal = shortFollowupStop
+		// Only the final, delivered answer is observed here. If the edit
+		// claim is still unsupported, keep the routing bonus suspended
+		// through an inconclusive check. A clarification or an actual
+		// tool on the retry must not penalize the account.
+		if s.continuationCheck.cooldown && st.continuation.missedAction && st.continuation.agentTools.editFeedback {
+			s.pool.flagStalledTurn(c.ID, time.Now())
+		}
 	case st.continuation.streamedSummary && st.continuation.firstTurn:
 		signal = textWithSummary
 	case !st.awaitToolChoice && st.continuation.textRunes >= 256 && !st.nonTextOutput &&

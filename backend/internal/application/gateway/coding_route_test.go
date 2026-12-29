@@ -87,7 +87,7 @@ func TestCodingRankingAndReserve(t *testing.T) {
 	session.quotaConsumed = map[accountQuotaConsumptionKey]int{{accountID: 2, mode: "console"}: 24}
 	pick(coding, 1)
 	session.quotaConsumed = nil
-	p.flagReasoningStall(2, now)
+	p.flagStalledTurn(2, now)
 	pick(coding, 1)
 	p.ranks = inspectionRanks{1: inspectionFresh, 2: inspectionFresh}
 	session.provider = account.ProviderBuild

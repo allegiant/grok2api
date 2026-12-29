@@ -1121,7 +1121,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		var inspect func(io.ReadCloser) io.ReadCloser
 		agent = nil
 		if inspectAgent && !lease.QuotaProbe && continuationAccount(credential) {
-			agent = &agentInspection{ctx: ctx, stream: input.Streaming,
+			agent = &agentInspection{ctx: ctx, startedAt: startedAt, stream: input.Streaming,
 				peek:   s.continuationCheck.cooldown && qualityInput.agentAction && !agentRetried && attemptPolicy.hasNext(0),
 				sample: continuationSample{agentAction: qualityInput.agentAction, agentTools: qualityInput.agentTools, firstTurn: !qualityInput.afterToolResult, shortFollowup: reviewShortFollowup(lease)},
 			}
@@ -1283,7 +1283,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					s.continuationCheck.rememberStall(selection, input.Body, credential.ID)
 				}
 				if reviewStall {
-					s.pool.flagReasoningStall(credential.ID, time.Now())
+					s.pool.flagStalledTurn(credential.ID, time.Now())
 					s.noteContinuation(continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}, eventID, reasoningStall)
 				}
 				if monitor != nil {
@@ -1886,7 +1886,7 @@ attemptLoop:
 			// request may spend one more attempt on this exact account. No
 			// tool is forced, no assistant text or instruction is appended.
 			if agent != nil && agent.missed && !agentRetried && attemptPolicy.hasNext(attempt) &&
-				ctx.Err() == nil && time.Since(startedAt) < 30*time.Second {
+				ctx.Err() == nil && time.Since(startedAt) < agentRetryWindow {
 				if key, keyErr := security.NewOpaqueToken(18); keyErr == nil {
 					agentRetried = true
 					_ = response.Body.Close()

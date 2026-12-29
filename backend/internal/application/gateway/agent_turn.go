@@ -66,10 +66,11 @@ var (
 type agentParameter struct{ tool, name string }
 
 type agentToolSchema struct {
-	pairs        map[agentParameter]bool
-	shorthand    map[string]bool
-	namedAction  bool
-	editFeedback bool
+	pairs         map[agentParameter]bool
+	shorthand     map[string]bool
+	namedAction   bool
+	editFeedback  bool
+	briefFeedback bool
 }
 
 var agentNamedCall = regexp.MustCompile(`(?:调用|(?i:\bcall|\binvoke)\s+)\s*([a-zA-Z_][a-zA-Z_0-9.-]{0,127})(?:$|[\s,，。;；:：!?！？])`)
@@ -94,7 +95,11 @@ func (s *continuationSample) unfulfilledCall() bool {
 // single required string parameter on that exact function.
 func agentParameters(value any, action string) agentToolSchema {
 	tools, _ := value.([]any)
-	keys := agentToolSchema{pairs: make(map[agentParameter]bool, len(tools)), editFeedback: agentCorrection.MatchString(action)}
+	brief := agentBriefCorrection.MatchString(action)
+	keys := agentToolSchema{
+		pairs:        make(map[agentParameter]bool, len(tools)),
+		editFeedback: brief || agentCorrection.MatchString(action), briefFeedback: brief,
+	}
 	named := make(map[string]bool)
 	for _, call := range agentNamedCall.FindAllStringSubmatch(action, -1) {
 		if !agentReadTool(call[1]) {
@@ -178,6 +183,15 @@ func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem
 		return
 	}
 	if s.agentTools.editFeedback {
+		if s.agentTools.briefFeedback {
+			// The user gave no new instructions. Only consider a first-person
+			// edit claim outside a plain, single-row UI layout. Leave actual
+			// code fences and requests for clarification alone.
+			plain := agentLayoutRow.ReplaceAllString(text, " ")
+			plain = agentInlineLabel.ReplaceAllString(plain, " ")
+			s.missedAction = agentDirectEdit.MatchString(plain) && !agentBlocker.MatchString(plain) && !agentRecapOrQuestion.MatchString(plain)
+			return
+		}
 		// A label like `Apply` isn't a code sample. Do not match promises
 		// inside quoted labels, code blocks, blockers or questions.
 		plain := agentInlineLabel.ReplaceAllString(text, " ")
@@ -222,9 +236,13 @@ func agentUserText(item map[string]any) string {
 }
 
 var (
-	agentCorrection  = regexp.MustCompile(`^(?:还有问题|还是有问题|仍然有问题|还是不对|还是不行|还没修好|还是没解决)(?:呀|啊|呢)?[，,。！!：:\s]+\S.{2,240}$`)
-	agentDiscussion  = regexp.MustCompile(`能否|可否|可以吗|先说|先看|说说|讨论|思路|原因|分析|等一下|等等|哪[个里]|不动|别|不许|不允许|暂缓|暂停|是否|看看|算了|先这样|先停|不做|不再|不执行|暂时|之后再|稍后`)
-	agentInlineLabel = regexp.MustCompile("\x60" + `[\p{L}\p{N}_./ +:-]{1,72}` + "\x60")
+	agentCorrection      = regexp.MustCompile(`^(?:还有问题|还是有问题|仍然有问题|还是不对|还是不行|还没修好|还是没解决)(?:呀|啊|呢)?[，,。！!：:\s]+\S.{2,240}$`)
+	agentBriefCorrection = regexp.MustCompile(`^(?:好像|似乎)?(?:还是有问题|仍然有问题|还是不对|还是不行|还没修好|还是没解决)(?:呀|啊|呢|的)?[。！!]*$`)
+	agentDirectEdit      = regexp.MustCompile(`(?:^|[\n。！？；.!?])\s*我(?:已经|已|刚刚|刚|又|重新)?(?:把[^，。！？；\n]{1,38}(?:改成|改为|替换成|调整为)|(?:修改|修复|更新|调整|替换|写入)了)`)
+	agentRecapOrQuestion = regexp.MustCompile(`之前|上次|上一[轮次]|刚才|原先|当时|先前|此前|请(?:你)?(?:发|贴|说|描述|说明|补充|给)|麻烦|告诉我|能否|可否|能不能|哪[个里]|[“”「」『』]`)
+	agentLayoutRow       = regexp.MustCompile(`(?m)^[ \t]*\x60{3}text[ \t]*\r?\n[ \t]*[\p{L}\p{N}_]+(?: [\p{L}\p{N}_]+)*(?:[ \t]{2,}[\p{L}\p{N}_]+(?: [\p{L}\p{N}_]+)*)+[ \t]*\r?\n[ \t]*\x60{3}[ \t]*\r?$`)
+	agentDiscussion      = regexp.MustCompile(`能否|可否|可以吗|先说|先看|说说|讨论|思路|原因|分析|等一下|等等|哪[个里]|不动|别|不许|不允许|暂缓|暂停|是否|看看|算了|先这样|先停|不做|不再|不执行|暂时|之后再|稍后`)
+	agentInlineLabel     = regexp.MustCompile("\x60" + `[\p{L}\p{N}_./ +:-]{1,72}` + "\x60")
 )
 
 // A complaint alone does not request an edit. Only observe a direct
@@ -321,7 +339,7 @@ func requestedAgentAction(p map[string]any, items []any) string {
 					return ""
 				}
 				if agentActionRequest.MatchString(text) ||
-					i == len(items)-1 && !progress && agentCorrection.MatchString(text) &&
+					i == len(items)-1 && !progress && (agentCorrection.MatchString(text) || agentBriefCorrection.MatchString(text)) &&
 						!agentDiscussion.MatchString(text) && previousAgentEdit(items[:i]) {
 					return text
 				}

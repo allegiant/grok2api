@@ -2,13 +2,16 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
@@ -24,6 +27,61 @@ func feedbackRequest(prompt string) string {
 }
 
 const feedbackPrompt = "还有问题呀，高亮后的标签对比度太低了"
+
+const feedbackLayoutClaim = "`Close` 左边还有空白，选中色没盖住整段文字。我把底部按钮改成每个字独立浮层，并藏掉弹窗光标。\n  \n  \n" +
+	"```text\nClose   Accept and Finish   Resolve Manually\n```\n\n" +
+	"现在选中按钮是实心高亮，`Close` 左右两端不再露出原文字颜色。`h` 会回到上面的 `Accept`。\n\n请完全退出编辑器再打开验收仓库，按 `空格 gm`。"
+
+func TestAgentTurnBriefCorrection(t *testing.T) {
+	for _, prompt := range []string{"还是有问题", "好像还是有问题的。", "仍然有问题啊"} {
+		q := inspectQualityRequest([]byte(feedbackRequest(prompt)), 8)
+		if !q.agentAction || !q.agentTools.editFeedback {
+			t.Errorf("missed post-edit feedback %q", prompt)
+		}
+	}
+	req := feedbackRequest("还是有问题")
+	for _, invalid := range []string{
+		feedbackRequest("还是有问题吗？"), feedbackRequest("还是有问题，先别动"),
+		feedbackRequest("为什么还是有问题"), agentInput(audit.OperationResponses, "还是有问题"),
+		strings.ReplaceAll(req, "StrReplace", "Read"),
+		strings.Replace(req, "File updated successfully.", "Permission denied", 1),
+		strings.Replace(req, `],"tools"`, `,{"role":"user","content":"还是有问题"}],"tools"`, 1),
+		strings.Replace(req, `"store":false`, `"store":true`, 1),
+	} {
+		if inspectQualityRequest([]byte(invalid), 8).agentAction {
+			t.Fatalf("unsafe brief correction: %s", invalid)
+		}
+	}
+}
+
+func TestAgentTurnFeedbackDelayedStart(t *testing.T) {
+	for _, tc := range []struct {
+		delay time.Duration
+		retry bool
+	}{{18 * time.Second, true}, {25 * time.Second, false}} {
+		synctest.Test(t, func(t *testing.T) {
+			q := inspectQualityRequest([]byte(feedbackRequest(feedbackPrompt)), 8)
+			// Six seconds were already spent acquiring the account and headers.
+			a := &agentInspection{ctx: t.Context(), startedAt: time.Now().Add(-6 * time.Second), peek: true, stream: true,
+				sample: continuationSample{agentAction: true, agentTools: q.agentTools}}
+			r, w := io.Pipe()
+			wire := feedbackSSE("我把按钮改成蓝色。", 0)
+			cut := strings.Index(wire, `data: {"type":"response.output_text.delta"`)
+			go func() {
+				defer w.Close()
+				_, _ = io.WriteString(w, wire[:cut])
+				time.Sleep(tc.delay)
+				_, _ = io.WriteString(w, wire[cut:])
+			}()
+			out := a.wrap(r)
+			defer out.Close()
+			got, err := io.ReadAll(out)
+			if err != nil || string(got) != wire || a.missed != tc.retry {
+				t.Fatalf("delay=%s retry=%t err=%v", tc.delay, a.missed, err)
+			}
+		})
+	}
+}
 
 func TestAgentTurnFeedbackScope(t *testing.T) {
 	req := feedbackRequest(feedbackPrompt)
@@ -63,6 +121,13 @@ func TestAgentTurnFeedbackRetry(t *testing.T) {
 		reason, want int
 	}{
 		{"promise", layout, 0, 2},
+		{"brief layout", feedbackLayoutClaim, 0, 2},
+		{"brief recap", "上次我把按钮改成蓝色了。", 0, 1},
+		{"brief clarification", "我把按钮改成蓝色后，哪里还有问题？", 0, 1},
+		{"brief request for evidence", "我把按钮改成蓝色了。请发一张截图。", 0, 1},
+		{"brief fenced claim", "```text\n我把按钮改成蓝色   标题\n```", 0, 1},
+		{"brief real code", "我把按钮改成蓝色。\n```text\ncolor = 'blue'\n```", 0, 1},
+		{"brief reasoned", feedbackLayoutClaim, 10, 1},
 		{"after quota handoff", layout, 0, 3},
 		{"no pledge", "两个按钮的对比度很小，浅色背景上的文字不明显。", 0, 1},
 		{"permission", "我改成蓝色，需要你确认。", 0, 1},
@@ -74,6 +139,9 @@ func TestAgentTurnFeedbackRetry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			wire := feedbackSSE(tc.text, tc.reason)
 			body := []byte(req)
+			if strings.HasPrefix(tc.name, "brief ") {
+				body = []byte(feedbackRequest("还是有问题"))
+			}
 			attempts := []scriptedBuildResponse{{status: 200, body: wire}, {status: 200, body: "other"}}
 			start := 0
 			if tc.want == 3 {
@@ -136,5 +204,74 @@ func TestAgentTurnFeedbackSlowText(t *testing.T) {
 	got, err := io.ReadAll(out)
 	if err != nil || string(got) != wire || !a.missed {
 		t.Fatalf("split reply missed, err=%v", err)
+	}
+}
+
+func TestAgentTurnConsoleEditReview(t *testing.T) {
+	const edit = `{"type":"function_call","name":"StrReplace","call_id":"next","arguments":"{\"path\":\"sample.lua\",\"old_str\":\"abc\",\"new_str\":\"xyz\"}"}`
+	var history strings.Builder
+	for i := range 686 {
+		fmt.Fprintf(&history, `{"type":"function_call","name":"lookup","call_id":"r%[1]d","arguments":"{}"},{"type":"function_call_output","call_id":"r%[1]d","output":"ok"},`, i)
+	}
+	req := strings.Replace(feedbackRequest("还是有问题"), `"input":[`, `"input":[`+history.String(), 1)
+	req = strings.Replace(req, `{"role":"assistant"`, `{"type":"function_call","name":"Shell","call_id":"test","arguments":"{}"},{"type":"function_call_output","call_id":"test","output":"exit: 0"},{"role":"assistant"`, 1)
+	body := []byte(strings.Replace(req, `"tools":[`, `"tools":[{"type":"function","name":"Shell"},`, 1))
+	claim := feedbackSSE(feedbackLayoutClaim, 0)
+	for _, tc := range []struct {
+		name, second string
+		withhold     bool
+	}{
+		{"repeated claim", strings.ReplaceAll(claim, `"id":"r"`, `"id":"repeat"`), true},
+		{"actual tool", continuationSSE("tool", edit, 0), false},
+		{"clarification", feedbackSSE("请发一张截图。", 0), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, ids := newStallRetryFixture(t)
+			s, id := f.service, ids[0]
+			s.UpdateMaxAttempts(5)
+			p := s.pool
+			ranks := inspectionRanks{id: inspectionFresh, ids[1]: inspectionValid}
+			p.ranks = ranks
+			p.historyRanks = inspectionRanks{id: inspectionRepeated}
+			f.adapter.responses[id] = []scriptedBuildResponse{
+				{status: 200, body: claim}, {status: 200, body: tc.second}, {err: context.DeadlineExceeded},
+			}
+			r, err := s.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: "Console/grok-4.7", RequestID: "editor", Streaming: true, Body: body})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(r.Body)
+			r.Finalize(Usage{Reported: true, InputTokens: 238287, OutputTokens: 99}, "answer", "")
+			r.Body.Close()
+			if calls := f.adapter.Attempts(); len(calls) != 2 || calls[0] != id || calls[1] != id || err != nil || string(got) != tc.second {
+				t.Fatalf("attempts=%v err=%v expected second response", calls, err)
+			}
+			for _, sent := range f.adapter.requestBodies {
+				if !bytes.Equal(body, sent) {
+					t.Fatal("original request changed")
+				}
+			}
+			if len(s.continuationCheck.queue) != 1 {
+				t.Fatal("expected one independent review")
+			}
+			job := <-s.continuationCheck.queue
+			s.runContinuationJob(t.Context(), job)
+			if len(f.adapter.Attempts()) != 3 || job.target.id != id || job.signal != shortFollowupStop {
+				t.Fatal("missing independent check")
+			}
+			if ranks[id] != inspectionFresh || p.ranks[ids[1]] != inspectionValid || (p.ranks[id] == 0) != tc.withhold || (p.historyRanks[id] == 0) != tc.withhold {
+				t.Fatalf("unexpected ranks: %v history=%v", p.ranks, p.historyRanks)
+			}
+			next := inspectionRanks{id: inspectionFresh}
+			p.applyStalls(time.Now().Add(time.Minute), []account.PoolInspection{{AccountID: id, LastPass: time.Now().Add(-time.Hour)}}, next, &PoolInspectionStatus{Fresh: 1})
+			if (next[id] == 0) != tc.withhold {
+				t.Fatal("inconclusive review changed rank on next scan")
+			}
+			lease, err := s.selector.AcquirePinned(t.Context(), account.ProviderConsole, id, 0, thinkingRecoveryModel, "", true)
+			if err != nil {
+				t.Fatalf("no model cooldown expected: %v", err)
+			}
+			lease.Release()
+		})
 	}
 }

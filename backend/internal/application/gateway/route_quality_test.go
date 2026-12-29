@@ -212,7 +212,7 @@ func TestToolHistoryUsesOnlyFreshVerifiedRanks(t *testing.T) {
 	if h[1] != inspectionRepeated || h[2] != inspectionValid || h[3] != inspectionFresh || h[4] != 0 || h[5] != -1 || ranks[1] != inspectionFresh {
 		t.Fatalf("history=%v normal=%v", h, ranks)
 	}
-	p.flagReasoningStall(1, time.Now())
+	p.flagStalledTurn(1, time.Now())
 	if p.ranks[1] != 0 || p.historyRanks[1] != 0 || h[1] != inspectionRepeated || ranks[1] != inspectionFresh {
 		t.Fatal("stall should revoke both bonuses without mutating published rankings")
 	}
