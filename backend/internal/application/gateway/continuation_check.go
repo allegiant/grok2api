@@ -363,18 +363,20 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 		defer resp.Body.Close()
 	}
 	if monitorLimits {
-		if until := inspectionRetryTime(resp); !until.IsZero() {
+		if until, limit := inspectionLimit(resp); !until.IsZero() {
 			s.pauseInspectionOnRecoveryLimit(ctx, until)
-			return probeRecoveryLimited, Usage{}, false
+			return limit, Usage{}, false
 		}
 	}
 	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode != http.StatusOK || resp.RecoveredPrimaryFailure != nil || len(resp.RecoveredAttempts) > 0 {
 		return fail, Usage{}, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, qualityProbeMaxStreamBytes+1))
-	if monitorLimits && inspectionStreamLimited(raw) {
-		s.pauseInspectionOnRecoveryLimit(ctx, time.Now().UTC().Add(continuationWindow))
-		return probeRecoveryLimited, Usage{}, false
+	if monitorLimits {
+		if limit := inspectionStreamLimit(raw); limit != "" {
+			s.pauseInspectionOnRecoveryLimit(ctx, time.Now().UTC().Add(continuationWindow))
+			return limit, Usage{}, false
+		}
 	}
 	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
 		return fail, Usage{}, false

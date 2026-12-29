@@ -2951,8 +2951,46 @@ func (r *AccountRepository) saveQuotaWindows(ctx context.Context, accountID uint
 				return err
 			}
 		}
+		if replace {
+			return reconcileConsoleWeeklyRecovery(tx, accountID, syncedAt, values)
+		}
 		return nil
 	})
+}
+
+// Console mirrors one upstream weekly balance across all three modes. An
+// overdue free-account hold from a previous week can otherwise survive every
+// refresh until a client happens to be selected for a quota probe.
+func reconcileConsoleWeeklyRecovery(tx *gorm.DB, id uint64, syncedAt time.Time, windows []account.QuotaWindow) error {
+	const week = 7 * 24 * time.Hour
+	if len(windows) != 3 {
+		return nil
+	}
+	first := windows[0]
+	if first.ResetAt == nil || !first.ResetAt.After(syncedAt) || !first.ResetAt.After(time.Now()) ||
+		first.Remaining <= 0 || first.Remaining > first.Total {
+		return nil
+	}
+	start := first.ResetAt.UTC().Add(-week)
+	if syncedAt.Before(start) {
+		return nil
+	}
+	modes := map[string]bool{"console": true, "console_image": true, "console_video": true}
+	for _, w := range windows {
+		if w.AccountID != id || !modes[w.Mode] || w.Source != account.QuotaSourceUpstream ||
+			w.WindowSeconds != int(week/time.Second) || w.SyncedAt == nil || !w.SyncedAt.Equal(syncedAt) ||
+			w.ResetAt == nil || !w.ResetAt.Equal(*first.ResetAt) || w.Total != first.Total || w.Remaining != first.Remaining {
+			return nil
+		}
+		delete(modes, w.Mode)
+	}
+	// Check the current row in the write transaction. Preserve probe leases,
+	// paid plans, and any rejection observed in or after the renewed period.
+	owner := tx.Model(&accountModel{}).Select("id").Where("id = ? AND provider = ? AND minimum_remaining < ?", id, account.ProviderConsole, first.Remaining)
+	return tx.Where("account_id IN (?) AND kind = ? AND status = ?", owner, account.QuotaRecoveryKindFree, account.QuotaRecoveryStatusExhausted).
+		Where("next_probe_at <= ? AND exhausted_at < ? AND updated_at < ?", syncedAt.UTC(), start, start).
+		Where("last_confirmed_at IS NULL OR last_confirmed_at < ?", start).
+		Delete(&quotaRecoveryModel{}).Error
 }
 
 func (r *AccountRepository) DecrementQuotaWindow(ctx context.Context, accountID uint64, mode string, now time.Time) (bool, error) {

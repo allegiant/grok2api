@@ -169,17 +169,23 @@ func (s *Service) pauseInspectionOnRecoveryLimit(ctx context.Context, until time
 	}
 }
 
-// Only scheduled recovery can produce this outcome. Limits provide no
-// grading evidence and must not advance the account's failure stage.
-const probeRecoveryLimited probeOutcome = "recovery_limited"
+// Limits provide no grading evidence and must not advance the failure stage.
+const (
+	probeRecoveryLimited probeOutcome = "recovery_limited"
+	probeRecoveryPayment probeOutcome = "recovery_payment_required"
+)
 
 func (s *Service) finishContinuationRecovery(ctx context.Context, h account.ContinuationRecovery, outcome probeOutcome, usage Usage, attempts int, now time.Time) {
 	stage := h.Failures
 	next := now.Add(15 * time.Minute)
 	switch outcome {
-	case probeRecoveryLimited:
-		// Keep the same account out of the next few shared restart windows.
+	case probeRecoveryLimited, probeRecoveryPayment:
 		next = now.Add(time.Hour)
+		// An hourly retry of the same depleted account can keep pausing
+		// the entire pool. Back off this recovery only, retaining Retry-After.
+		if outcome == probeRecoveryPayment {
+			next = now.Add(defaultFreeQuotaRecoveryPause)
+		}
 		if p := s.pool; p != nil {
 			p.mu.Lock()
 			if until := p.status.PausedUntil; until != nil && until.After(next) {

@@ -149,6 +149,48 @@ func TestPoolInspectionRecoveryRateLimit(t *testing.T) {
 	}
 }
 
+func TestRecoveryPaymentRequiredBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"HTTP", 402, ""},
+		{"stream", 200, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"insufficient_quota\"}}}\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQualityAttemptFixture(t, scriptedBuildResponse{status: tc.status, body: tc.body})
+			s := f.service
+			s.ConfigureContinuationCheck("cooldown")
+			cfg := config.DefaultPoolInspectionConfig()
+			cfg.Enabled = true
+			s.ConfigurePoolInspection(cfg, func() int { return 0 })
+			ctx, now := t.Context(), time.Now().UTC()
+			c := f.credentials[0]
+			if ok, err := f.accounts.StartContinuationRecovery(ctx, account.ContinuationRecovery{
+				AccountID: c.ID, Provider: c.Provider, UpstreamModel: thinkingRecoveryModel, NextProbeAt: now.Add(-time.Minute),
+			}); err != nil || !ok {
+				t.Fatal("start", err)
+			}
+			if !s.recoverContinuationSlot(ctx, now, 5) {
+				t.Fatal("missing recovery attempt")
+			}
+			_, used, pause, err := f.accounts.PoolInspections(ctx, now)
+			if err != nil || used != 0 || pause.Before(now.Add(continuationWindow)) || pause.After(time.Now().Add(continuationWindow)) {
+				t.Fatalf("global pause %v used %d err %v", pause, used, err)
+			}
+			if n, err := f.accounts.PendingContinuationRecoveries(ctx, thinkingRecoveryModel, now.Add(23*time.Hour)); err != nil || n != 0 {
+				t.Fatalf("402 account already due: %d %v", n, err)
+			}
+			at := now.Add(25 * time.Hour)
+			h, ok, err := f.accounts.ClaimContinuationRecovery(ctx, thinkingRecoveryModel, at, at.Add(time.Minute))
+			if err != nil || !ok || h.Failures != 1 || h.AccountID != c.ID || len(f.adapter.Attempts()) != 1 {
+				t.Fatalf("payment rejection changed grade or repeated: %+v %v", h, err)
+			}
+		})
+	}
+}
+
 func TestPoolInspectionRestartWithNoFreshPass(t *testing.T) {
 	ctx := t.Context()
 	now := time.Now().UTC()

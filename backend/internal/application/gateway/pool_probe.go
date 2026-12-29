@@ -172,12 +172,12 @@ func sendPoolProbe(ctx context.Context, adapter provider.ResponseAdapter, cred a
 	if resp != nil && resp.Body != nil {
 		defer resp.Body.Close()
 	}
-	pause := inspectionRetryTime(resp)
+	pause, _ := inspectionLimit(resp)
 	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode != http.StatusOK || resp.RecoveredPrimaryFailure != nil || len(resp.RecoveredAttempts) > 0 {
 		return probeInconclusive, Usage{}, pause
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, qualityProbeMaxStreamBytes+1))
-	if inspectionStreamLimited(raw) {
+	if inspectionStreamLimit(raw) != "" {
 		return probeInconclusive, Usage{}, time.Now().UTC().Add(continuationWindow)
 	}
 	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
@@ -187,11 +187,17 @@ func sendPoolProbe(ctx context.Context, adapter provider.ResponseAdapter, cred a
 	return outcome, usage, pause
 }
 
-func inspectionRetryTime(resp *provider.Response) time.Time {
+func inspectionLimit(resp *provider.Response) (time.Time, probeOutcome) {
 	var pause time.Time
+	var limit probeOutcome
 	if resp != nil {
 		check := func(status int, h http.Header) {
 			if status == http.StatusPaymentRequired || status == http.StatusTooManyRequests {
+				if status == http.StatusPaymentRequired {
+					limit = probeRecoveryPayment
+				} else if limit == "" {
+					limit = probeRecoveryLimited
+				}
 				now := time.Now().UTC()
 				until := now.Add(max(continuationWindow, parseRetryAfter(h.Get("Retry-After"), now)))
 				if until.After(pause) {
@@ -207,19 +213,16 @@ func inspectionRetryTime(resp *provider.Response) time.Time {
 			check(a.Diagnostic.StatusCode, a.Diagnostic.Header)
 		}
 	}
-	return pause
+	return pause, limit
 }
 
-func inspectionStreamLimited(raw []byte) bool {
+func inspectionStreamLimit(raw []byte) probeOutcome {
 	type failure struct {
 		Status     int
 		StatusCode int `json:"status_code"`
 		Code       string
 	}
-	limited := func(f failure) bool {
-		return f.Status == 402 || f.Status == 429 || f.StatusCode == 402 || f.StatusCode == 429 || f.Code == "429" || f.Code == "402" ||
-			f.Code == "rate_limit_exceeded" || f.Code == "insufficient_quota" || f.Code == "payment_required"
-	}
+	var limit probeOutcome
 	for line := range bytes.Lines(raw) {
 		data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
 		if !ok || !bytes.Contains(data, []byte("error")) {
@@ -231,9 +234,17 @@ func inspectionStreamLimited(raw []byte) bool {
 			Error    failure
 			Response struct{ Error failure }
 		}
-		if json.Unmarshal(data, &e) == nil && (e.Type == "error" || e.Type == "response.failed") && (limited(e.failure) || limited(e.Error) || limited(e.Response.Error)) {
-			return true
+		if json.Unmarshal(data, &e) != nil || (e.Type != "error" && e.Type != "response.failed") {
+			continue
+		}
+		for _, f := range []failure{e.failure, e.Error, e.Response.Error} {
+			switch {
+			case f.Status == 402 || f.StatusCode == 402 || f.Code == "402" || f.Code == "insufficient_quota" || f.Code == "payment_required":
+				return probeRecoveryPayment
+			case f.Status == 429 || f.StatusCode == 429 || f.Code == "429" || f.Code == "rate_limit_exceeded":
+				limit = probeRecoveryLimited
+			}
 		}
 	}
-	return false
+	return limit
 }
