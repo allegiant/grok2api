@@ -58,11 +58,22 @@ func bareContinue(text string) bool {
 	return text == "继续" || strings.EqualFold(text, "continue")
 }
 
-// Match only a completed client tool turn followed by an optional short
-// assistant message and one or more plain requests to continue. A new
-// instruction, attachment or fresh tool result gets the normal time budget.
+// Follow a bare "continue" across its tool-only exchanges. Never cross an
+// intervening message. The caller verifies all call IDs and results are paired.
 func bareToolResume(items []any) bool {
 	last := len(items) - 1
+	if last >= 0 {
+		tail, _ := items[last].(map[string]any)
+		if tail["type"] == "function_call_output" {
+			for last >= 0 {
+				item, _ := items[last].(map[string]any)
+				if item["type"] != "function_call_output" && item["type"] != "function_call" && item["type"] != "reasoning" {
+					break
+				}
+				last--
+			}
+		}
+	}
 	i := last
 	for ; i >= 0; i-- {
 		item, _ := items[i].(map[string]any)

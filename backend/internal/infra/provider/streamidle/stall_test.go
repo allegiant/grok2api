@@ -145,6 +145,8 @@ func TestFilteredToolResumeSummaryBudget(t *testing.T) {
 		{"11:40 snapshot", 62, 42, 5522, "", false},
 		{"11:41 snapshot", 123, 86, 10295, "", true},
 		{"10:10 snapshot", 123, 140, 12824, "", true},
+		{"13:06 after tool results", 60, 50, 4962, "", false},
+		{"13:07 after tool results", 120, 126, 11065, "", true},
 		{"boundary", 120, 64, 8192, "", true},
 		{"not enough upstream time", 119, 128, 24000, "", false},
 		{"not enough events", 180, 63, 10000, blank, false},

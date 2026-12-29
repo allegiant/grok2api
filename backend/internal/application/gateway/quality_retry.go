@@ -571,7 +571,7 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	// text-only stops. Count actual result items, never text inside a message.
 	request.preferToolBudget = request.declaresFunction && !request.hosted && !request.store &&
 		payload["previous_response_id"] == nil && payload["conversation"] == nil
-	request.bareToolResume = request.preferToolBudget && request.hasToolResult && !request.afterToolResult &&
+	request.bareToolResume = request.preferToolBudget && request.hasToolResult &&
 		bareToolResume(items) && pairedClientFunctions(payload["tools"], items)
 	if results >= 64 && request.preferToolBudget {
 		request.longToolHistory = true

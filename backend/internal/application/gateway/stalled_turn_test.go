@@ -91,6 +91,39 @@ func TestBareToolResumeScope(t *testing.T) {
 	}
 }
 
+func TestBareToolResumeAfterClientResults(t *testing.T) {
+	const again = `{"role":"user","content":"继续"}`
+	const resumed = `{"role":"assistant","content":"页面已打开"},` + again + "," + again + "," + again
+	const calls = `{"type":"reasoning","encrypted_content":"current"},` +
+		`{"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"},` +
+		`{"type":"function_call","name":"lookup","call_id":"b","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"a","output":"ok"},` +
+		`{"type":"function_call_output","call_id":"b","output":"ready"}`
+	const next = `{"type":"function_call","name":"lookup","call_id":"c","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"c","output":"ok"}`
+	base := strings.TrimSuffix(toolHandoffBody(3), "]}") + ","
+	for _, tc := range []struct {
+		name, tail string
+		want       bool
+	}{
+		{"parallel results after resume", resumed + "," + calls, true},
+		{"further tool round", resumed + "," + calls + "," + next, true},
+		{"ordinary tool turn", calls, false},
+		{"user changed task", resumed + `,{"role":"user","content":"另外画一个"},` + calls, false},
+		{"new message between calls", resumed + "," + calls + `,{"role":"assistant","content":"updated"},` + next, false},
+		{"unpaired result", resumed + "," + strings.Replace(calls, `"call_id":"b"`, `"call_id":"unknown"`, 1), false},
+		{"undeclared tool", resumed + "," + strings.Replace(calls, `"lookup"`, `"other"`, 1), false},
+		{"extra input", resumed + `,{"role":"user","content":[{"type":"input_image"}]},` + calls, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := inspectQualityRequest([]byte(base+tc.tail+"]}"), 64)
+			if !q.afterToolResult || q.bareToolResume != tc.want {
+				t.Fatalf("after result=%t, resume=%t want %t", q.afterToolResult, q.bareToolResume, tc.want)
+			}
+		})
+	}
+}
+
 func TestStallResumeRequiresUnchangedHistory(t *testing.T) {
 	body := toolHandoffBody(3)
 	digest, ok := stallInput([]byte(body))
