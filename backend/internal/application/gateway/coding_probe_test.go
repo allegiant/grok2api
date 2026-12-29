@@ -113,6 +113,49 @@ func TestCodingProbeDelivery(t *testing.T) {
 	}
 }
 
+func TestCodingInspectionDuringRecoveryBacklog(t *testing.T) {
+	ctx := t.Context()
+	f := newQualityAttemptFixture(t, make([]scriptedBuildResponse, 8)...)
+	s := f.service
+	s.ConfigureContinuationCheck("cooldown")
+	cfg := config.DefaultPoolInspectionConfig()
+	cfg.Enabled = true
+	s.ConfigurePoolInspection(cfg, func() int { return 0 })
+	now := time.Now().UTC()
+	for _, c := range f.credentials[:6] {
+		h := account.ContinuationRecovery{AccountID: c.ID, Provider: c.Provider, UpstreamModel: thinkingRecoveryModel, NextProbeAt: now.Add(-time.Minute)}
+		if ok, err := f.accounts.StartContinuationRecovery(ctx, h); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	// The ordinary queue is empty. An optional early sample would otherwise
+	// consume the only slot left after lending four workers to recovery.
+	for _, c := range f.credentials[6:] {
+		if err := f.accounts.RecordPoolInspectionPass(ctx, c.ID, c.Provider, now.Add(-3*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.inspectPool(ctx, now)
+	s.pool.workers.Wait()
+	st := s.PoolInspectionStatus()
+	if st.RecoveryDue == nil || *st.RecoveryDue != 6 || st.Concurrency != 1 || st.Used != 1 {
+		t.Fatalf("unexpected allocation: %+v", st)
+	}
+	coding := 0
+	for _, b := range f.adapter.requestBodies {
+		if strings.Contains(string(b), "stage_fix") {
+			coding++
+		}
+	}
+	if coding != 1 {
+		t.Fatalf("got %d coding checks during a recovery backlog", coding)
+	}
+	pending, err := f.accounts.PendingContinuationRecoveries(ctx, thinkingRecoveryModel, now)
+	if err != nil || pending != 2 {
+		t.Fatalf("expected four recovery claims, pending=%d: %v", pending, err)
+	}
+}
+
 func TestCodingInspectionBothProviders(t *testing.T) {
 	ctx := t.Context()
 	wrong := scriptedBuildResponse{status: 200, body: continuationSSE("stop", continuationText, 18000)}

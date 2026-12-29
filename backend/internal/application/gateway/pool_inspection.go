@@ -346,8 +346,10 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	var codingID uint64
 	capacity := min(inspectionCapacity(c, st.Load, st.Healthy, st.Eligible), max(0, limit-p.borrowed))
 	available := min(capacity-len(p.running), c.DailyBudget-used)
-	if slot := codingSlot(due, available); slot >= 0 && st.Load == 0 && !resuming && st.PausedUntil == nil &&
-		!p.codingRunning && !now.Before(p.nextCoding) && (st.RecoveryDue == nil || *st.RecoveryDue == 0) {
+	// Recovery has already reserved its workers. A continuous backlog must
+	// not veto the independent inspection capacity left above.
+	if slot := codingSlot(due, available, used, ranks); slot >= 0 && st.Load == 0 && !resuming && st.PausedUntil == nil &&
+		!p.codingRunning && !now.Before(p.nextCoding) {
 		if review, ok := s.selector.nextCodingCheck(now, records, due, skip, p, ranks); ok {
 			codingID = review.AccountID
 			due = slices.Insert(due, slot, review)

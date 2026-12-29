@@ -32,12 +32,24 @@ func codingPlan(c settings.PoolInspectionConfig, now time.Time, records []accoun
 	return out
 }
 
-// Leave scheduled samples and first-failure confirmations in their original
-// positions. At most the last ordinary slot in this batch may be borrowed.
-func codingSlot(due []account.PoolInspection, available int) int {
+// Keep confirmations and reserved samples in place. With an empty regular
+// queue, interleavePassSamples puts an optional early sample in slot zero on
+// every scan. Let a paced coding check take that slot between reserved scans.
+func codingSlot(due []account.PoolInspection, available, used int, ranks inspectionRanks) int {
 	slot := min(available-1, len(due))
-	if slot < 0 || slot < len(due) && (due[slot].Passes > 0 || due[slot].Failures > 0) {
+	if slot < 0 || slot == len(due) {
+		return slot
+	}
+	r := due[slot]
+	if r.Failures > 0 {
 		return -1
+	}
+	if r.Passes > 0 {
+		reserved := used%inspectionSampleStride == inspectionSampleStride-1 ||
+			used%inspectionSampleStride == 0 && r.Provider == account.ProviderConsole
+		if len(due) != 1 || ranks[r.AccountID] <= 0 || reserved {
+			return -1
+		}
 	}
 	return slot
 }

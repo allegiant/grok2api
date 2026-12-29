@@ -119,9 +119,18 @@ func TestCodingReserveAcrossProviders(t *testing.T) {
 func TestCodingSlotRespectsInventory(t *testing.T) {
 	due := []account.PoolInspection{{Passes: 1}, {}, {Failures: 1}, {}}
 	for n, want := range []int{-1, -1, 1, -1, 3, 4, 4} {
-		if slot := codingSlot(due, n); slot != want {
+		if slot := codingSlot(due, n, 0, nil); slot != want {
 			t.Errorf("%d available: got slot %d, want %d", n, slot, want)
 		}
+	}
+	sample := []account.PoolInspection{{Provider: account.ProviderConsole, AccountID: 1, Passes: 2}}
+	for used, want := range map[int]int{0: -1, 1: 0, 6: 0, 7: -1, 8: -1, 9: 0} {
+		if slot := codingSlot(sample, 1, used, inspectionRanks{1: inspectionValid}); slot != want {
+			t.Errorf("used %d: got slot %d, want %d", used, slot, want)
+		}
+	}
+	if codingSlot(sample, 1, 1, nil) != -1 {
+		t.Fatal("displaced due recheck of an expired pass")
 	}
 }
 
