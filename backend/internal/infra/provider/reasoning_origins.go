@@ -81,7 +81,7 @@ func (r ResponseResourceRequest) FilterReasoningHistory(body []byte, owner strin
 		return body
 	}
 	kept := input[:0]
-	removed := 0
+	removed, summarized := 0, 0
 	for _, raw := range input {
 		var item reasoningItem
 		if !bytes.Contains(raw, []byte(`"encrypted_content"`)) || json.Unmarshal(raw, &item) != nil || item.Type != "reasoning" || item.Encrypted == "" || r.ReasoningOrigins.matches(owner, item.Encrypted, false) {
@@ -98,6 +98,7 @@ func (r ResponseResourceRequest) FilterReasoningHistory(body []byte, owner strin
 			}
 		}
 		if len(parts) > 0 {
+			summarized++
 			message, _ := json.Marshal(map[string]string{"role": "assistant", "type": "message", "content": "Prior model reasoning summary:\n" + strings.Join(parts, "\n")})
 			kept = append(kept, message)
 		}
@@ -106,7 +107,8 @@ func (r ResponseResourceRequest) FilterReasoningHistory(body []byte, owner strin
 		return body
 	}
 	if logger != nil {
-		logger.Info("reasoning_history_filtered", "request_id", r.RequestID, "account_id", r.Credential.ID, "removed", removed)
+		logger.Info("reasoning_history_filtered", "request_id", r.RequestID, "account_id", r.Credential.ID,
+			"removed", removed, "summaries_kept", summarized)
 	}
 	payload["input"], _ = json.Marshal(kept)
 	result, _ := json.Marshal(payload)

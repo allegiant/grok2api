@@ -51,13 +51,26 @@ func inspectionTime(ns int64) time.Time {
 	return time.Unix(0, ns).UTC()
 }
 
-// ConsolePoolInspectionIDs returns only account IDs. An inspection must never
-// create a missing Console API key or fetch credential material for the pool.
+// ConsolePoolInspectionIDs returns only IDs, without loading credentials for the entire pool.
 func (r *AccountRepository) ConsolePoolInspectionIDs(ctx context.Context) ([]uint64, error) {
 	var ids []uint64
 	err := r.db.db.WithContext(ctx).Model(&accountCredentialModel{}).
-		Where("console_api_key_id <> ''").Pluck("account_id", &ids).Error
+		Where("trim(console_api_key_id) <> ''").Pluck("account_id", &ids).Error
 	return ids, err
+}
+
+// Only fill an empty slot for the exact login that served the read. An
+// intervening account replacement or interactive key update wins the race.
+func (r *AccountRepository) CacheInspectionConsoleKey(ctx context.Context, c account.Credential, id string) (bool, error) {
+	if c.ID == 0 || c.Provider != account.ProviderConsole || c.EncryptedAccessToken == "" || id == "" || len(id) > 64 {
+		return false, repository.ErrInvalidRecord
+	}
+	db := r.db.db.WithContext(ctx)
+	owner := db.Model(&accountModel{}).Select("id").Where("id = ? AND provider = ? AND enabled = ? AND auth_status = ?", c.ID, c.Provider, true, account.AuthStatusActive)
+	result := db.Model(&accountCredentialModel{}).
+		Where("account_id IN (?) AND encrypted_primary = ? AND trim(console_api_key_id) = ''", owner, c.EncryptedAccessToken).
+		Update("console_api_key_id", id)
+	return result.RowsAffected == 1, result.Error
 }
 
 // Business-triggered checks can enter recovery without an active inspection row.

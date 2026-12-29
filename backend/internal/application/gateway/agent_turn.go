@@ -36,6 +36,7 @@ func inspectConversationQuality(body []byte, op audit.Operation, model string, m
 	}
 	q.compatTools = shape.hasToolResult || shape.agentAction
 	q.longToolHistory, q.shortFollowup = shape.longToolHistory, shape.shortFollowup
+	q.handoffFollowup = shape.handoffFollowup
 	q.afterToolResult, q.hasToolResult = shape.afterToolResult, shape.hasToolResult
 	q.agentAction, q.agentTools = shape.agentAction, shape.agentTools
 	// Fields some converters intentionally drop are still binding for replay.

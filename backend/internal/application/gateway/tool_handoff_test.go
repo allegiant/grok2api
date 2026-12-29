@@ -1,0 +1,193 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/chenyme/grok2api/backend/internal/domain/account"
+	"github.com/chenyme/grok2api/backend/internal/infra/persistence/relational"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
+	"github.com/chenyme/grok2api/backend/internal/repository"
+)
+
+func TestConsoleToolBudgetOrdering(t *testing.T) {
+	f := newQualityAttemptFixture(t, scriptedBuildResponse{})
+	s := &selectionSession{selector: f.service.selector, provider: account.ProviderConsole, upstreamModel: thinkingRecoveryModel}
+	for i, cents := range []int{9, 94, 98} {
+		s.values = append(s.values, account.RoutingCandidate{
+			Credential:  account.Credential{ID: uint64(i + 1), Provider: s.provider},
+			QuotaWindow: &account.QuotaWindow{Mode: "console", Remaining: cents, Total: 100, Source: account.QuotaSourceUpstream},
+		})
+	}
+	pick := func(long bool, ranks inspectionRanks, want uint64) {
+		t.Helper()
+		ctx := context.WithValue(t.Context(), inspectionRanksKey{}, ranks)
+		plan, err := s.selector.planCandidateIndexes(s.toolPlanContext(ctx, long), s.values, nil, time.Now(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := plan.Next()
+		if !ok || got.Credential.ID != want {
+			t.Fatalf("got %d, want %d", got.Credential.ID, want)
+		}
+	}
+	pick(false, nil, 1)
+	pick(true, nil, 3)
+	s.quotaConsumed = map[accountQuotaConsumptionKey]int{{accountID: 3, mode: "console"}: 8}
+	pick(true, nil, 2)
+	pick(true, inspectionRanks{1: inspectionFresh, 2: inspectionValid}, 1)
+	s.values[0].Credential.Priority = 1
+	pick(true, nil, 1)
+	s.values[0].Credential.Priority = 0
+	s.values[1].QuotaWindow.Source = ""
+	pick(true, nil, 3)
+	s.provider = account.ProviderBuild
+	pick(true, nil, 1)
+}
+
+func toolHandoffBody(n int) string {
+	prefix, _, _ := strings.Cut(toolFollowupBody(n), `,{"role":"assistant"`)
+	return prefix + "]}"
+}
+
+type budgetConsoleAdapter struct{ inspectionConsoleAdapter }
+
+func (budgetConsoleAdapter) QuotaMode(string) string            { return "console" }
+func (budgetConsoleAdapter) TierOrder(string) []account.WebTier { return nil }
+
+func TestToolHandoffReviewScope(t *testing.T) {
+	body := toolHandoffBody(565)
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{body, true},
+		{toolHandoffBody(63), false},
+		{toolFollowupBody(565), false},
+		{strings.Replace(body, `"auto"`, `"none"`, 1), false},
+		{strings.Replace(body, `"auto"`, `"required"`, 1), false},
+		{strings.Replace(body, `"store":false`, `"store":true`, 1), false},
+		{strings.Replace(body, `"store":false`, `"previous_response_id":"prior"`, 1), false},
+		{strings.Replace(body, `"tools":[`, `"tools":[{"type":"web_search"},`, 1), false},
+		{strings.Replace(body, `"id0"`, `"missing"`, 1), false},
+	} {
+		q := inspectQualityRequest([]byte(tc.body), 8)
+		if q.handoffFollowup != tc.want {
+			t.Fatalf("handoff review %v want %v for %.170s", q.handoffFollowup, tc.want, tc.body)
+		}
+	}
+}
+
+func TestToolHandoffReview(t *testing.T) {
+	for _, p := range []account.Provider{account.ProviderBuild, account.ProviderConsole} {
+		for _, name := range []string{"same", "402", "empty_window"} {
+			if name == "empty_window" && p != account.ProviderConsole {
+				continue
+			}
+			t.Run(string(p)+"/"+name, func(t *testing.T) {
+				ctx := t.Context()
+				first := scriptedBuildResponse{status: 200, body: referenceDelta + continuationSSE("first", continuationCall, 79)}
+				stop := scriptedBuildResponse{status: 200, body: continuationSSE("stop", continuationText, 0)}
+				f := newQualityAttemptFixture(t, first, stop)
+				f.accounts.SetInvalidationObserver(func(_ context.Context, event repository.InvalidationEvent) {
+					f.service.selector.ApplyInvalidation(event)
+				})
+				model := "Build/grok-4.7"
+				ids := []uint64{f.credentials[0].ID, f.credentials[1].ID}
+				setBalance := func(id uint64, cents int) {
+					t.Helper()
+					now := time.Now().UTC()
+					if err := f.accounts.SaveQuotaWindows(ctx, id, "", now, []account.QuotaWindow{{
+						AccountID: id, Mode: "console", Remaining: cents, Total: 100, Source: account.QuotaSourceUpstream, SyncedAt: &now,
+					}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if p == account.ProviderConsole {
+					model = "Console/grok-4.7"
+					repo := f.service.models.(*relational.ModelRepository)
+					if err := repo.UpsertDiscovered(ctx, p, []string{thinkingRecoveryModel}); err != nil {
+						t.Fatal(err)
+					}
+					for i, label := range []string{"a", "b"} {
+						c, _, err := f.accounts.UpsertByIdentity(ctx, account.Credential{
+							Provider: p, AuthType: account.AuthTypeSSO, Name: label, SourceKey: label, ConsoleAPIKeyID: "key",
+							EncryptedAccessToken: "fixture", Enabled: true, AuthStatus: account.AuthStatusActive, MaxConcurrent: 1,
+						})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := repo.ReplaceAccountCapabilities(ctx, c.ID, []string{thinkingRecoveryModel}, time.Now().UTC()); err != nil {
+							t.Fatal(err)
+						}
+						ids[i] = c.ID
+					}
+					f.service.providers = provider.NewRegistry(f.adapter, inspectionConsoleAdapter{f.adapter})
+					if name == "empty_window" {
+						f.service.providers = provider.NewRegistry(f.adapter, budgetConsoleAdapter{inspectionConsoleAdapter{f.adapter}})
+						// The higher ID has more budget. It wins the initial tie,
+						// stays bound even at one cent and rotates at zero.
+						ids[0], ids[1] = ids[1], ids[0]
+						setBalance(ids[0], 94)
+						setBalance(ids[1], 52)
+					}
+				}
+				f.adapter.responses[ids[0]] = []scriptedBuildResponse{first, stop}
+				turns := []string{"first", "stop"}
+				if name == "empty_window" {
+					f.adapter.responses[ids[0]][1] = scriptedBuildResponse{status: 200, body: referenceDelta + continuationSSE("second", continuationCall, 2626)}
+					turns = []string{"first", "second", "stop"}
+				}
+				if name == "402" {
+					f.adapter.responses[ids[0]][1] = scriptedBuildResponse{status: 402, body: `{"code":"personal-team-blocked:spending-limit","error":"quota exhausted"}`}
+				}
+				f.adapter.responses[ids[1]] = []scriptedBuildResponse{stop}
+				var logs bytes.Buffer
+				f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
+				f.service.ConfigureContinuationCheck("cooldown")
+				for i, id := range turns {
+					if name == "empty_window" && i > 0 {
+						setBalance(ids[0], 2-i)
+					}
+					res, err := f.service.CreateResponse(ctx, Input{ClientKey: f.key, PublicModel: model, Streaming: true, PromptCacheSeed: "test-private-session", RequestID: id, Body: []byte(toolHandoffBody(564 + i))})
+					if err != nil {
+						t.Fatal(err)
+					}
+					data, err := io.ReadAll(res.Body)
+					res.Finalize(Usage{Reported: true, InputTokens: 32200, OutputTokens: 350}, id, "")
+					res.Body.Close()
+					if err != nil || id == "stop" && string(data) != stop.body {
+						t.Fatalf("unexpected response %.200s: %v, got accounts %v, want %v: %s", data, err, f.adapter.Attempts(), ids, logs.String())
+					}
+				}
+				attempts := f.adapter.Attempts()
+				queue := f.service.continuationCheck.queue
+				if name == "same" {
+					if len(attempts) != 2 || attempts[0] != attempts[1] || len(queue) != 0 || strings.Contains(logs.String(), "tool_handoff") {
+						t.Fatalf("stable account %v, queued %d", attempts, len(queue))
+					}
+					return
+				}
+				if len(attempts) != 3 || attempts[0] != ids[0] || attempts[1] != ids[0] || attempts[2] != ids[1] || len(queue) != 1 {
+					t.Fatalf("attempts %v, queued %d: %s", attempts, len(queue), logs.String())
+				}
+				job := <-queue
+				if job.target.id != ids[1] || job.signal != shortFollowupStop {
+					t.Fatalf("reviewed wrong account or signal %+v", job)
+				}
+				wantReason := `"previous_status":402`
+				if name == "empty_window" {
+					wantReason = `"reason":"quota_exhausted"`
+				}
+				if !strings.Contains(logs.String(), wantReason) || !strings.Contains(logs.String(), `"outcome":"text_only"`) || strings.Contains(logs.String(), "test-private-session") {
+					t.Errorf("unexpected diagnostic %s", logs.String())
+				}
+			})
+		}
+	}
+}

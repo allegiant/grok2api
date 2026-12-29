@@ -11,8 +11,10 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
+	egressdomain "github.com/chenyme/grok2api/backend/internal/domain/egress"
 	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
@@ -182,10 +184,49 @@ type consoleHome struct {
 	teamID   string
 }
 
+type consoleHomeLimit struct {
+	status int
+	delay  time.Duration
+}
+
+func (e consoleHomeLimit) Error() string                     { return fmt.Sprintf("Console 首页返回 %d", e.status) }
+func (e consoleHomeLimit) HTTPStatusCode() int               { return e.status }
+func (e consoleHomeLimit) RetryAfterDuration() time.Duration { return e.delay }
+
+// LookupInspectionKeyID reads existing metadata only. Do not share the
+// read-then-create path or its singleflight with interactive requests.
+func (a *Adapter) LookupInspectionKeyID(ctx context.Context, c account.Credential) (string, error) {
+	if c.Provider != account.ProviderConsole || c.ID == 0 {
+		return "", errConsoleAPIKeyUnavailable
+	}
+	if id := strings.TrimSpace(c.ConsoleAPIKeyID); id != "" {
+		return id, nil
+	}
+	token, err := a.cipher.Decrypt(c.EncryptedAccessToken)
+	if err != nil {
+		return "", err
+	}
+	ctx = infraegress.WithoutBrowserRefresh(ctx)
+	lease, err := a.egress.AcquireCredential(ctx, egressdomain.ScopeConsole, c)
+	if err != nil {
+		return "", err
+	}
+	defer lease.Release()
+	if delay := a.breaker.blocked(lease.NodeID); delay > 0 {
+		return "", &egressBlockedError{retryAfter: delay}
+	}
+	home, err := a.loadConsoleHome(ctx, token, lease, true)
+	return home.apiKeyID, err
+}
+
 // readConsoleHome loads the Console landing page, which 307-redirects to
 // /team/<teamId>. Only same-origin hops are followed; the team id is taken
 // from the final path because it is authoritative for the SSO's team.
 func (a *Adapter) readConsoleHome(ctx context.Context, ssoToken string, lease *infraegress.Lease) (consoleHome, error) {
+	return a.loadConsoleHome(ctx, ssoToken, lease, false)
+}
+
+func (a *Adapter) loadConsoleHome(ctx context.Context, ssoToken string, lease *infraegress.Lease, inspection bool) (consoleHome, error) {
 	origin := consoleOrigin(a.config().BaseURL)
 	current, err := url.Parse(origin + "/")
 	if err != nil {
@@ -234,7 +275,10 @@ func (a *Adapter) readConsoleHome(ctx context.Context, ssoToken string, lease *i
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			data, _, _ := provider.ReadDiagnosticBody(response.Body)
 			_ = response.Body.Close()
-			if response.StatusCode == http.StatusForbidden && shouldInvalidateConsoleClearance(data) {
+			if inspection && (response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusPaymentRequired) {
+				return consoleHome{}, consoleHomeLimit{response.StatusCode, parseConsoleRetryAfterHeader(response.Header.Get("Retry-After"), time.Now())}
+			}
+			if !inspection && response.StatusCode == http.StatusForbidden && shouldInvalidateConsoleClearance(data) {
 				lease.InvalidateClearance()
 			}
 			if response.StatusCode == http.StatusUnauthorized {

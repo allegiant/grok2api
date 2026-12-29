@@ -21,6 +21,7 @@ type candidateScore struct {
 	billingFresh      bool
 	inFlight          int
 	toolReliability   int
+	consoleBudget     int
 	remaining         float64
 	lastSelected      time.Time
 }
@@ -111,6 +112,9 @@ func candidateScoreBetter(values []account.RoutingCandidate, leftScore, rightSco
 	if leftScore.remaining != rightScore.remaining {
 		return leftScore.remaining > rightScore.remaining
 	}
+	if leftScore.consoleBudget != rightScore.consoleBudget {
+		return leftScore.consoleBudget > rightScore.consoleBudget
+	}
 	if !leftScore.lastSelected.Equal(rightScore.lastSelected) {
 		return leftScore.lastSelected.Before(rightScore.lastSelected)
 	}
@@ -183,6 +187,7 @@ func (s *Selector) planCandidateIndexesWithHints(ctx context.Context, values []a
 	}
 
 	ranks, _ := ctx.Value(inspectionRanksKey{}).(inspectionRanks)
+	consumed, preferBudget := ctx.Value(consoleToolBudgetKey{}).(map[accountQuotaConsumptionKey]int)
 	s.selectionMu.RLock()
 	scores := make([]candidateScore, 0, length)
 	for position := range length {
@@ -212,6 +217,11 @@ func (s *Selector) planCandidateIndexesWithHints(ctx context.Context, values []a
 		if candidate.QuotaWindow != nil && candidate.QuotaWindow.Source == account.QuotaSourceUpstream {
 			score.quotaKnown = true
 			score.quotaAvailable = candidate.QuotaWindow.Remaining > 0
+			if preferBudget && candidate.Credential.Provider == account.ProviderConsole {
+				window := candidate.QuotaWindow
+				key := accountQuotaConsumptionKey{accountID: candidate.Credential.ID, mode: window.Mode}
+				score.consoleBudget = max(0, window.Remaining-consumed[key])
+			}
 		}
 		if candidate.Billing != nil {
 			score.remaining = candidate.Billing.Remaining()

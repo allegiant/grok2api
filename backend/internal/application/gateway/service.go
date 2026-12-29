@@ -1091,6 +1091,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		!qualityInput.store && qualityCrossAccountReplay && !qualityRequestDisablesReasoning(input.Body)
 	var agent *agentInspection
 	agentRetried := false
+	reviewShortFollowup := func(lease *accountLease) bool {
+		return qualityInput.shortFollowup || qualityInput.handoffFollowup && !lease.QuotaProbe &&
+			selection.switchedBinding(lease.Credential.ID)
+	}
 	var missedResponseID string
 	protocolCooldown := route.Provider == accountdomain.ProviderBuild && input.ForcedEgressNodeID == 0 && !input.ThinkingRecovery
 	guardSummaryOnly := operation == audit.OperationResponses && path == "/responses" &&
@@ -1118,7 +1122,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		if inspectAgent && !lease.QuotaProbe && continuationAccount(credential) {
 			agent = &agentInspection{ctx: ctx, stream: input.Streaming,
 				peek:   s.continuationCheck.cooldown && qualityInput.agentAction && !agentRetried && attemptPolicy.hasNext(0),
-				sample: continuationSample{agentAction: qualityInput.agentAction, agentTools: qualityInput.agentTools, firstTurn: !qualityInput.afterToolResult, shortFollowup: qualityInput.shortFollowup},
+				sample: continuationSample{agentAction: qualityInput.agentAction, agentTools: qualityInput.agentTools, firstTurn: !qualityInput.afterToolResult, shortFollowup: reviewShortFollowup(lease)},
 			}
 			if qualityInput.compatTools {
 				inspect = agent.wrap
@@ -1190,7 +1194,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
 			monitor = &qualityTail{ReadCloser: response.Body, state: &qualityScanState{
 				protocol: qualityProtocolResponses, awaitToolChoice: qualityInput.requireFunction,
-				continuation: &continuationSample{firstTurn: !qualityInput.afterToolResult, shortFollowup: qualityInput.shortFollowup,
+				continuation: &continuationSample{firstTurn: !qualityInput.afterToolResult, shortFollowup: reviewShortFollowup(lease),
 					buildRequired: buildRequired, requiredOnly: !checkSummary},
 			}}
 			body.ReadCloser = monitor
@@ -1231,7 +1235,18 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 						s.logger.Warn("stream_failure_health_write_failed", "account_id", credential.ID, "provider", credential.Provider, "error", err)
 					}
 				}
-				var initialQuality, finalQuality, retryOutcome slog.Attr
+				var initialQuality, finalQuality, retryOutcome, handoff slog.Attr
+				if qualityInput.afterToolResult && selection.switchedBinding(accountID) {
+					previous := selection.previousBinding
+					status := 0
+					if lastFailure != nil && lastFailure.AccountID == previous {
+						status = lastFailure.HTTPStatus
+					}
+					handoff = slog.Group("tool_handoff",
+						"previous_account_id", previous, "reason", selection.switchReason(lastFailure),
+						"previous_status", status, "outcome", agentRetryOutcome(monitor, successful),
+						"action_detected", qualityInput.agentAction, "prefix_checked", agent != nil && agent.peek)
+				}
 				if agentRetried {
 					retryOutcome = slog.String("agent_turn_retry_outcome", agentRetryOutcome(monitor, successful))
 				}
@@ -1325,7 +1340,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					"output_tokens", usage.OutputTokens,
 					"usage_reported", usage.Reported,
 					"quality_hold_enabled", qualityHoldEnabled,
-					initialQuality, finalQuality, retryOutcome,
+					initialQuality, finalQuality, retryOutcome, handoff,
 					"quality_attempts", qualityAccountAttempts,
 					"attempt_count", len(attempts),
 					"error_code", errorCode,
@@ -1475,6 +1490,7 @@ attemptLoop:
 				if (qualityInput.afterToolResult || rankNew) && !qualityInput.hosted && route.UpstreamModel == thinkingRecoveryModel {
 					selectionCtx = s.pool.rankToolHistory(ctx, qualityInput.longToolHistory)
 				}
+				selectionCtx = selection.toolPlanContext(selectionCtx, qualityInput.longToolHistory)
 				lease, err = selection.Acquire(selectionCtx, excluded, !quotaProbeAttempted)
 			}
 		}

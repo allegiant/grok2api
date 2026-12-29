@@ -88,6 +88,11 @@ func (s *Service) refreshNextBuildQuota(ctx context.Context, afterID uint64) (ui
 		if !row.Enabled || row.AuthStatus != accountdomain.AuthStatusActive {
 			continue
 		}
+		// RefreshBilling can renew an expired credential. Background catch-up
+		// must not retry OAuth ahead of the credential scheduler.
+		if row.RefreshFailureCount > 0 && row.RefreshDueAt != nil && row.RefreshDueAt.After(now) {
+			continue
+		}
 		// Routing uses Build billing, even when a linked Web account has
 		// a current Dashboard snapshot. Refresh only the routing source.
 		if freshBuildBilling(billings[row.ID], now) {

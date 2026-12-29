@@ -602,7 +602,8 @@ func newStatsigBlockedError(cause error, remaining time.Duration) error {
 }
 
 func (a *Adapter) noteStatsigFailure(ctx context.Context, lease *infraegress.Lease, request *http.Request, err error) {
-	if a == nil || a.statsig == nil || err == nil || request == nil {
+	// A cached failure may have originated on a different lease.
+	if a == nil || a.statsig == nil || err == nil || request == nil || errors.Is(err, errStatsigFailureCached) {
 		return
 	}
 	cfg := a.config()
@@ -614,6 +615,9 @@ func (a *Adapter) noteStatsigFailure(ctx context.Context, lease *infraegress.Lea
 		return
 	}
 	status, transportErr := statsigFailureFeedback(err)
+	if status == 0 && transportErr == nil {
+		return
+	}
 	a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, status, transportErr)
 }
 
@@ -621,7 +625,9 @@ func (a *Adapter) noteStatsigFailure(ctx context.Context, lease *infraegress.Lea
 // feedback. A 403 is anti-bot state; connection and certificate failures stay
 // transport errors so a fixed node can cool down.
 func statsigFailureFeedback(err error) (int, error) {
-	if err == nil {
+	// A page missing expected metadata is still a completed HTTP exchange.
+	// Keep the quota error, without cooling the node or scheduling a probe.
+	if err == nil || errors.Is(err, errStatsigMetaMissing) {
 		return 0, nil
 	}
 	if strings.Contains(err.Error(), "返回 403") {

@@ -38,16 +38,19 @@ type PoolInspectionStatus struct {
 	Reason          string     `json:"reason"`
 }
 
-func (s *Service) inspectionCandidates(ctx context.Context, now time.Time) ([]account.PoolInspection, error) {
+func (s *Service) inspectionCandidates(ctx context.Context, now time.Time) ([]account.PoolInspection, []uint64, error) {
 	var values []account.PoolInspection
+	var uncached []uint64
 	for _, p := range []account.Provider{account.ProviderBuild, account.ProviderConsole} {
-		if _, ok := s.providers.Responses(p); !ok {
+		adapter, ok := s.providers.Responses(p)
+		if !ok {
 			continue
 		}
+		_, canLookup := adapter.(consoleInspectionKeyReader)
 		q := s.providers.QuotaMode(p, thinkingRecoveryModel)
 		cs, err := s.selector.loadCandidates(ctx, p, 0, thinkingRecoveryModel, q, now, false)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		health := s.selector.routingHealthSnapshot(p, now)
 		consumed := s.selector.quotaConsumptionSnapshot(p)
@@ -55,7 +58,7 @@ func (s *Service) inspectionCandidates(ctx context.Context, now time.Time) ([]ac
 		if p == account.ProviderConsole {
 			ids, err := s.pool.store.ConsolePoolInspectionIDs(ctx)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			consoleReady = make(map[uint64]bool, len(ids))
 			for _, id := range ids {
@@ -65,7 +68,6 @@ func (s *Service) inspectionCandidates(ctx context.Context, now time.Time) ([]ac
 		for _, c := range cs {
 			v := applyHealthSnapshot(c.Credential, health)
 			if !v.Enabled || v.AuthStatus != account.AuthStatusActive ||
-				p == account.ProviderConsole && !consoleReady[v.ID] ||
 				p == account.ProviderBuild && (!continuationAccount(v) || !v.ExpiresAt.After(now.Add(thinkingRecoveryTimeout))) ||
 				!s.selector.candidateSupportsModel(p, thinkingRecoveryModel, q, c) ||
 				!modelBlockedUntil(c, now, false).IsZero() || candidateEgressLeaseCooling(c, v, now) ||
@@ -77,10 +79,16 @@ func (s *Service) inspectionCandidates(ctx context.Context, now time.Time) ([]ac
 			if _, limited := s.activeTeamModelRateLimit(v, thinkingRecoveryModel, now); limited {
 				continue
 			}
+			if p == account.ProviderConsole && !consoleReady[v.ID] {
+				if canLookup {
+					uncached = append(uncached, v.ID)
+				}
+				continue
+			}
 			values = append(values, account.PoolInspection{Provider: p, AccountID: v.ID})
 		}
 	}
-	return values, nil
+	return values, uncached, nil
 }
 
 func inspectionLoadLimit(c settings.PoolInspectionConfig, load int) int {

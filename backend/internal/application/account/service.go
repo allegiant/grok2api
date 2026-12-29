@@ -561,13 +561,31 @@ func (s *Service) ProviderDefinition(value accountdomain.Provider) (provider.Def
 	return s.providers.Definition(value)
 }
 
+func validAccountListStatus(filter ListFilter) bool {
+	if oneOf(filter.Status, "", "active", "available", "unavailable", "disabled", "reauthRequired", "cooldown", "waitingReset", "probing") {
+		return true
+	}
+	// Only a model snapshot supports selecting several distinct reasons.
+	if filter.StatusIDs == nil {
+		return false
+	}
+	allowed := repository.ModelAccountStatuses()
+	var seen []string
+	for reason := range strings.SplitSeq(filter.Status, ",") {
+		if !slices.Contains(allowed, reason) || slices.Contains(seen, reason) {
+			return false
+		}
+		seen = append(seen, reason)
+	}
+	return true
+}
+
 func (s *Service) List(ctx context.Context, page, pageSize int, search string, filter ListFilter) ([]View, int64, error) {
 	page, pageSize = normalizePage(page, pageSize)
 	egressMode, egressNodeID, egressSourceID, egressValid := parseEgressFilter(filter.Egress)
 	if (filter.Provider != "" && !accountdomain.Provider(filter.Provider).IsValid()) ||
 		!oneOf(filter.QuotaType, "", "free", "paid", "unknown", "auto", "basic", "super", "heavy") ||
-		(!oneOf(filter.Status, "", "active", "available", "unavailable", "disabled", "reauthRequired", "cooldown", "waitingReset", "probing") &&
-			(filter.StatusIDs == nil || !oneOf(filter.Status, repository.ModelAccountStatuses()...))) ||
+		!validAccountListStatus(filter) ||
 		!egressValid ||
 		!oneOf(filter.Renewal, "", "refreshable", "unrefreshable") ||
 		!oneOf(filter.Risk, "", "flagged", "normal") ||

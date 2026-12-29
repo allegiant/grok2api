@@ -93,14 +93,14 @@ func (r *AccountRepository) List(ctx context.Context, input repository.AccountLi
 	statusSort := accountStatusSortExpression
 	status := input.Filter.Status
 	if ids := input.Filter.StatusIDs; ids != nil && (status != "" || input.Page.Sort.Field == "status") {
-		var code int
-		statusSort, code = modelStatusExpression(ids, status)
+		var codes []int
+		statusSort, codes = modelStatusExpression(ids, status)
 		switch status {
 		case "unavailable":
 			query = query.Where("(" + statusSort + ") <> 0")
 		case "":
 		default:
-			query = query.Where("("+statusSort+") = ?", code)
+			query = query.Where("("+statusSort+") IN ?", codes)
 		}
 	} else {
 		query = applyAccountStatusFilter(query, status, input.Filter.Now)
@@ -2067,7 +2067,7 @@ func rejectAccountsWithMediaJobs(db *gorm.DB, ids []uint64) error {
 
 // Filtering and ordering use the same classifier before pagination. Only
 // integer IDs from the selector and fixed numeric codes enter this expression.
-func modelStatusExpression(groups map[string][]uint64, filter string) (string, int) {
+func modelStatusExpression(groups map[string][]uint64, filter string) (string, []int) {
 	var expr strings.Builder
 	keys := repository.ModelAccountStatuses()
 	if filter == "available" {
@@ -2089,7 +2089,11 @@ func modelStatusExpression(groups map[string][]uint64, filter string) (string, i
 		fmt.Fprintf(&expr, ") THEN %d", i)
 	}
 	fmt.Fprintf(&expr, " ELSE %d END", slices.Index(keys, "outsidePool"))
-	return expr.String(), slices.Index(keys, filter)
+	var codes []int
+	for reason := range strings.SplitSeq(filter, ",") {
+		codes = append(codes, slices.Index(keys, reason))
+	}
+	return expr.String(), codes
 }
 
 func applyAccountStatusFilter(query *gorm.DB, status string, now time.Time) *gorm.DB {

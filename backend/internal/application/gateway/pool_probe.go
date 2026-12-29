@@ -12,6 +12,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/domain/settings"
+	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
 
@@ -38,7 +39,7 @@ func (p *poolInspector) pause(until time.Time) {
 	}
 }
 
-func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection, cfg settings.PoolInspectionConfig, parallel int, longSample bool) {
+func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection, cfg settings.PoolInspectionConfig, parallel int, longSample, lookup bool) {
 	p := s.pool
 	t := continuationTarget{provider: item.Provider, id: item.AccountID, quota: s.providers.QuotaMode(item.Provider, thinkingRecoveryModel)}
 	adapter, ok := s.providers.Responses(item.Provider)
@@ -50,7 +51,7 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 		defer lease.Release()
 	}
 	if err != nil || lease == nil || lease.QuotaProbe || lease.Credential.ID != t.id || lease.Credential.Provider != t.provider ||
-		!continuationAccount(lease.Credential) {
+		(!continuationAccount(lease.Credential) && !(lookup && t.provider == account.ProviderConsole)) {
 		// Do not let a busy or unhydrated account starve later IDs.
 		p.mu.Lock()
 		p.unavailable[t.id] = time.Now().Add(time.Minute)
@@ -140,9 +141,27 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 	if ctx.Err() != nil || !p.canStart(cfg) {
 		return
 	}
+	if lookup {
+		if p.load() != 0 {
+			return
+		}
+		ctx = infraegress.WithoutBrowserRefresh(ctx)
+		var ready bool
+		ready, pause = s.prepareConsoleInspection(ctx, adapter, &cred)
+		if !ready || ctx.Err() != nil || p.load() != 0 || !p.canStart(cfg) {
+			return
+		}
+	}
 	sent = true
 	item.LastProbe = now
 	outcome, usage, pause = sendPoolProbe(ctx, adapter, cred, body, want, minimum)
+	if outcome == probeRecoveryPayment {
+		// Routine probes have no recovery row. Suppress just this account
+		// in the local scheduler without manufacturing a quality failure.
+		p.mu.Lock()
+		p.unavailable[t.id] = time.Now().Add(defaultFreeQuotaRecoveryPause)
+		p.mu.Unlock()
+	}
 	if ctx.Err() != nil {
 		outcome = probeInconclusive
 	}
@@ -172,13 +191,16 @@ func sendPoolProbe(ctx context.Context, adapter provider.ResponseAdapter, cred a
 	if resp != nil && resp.Body != nil {
 		defer resp.Body.Close()
 	}
-	pause, _ := inspectionLimit(resp)
+	pause, limit := inspectionLimit(resp)
+	if limit != "" {
+		return limit, Usage{}, pause
+	}
 	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode != http.StatusOK || resp.RecoveredPrimaryFailure != nil || len(resp.RecoveredAttempts) > 0 {
 		return probeInconclusive, Usage{}, pause
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, qualityProbeMaxStreamBytes+1))
-	if inspectionStreamLimit(raw) != "" {
-		return probeInconclusive, Usage{}, time.Now().UTC().Add(continuationWindow)
+	if limit := inspectionStreamLimit(raw); limit != "" {
+		return limit, Usage{}, time.Now().UTC().Add(continuationWindow)
 	}
 	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
 		return probeInconclusive, Usage{}, pause
@@ -217,15 +239,17 @@ func inspectionLimit(resp *provider.Response) (time.Time, probeOutcome) {
 }
 
 func inspectionStreamLimit(raw []byte) probeOutcome {
+	// Providers vary between numeric and string codes. A textual "failed"
+	// status must not prevent decoding the other structured fields.
 	type failure struct {
-		Status     int
-		StatusCode int `json:"status_code"`
-		Code       string
+		Status     any
+		StatusCode any `json:"status_code"`
+		Code       any
 	}
 	var limit probeOutcome
 	for line := range bytes.Lines(raw) {
 		data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
-		if !ok || !bytes.Contains(data, []byte("error")) {
+		if !ok || (!bytes.Contains(data, []byte("error")) && !bytes.Contains(data, []byte("response.failed"))) {
 			continue
 		}
 		var e struct {
@@ -238,11 +262,13 @@ func inspectionStreamLimit(raw []byte) probeOutcome {
 			continue
 		}
 		for _, f := range []failure{e.failure, e.Error, e.Response.Error} {
-			switch {
-			case f.Status == 402 || f.StatusCode == 402 || f.Code == "402" || f.Code == "insufficient_quota" || f.Code == "payment_required":
-				return probeRecoveryPayment
-			case f.Status == 429 || f.StatusCode == 429 || f.Code == "429" || f.Code == "rate_limit_exceeded":
-				limit = probeRecoveryLimited
+			for _, code := range []any{f.Status, f.StatusCode, f.Code} {
+				switch code {
+				case float64(402), "402", "insufficient_quota", "payment_required":
+					return probeRecoveryPayment
+				case float64(429), "429", "rate_limit_exceeded":
+					limit = probeRecoveryLimited
+				}
 			}
 		}
 	}

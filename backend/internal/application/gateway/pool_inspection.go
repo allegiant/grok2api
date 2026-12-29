@@ -12,6 +12,7 @@ import (
 
 type poolInspectionStore interface {
 	ConsolePoolInspectionIDs(context.Context) ([]uint64, error)
+	CacheInspectionConsoleKey(context.Context, account.Credential, string) (bool, error)
 	PoolInspections(context.Context, time.Time) ([]account.PoolInspection, int, time.Time, error)
 	ClaimPoolInspection(context.Context, account.PoolInspection, time.Time, time.Time, int, int) (bool, error)
 	FinishPoolInspection(context.Context, account.PoolInspection, time.Time) (bool, error)
@@ -23,21 +24,25 @@ type poolInspectionStore interface {
 }
 
 type poolInspector struct {
-	store        poolInspectionStore
-	load         func() int
-	wake         chan struct{}
-	workers      sync.WaitGroup
-	mu           sync.Mutex
-	cfg          settings.PoolInspectionConfig
-	status       PoolInspectionStatus
-	ranks        inspectionRanks
-	historyRanks inspectionRanks
-	running      map[uint64]context.CancelFunc
-	borrowed     int // reserved, including claims currently in progress
-	recovering   int // claimed jobs, including the independent recovery worker
-	recent       map[uint64]time.Time
-	unavailable  map[uint64]time.Time
-	stalled      map[uint64]time.Time
+	store           poolInspectionStore
+	load            func() int
+	wake            chan struct{}
+	workers         sync.WaitGroup
+	mu              sync.Mutex
+	cfg             settings.PoolInspectionConfig
+	status          PoolInspectionStatus
+	ranks           inspectionRanks
+	historyRanks    inspectionRanks
+	running         map[uint64]context.CancelFunc
+	borrowed        int // reserved, including claims currently in progress
+	recovering      int // claimed jobs, including the independent recovery worker
+	recent          map[uint64]time.Time
+	unavailable     map[uint64]time.Time
+	stalled         map[uint64]time.Time
+	keyLookupActive bool
+	keyCursor       uint64
+	nextKeyLookup   time.Time
+	keyRetry        map[uint64]time.Time
 }
 
 // ConfigurePoolInspection is startup-only. Routing and admission need no
@@ -234,7 +239,7 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 		p.fail()
 		return interval
 	}
-	cs, err := s.inspectionCandidates(scanCtx, now)
+	cs, uncached, err := s.inspectionCandidates(scanCtx, now)
 	if err != nil {
 		s.logger.Warn("pool_inspection_candidates_failed", "error", err)
 		p.fail()
@@ -280,6 +285,10 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	}
 	for id := range p.running {
 		skip[id] = now.Add(thinkingRecoveryTimeout)
+	}
+	lookupID := p.consoleLookupCandidate(now, uncached, skip)
+	if lookupID != 0 {
+		cs = append(cs, account.PoolInspection{AccountID: lookupID, Provider: account.ProviderConsole})
 	}
 	p.mu.Unlock()
 	st := PoolInspectionStatus{Mode: prev.Mode, Enabled: true, Budget: c.DailyBudget, Used: used, Reason: "ready"}
@@ -341,6 +350,14 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 		n := min(st.Concurrency-len(p.running), c.DailyBudget-used, len(due))
 		for i := 0; i < n; i++ {
 			item := due[i]
+			lookup := item.AccountID == lookupID
+			if lookup {
+				if st.Load != 0 || p.keyLookupActive || now.Before(p.nextKeyLookup) {
+					continue
+				}
+				p.keyLookupActive = true
+				p.nextKeyLookup = now.Add(30 * time.Second)
+			}
 			longSample := resuming || i == 0 && used%inspectionSampleStride == 0 && st.Mode == "cooldown" && item.Provider == account.ProviderConsole
 			job, cancelJob := context.WithTimeout(ctx, thinkingRecoveryTimeout)
 			p.running[item.AccountID] = cancelJob
@@ -349,13 +366,16 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 					cancelJob()
 					p.mu.Lock()
 					delete(p.running, item.AccountID)
+					if lookup {
+						p.keyLookupActive = false
+					}
 					p.mu.Unlock()
 					if recover() != nil {
 						s.logger.Error("pool_inspection_worker_failed", "account_id", item.AccountID)
 						p.fail()
 					}
 				}()
-				s.runPoolProbe(job, item, c, parallel, longSample)
+				s.runPoolProbe(job, item, c, parallel, longSample, lookup)
 			})
 		}
 	}

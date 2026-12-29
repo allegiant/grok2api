@@ -19,6 +19,7 @@ type selectionSession struct {
 	upstreamModel    string
 	quotaMode        string
 	stickyKey        string
+	previousBinding  uint64
 	values           []account.RoutingCandidate
 	quotaConsumed    map[accountQuotaConsumptionKey]int
 	normalCandidates []int
@@ -31,6 +32,52 @@ type selectionSession struct {
 	renewSoftBinding bool
 	staleCandidates  map[uint64]bool
 	materialFailures credentialMaterialFailureTracker
+}
+
+type consoleToolBudgetKey struct{}
+
+// A long tool turn can consume most of a Console window. Break ties on
+// remaining cents only when planning a replacement or a new binding.
+func (session *selectionSession) toolPlanContext(ctx context.Context, long bool) context.Context {
+	if !long || session.provider != account.ProviderConsole || session.upstreamModel != thinkingRecoveryModel {
+		return ctx
+	}
+	return context.WithValue(ctx, consoleToolBudgetKey{}, session.quotaConsumed)
+}
+
+func (session *selectionSession) switchedBinding(id uint64) bool {
+	return session != nil && session.previousBinding != 0 && session.previousBinding != id
+}
+
+// Explain a switch using the same snapshot that excluded the old account.
+// A missing candidate may belong to another provider or scope.
+func (session *selectionSession) switchReason(failure *UpstreamFailure) string {
+	id := session.previousBinding
+	switch {
+	case failure != nil && failure.AccountID == id:
+		return "failed_attempt"
+	case session.staleCandidates[id]:
+		return "credential_stale"
+	}
+	if _, eligible := routingCandidateByID(session.values, session.normalCandidates, id); eligible {
+		return "capacity_or_excluded"
+	}
+	for _, c := range session.values {
+		if c.Credential.ID != id {
+			continue
+		}
+		switch {
+		case c.QuotaRecovery != nil && c.QuotaRecovery.Status != account.QuotaRecoveryStatusActive:
+			return "quota_recovery"
+		case c.Billing != nil && c.Billing.IsExhausted(c.Credential.MinimumRemaining):
+			return "billing_exhausted"
+		case quotaWindowExhausted(c, session.quotaConsumed):
+			return "quota_exhausted"
+		default:
+			return "ineligible"
+		}
+	}
+	return "outside_snapshot"
 }
 
 func (s *Selector) beginSelectionSession(ctx context.Context, provider account.Provider, modelRouteID uint64, upstreamModel, quotaMode, affinityKey string, excluded map[uint64]bool, allowQuotaProbe bool) (*selectionSession, error) {
@@ -261,6 +308,7 @@ func (session *selectionSession) acquireNormal(ctx context.Context, excluded map
 			return nil, fmt.Errorf("读取会话粘滞状态: %w", err)
 		}
 		if ok && !session.candidateExcluded(excluded, stickyID) {
+			session.previousBinding = stickyID
 			for _, index := range session.normalCandidates {
 				candidate := session.values[index]
 				if candidate.Credential.ID != stickyID {
@@ -385,6 +433,11 @@ func (session *selectionSession) completeNormalLease(ctx context.Context, lease 
 			return nil, fmt.Errorf("写入会话粘滞状态: %w", err)
 		}
 		if boundID != candidate.Credential.ID {
+			// A ranked reservation can reach Bind without going through Get.
+			// Do not count a binding created by this request's own failed attempt.
+			if session.previousBinding == 0 && !excluded[boundID] {
+				session.previousBinding = boundID
+			}
 			if boundCandidate, eligible := routingCandidateByID(session.values, session.normalCandidates, boundID); eligible && !session.candidateExcluded(excluded, boundID) {
 				boundLease, acquireErr := session.selector.claimAccountSlotTracked(ctx, boundCandidate.Credential, &session.materialFailures)
 				if acquireErr != nil {

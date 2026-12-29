@@ -107,6 +107,82 @@ func TestContinuationRecoveryConcurrentClaims(t *testing.T) {
 	count(until, 9) // All leases expire and the future row becomes due.
 }
 
+func TestRecoveryWaitsForUsableQuotaWithoutResettingHold(t *testing.T) {
+	ctx := t.Context()
+	r := openInspectionRepository(t, filepath.Join(t.TempDir(), "quota-blocked.db"))
+	r.SetContinuationRecoveryEnabled(true)
+	now := time.Now().UTC()
+	build := newInspectionItem(t, r, account.ProviderBuild)
+	console := newInspectionItem(t, r, account.ProviderConsole)
+	for _, item := range []account.PoolInspection{build, console} {
+		ok, err := r.StartContinuationRecovery(ctx, account.ContinuationRecovery{
+			AccountID: item.AccountID, Provider: item.Provider, UpstreamModel: inspectedModel, NextProbeAt: now.Add(-time.Hour),
+		})
+		if err != nil || !ok {
+			t.Fatalf("start: %v %v", ok, err)
+		}
+	}
+	check := func(want int) {
+		t.Helper()
+		if n, err := r.PendingContinuationRecoveries(ctx, inspectedModel, now); err != nil || n != want {
+			t.Fatalf("queued %d, want %d: %v", n, want, err)
+		}
+		if held, err := r.PoolRecoveryIDs(ctx); err != nil || len(held) != 2 {
+			t.Fatalf("waiting for quota changed the model hold: %v %v", held, err)
+		}
+	}
+	check(2) // Missing snapshots do not imply exhaustion.
+	// An overdue quota probe still belongs to quota recovery. A quality
+	// worker must neither consume that probe nor release the model.
+	overdue := now.Add(-time.Minute)
+	if err := r.SaveQuotaRecovery(ctx, account.QuotaRecovery{
+		AccountID: console.AccountID, Kind: account.QuotaRecoveryKindFree,
+		Status: account.QuotaRecoveryStatusExhausted, NextProbeAt: &overdue,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	if err := r.ClearQuotaRecovery(ctx, console.AccountID); err != nil {
+		t.Fatal(err)
+	}
+	check(2)
+	bill := account.Billing{AccountID: build.AccountID, CreditUsagePercent: 100, UsagePeriodType: "weekly", SyncedAt: now}
+	if err := r.SaveBilling(ctx, bill); err != nil {
+		t.Fatal(err)
+	}
+	chat := account.QuotaWindow{AccountID: console.AccountID, Mode: "console", Remaining: 0, Total: 100, SyncedAt: &now}
+	image := chat
+	image.Mode = "console_image"
+	if err := r.SaveQuotaWindows(ctx, console.AccountID, "", now, []account.QuotaWindow{image, chat}); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+	until := now.Add(time.Minute)
+	if _, ok, err := r.ClaimContinuationRecovery(ctx, inspectedModel, now, until); ok || err != nil {
+		t.Fatalf("independent worker claimed a blocked account: %v %v", ok, err)
+	}
+	if _, ok, err := r.ClaimPoolContinuationRecovery(ctx, inspectedModel, now, until, 5); ok || err != nil {
+		t.Fatalf("shared worker claimed a blocked account: %v %v", ok, err)
+	}
+	chat.Remaining = 1 // Only the chat window matters here.
+	if err := r.SaveQuotaWindows(ctx, console.AccountID, "", now, []account.QuotaWindow{chat}); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	if h, ok, err := r.ClaimPoolContinuationRecovery(ctx, inspectedModel, now, until, 5); !ok || err != nil || h.AccountID != console.AccountID || h.Failures != 1 {
+		t.Fatalf("Console did not resume: %+v %v", h, err)
+	}
+	bill.CreditUsagePercent = 99
+	if err := r.SaveBilling(ctx, bill); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	if h, ok, err := r.ClaimContinuationRecovery(ctx, inspectedModel, now, until); !ok || err != nil || h.AccountID != build.AccountID || h.Failures != 1 {
+		t.Fatalf("Build did not resume: %+v %v", h, err)
+	}
+	check(0)
+}
+
 func TestSharedContinuationRecoveryPoolSlots(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "shared.db")

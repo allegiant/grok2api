@@ -414,6 +414,20 @@ func TestStatsigFailureIsSharedUntilItExpires(t *testing.T) {
 	}
 }
 
+func TestStatsigMissingMetaDoesNotMarkEgressUnhealthy(t *testing.T) {
+	for _, err := range []error{errStatsigMetaMissing, fmt.Errorf("metadata: %w", errStatsigMetaMissing)} {
+		if status, transport := statsigFailureFeedback(err); status != 0 || transport != nil {
+			t.Fatalf("HTML parse failure reported as egress failure: %d %v", status, transport)
+		}
+	}
+	if status, transport := statsigFailureFeedback(statsigMetaStatusError("/index", 403)); status != 403 || transport != nil {
+		t.Fatalf("HTTP rejection lost: %d %v", status, transport)
+	}
+	if status, transport := statsigFailureFeedback(context.DeadlineExceeded); status != 0 || transport != context.DeadlineExceeded {
+		t.Fatalf("transport timeout lost: %d %v", status, transport)
+	}
+}
+
 func TestApplySignedStatsigUsesManualValue(t *testing.T) {
 	value := base64.RawStdEncoding.EncodeToString(make([]byte, 70))
 	adapter := &Adapter{cfg: Config{BaseURL: "https://grok.com", StatsigMode: "manual", StatsigManualValue: value}}

@@ -67,9 +67,16 @@ type PageQuery struct {
 	Sort   SortQuery
 }
 
-// ModelAccountStatuses defines the stable ordering used by the account list.
+// Keep reasons from the same display group adjacent when sorting by status.
 func ModelAccountStatuses() []string {
-	return []string{"active", "continuationCooldown", "review", "modelCooldown", "cooldown", "egressCooldown", "teamLimit", "waitingReset", "probing", "balance", "risk", "unsupported", "outsidePool", "reauthRequired", "disabled"}
+	return []string{
+		"active",
+		"continuationCooldown", "modelCooldown", "cooldown", "egressCooldown", "teamLimit",
+		"review", "probing",
+		"waitingReset", "balance",
+		"risk", "reauthRequired",
+		"disabled", "unsupported", "outsidePool",
+	}
 }
 
 type AccountListFilter struct {

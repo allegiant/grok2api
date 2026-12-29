@@ -88,6 +88,7 @@ import {
 import { hasReportedUsage, quotaForDisplay, requestProbeDue } from "@/features/accounts/quota-freshness";
 import { AccountQuota, ConsoleQuota, DashboardQuota, WebQuota } from "@/features/accounts/account-quota";
 import { AccountNameCell } from "@/features/accounts/account-name-cell";
+import { accountStatusGroup, accountStatusOptions, type AccountStatusGroup } from "@/features/accounts/account-status";
 import { WebAccountScriptsDialog } from "@/features/accounts/web-account-scripts";
 import { WebAccountSettingsDialogs, WebAccountSettingsMenu, type WebAccountConfirmationTarget } from "@/features/accounts/web-account-settings";
 import { assignEgressAccounts, listAllEgressNodes, listEgressNodes, listEgressSources, unassignEgressAccounts, type EgressScope } from "@/features/settings/settings-api";
@@ -1176,20 +1177,19 @@ export function AccountsPage() {
     { id: "grok_web", label: t("accounts.webAccountCount"), icon: <Compass />, tone: "text-quota-product-2" },
     { id: "grok_console", label: t("accounts.consoleAccountCount"), icon: <Webhook />, tone: "text-quota-product-4" },
   ] as const;
+  const countLabel = (count?: number) => summaryQuery.isError || count === undefined ? "—" : formatNumber(count, i18n.language, 0);
   const counts = pools.map((pool) => {
     const stats = summary?.providers[pool.id];
-    const statuses = Object.entries(stats?.statusCounts ?? {})
-      .filter(([, count]) => count > 0)
-      .sort(([a, x], [b, y]) => a === b ? 0 : a === "active" ? -1 : b === "active" ? 1 : y - x);
+    const statuses = accountStatusOptions(pool.id, stats?.statusCounts).map(({ key, value, count, breakdown }) => ({
+      key, value, count,
+      label: t(`accountStatusGroup.${key}`),
+      title: breakdown.map((item) => `${t(`accounts.blockReason.${item.reason}`)} ${countLabel(item.count)}`).join(" · "),
+    }));
     return { ...pool, total: stats?.total, statuses };
   });
-  const statusOptions = (counts.find((pool) => pool.id === provider)?.statuses ?? [])
-    .map(([value]) => ({ value, label: t(`accounts.blockReason.${value}`) }));
   // A cooldown can expire during auto-refresh. Keep its selected filter removable.
-  if (statusFilter && !statusOptions.some(({ value }) => value === statusFilter)) {
-    statusOptions.push({ value: statusFilter, label: t(`accounts.blockReason.${statusFilter}`) });
-  }
-  const countLabel = (count?: number) => summaryQuery.isError || count === undefined ? "—" : formatNumber(count, i18n.language, 0);
+  const statusOptions = (counts.find((pool) => pool.id === provider)?.statuses ?? [])
+    .filter(({ value, count }) => count > 0 || value === statusFilter);
   function showPoolStatus(id: AccountProvider, status: string) {
     changeProvider(id);
     setSearch("");
@@ -1287,11 +1287,11 @@ export function AccountsPage() {
             loading={summaryQuery.isPending}
             label={pool.label}
             value={countLabel(pool.total)}
-            detailItems={pool.statuses.map(([key, count]) => ({
-              label: t(`accounts.blockReason.${key}`),
+            detailItems={pool.statuses.filter(({ count }) => count > 0).map(({ key, value, count, label, title }) => ({
+              key, label, title,
               value: countLabel(count),
               tone: accountStatusTone(key),
-              onClick: () => showPoolStatus(pool.id, key),
+              onClick: () => showPoolStatus(pool.id, value),
             }))}
           />
         ))}
@@ -2285,7 +2285,7 @@ function AccountMetricPanel({ icon, label, value, detailItems, loading, tone }: 
   icon: ReactNode;
   label: string;
   value: string;
-  detailItems: Array<{ label: string; value: string; tone?: string; onClick: () => void }>;
+  detailItems: Array<{ key: string; label: string; title: string; value: string; tone?: string; onClick: () => void }>;
   loading: boolean;
   tone: string;
 }) {
@@ -2299,9 +2299,10 @@ function AccountMetricPanel({ icon, label, value, detailItems, loading, tone }: 
       <div className={cn("-ml-1.5 mt-1.5 flex min-h-5 flex-wrap gap-1 text-[11px] leading-4", loading && "invisible")}>
         {detailItems.map((item) => (
           <button
-            key={item.label}
+            key={item.key}
             type="button"
             disabled={item.value === "—"}
+            title={item.title}
             aria-label={`${label} · ${item.label} ${item.value}`}
             onClick={item.onClick}
             className={cn("inline-flex cursor-pointer items-baseline gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 hover:underline disabled:cursor-default", item.tone ?? "bg-muted text-muted-foreground")}
@@ -2368,17 +2369,14 @@ function AccountTypeText({ label, title, variant }: { label: string; title?: str
   return <span title={title ?? label} className={cn("max-w-32 truncate text-xs font-medium", variant === "free" ? "text-emerald-700 dark:text-emerald-300" : "text-primary")}>{label}</span>;
 }
 
-function accountStatusTone(status: string) {
+function accountStatusTone(status: AccountStatusGroup) {
   switch (status) {
     case "active": return "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
-    case "probing":
     case "review": return "bg-sky-500/10 text-sky-700 dark:text-sky-300";
-    case "reauthRequired":
-    case "risk": return "bg-red-500/10 text-red-700 dark:text-red-300";
-    case "disabled":
-    case "outsidePool":
-    case "unsupported": return "bg-muted text-muted-foreground";
-    default: return "bg-amber-500/10 text-amber-700 dark:text-amber-300";
+    case "error": return "bg-red-500/10 text-red-700 dark:text-red-300";
+    case "disabled": return "bg-muted text-muted-foreground";
+    case "cooldown":
+    case "exhausted": return "bg-amber-500/10 text-amber-700 dark:text-amber-300";
   }
 }
 
@@ -2387,40 +2385,44 @@ function AccountStatus({ account }: { account: AccountDTO }) {
   const state = account.availability;
   if (!state) return <span className="text-muted-foreground">—</span>;
   const reason = state.available ? "active" : state.reason || "outsidePool";
+  const group = accountStatusGroup(reason);
+  const label = t(`accountStatusGroup.${group}`);
+  const title = t(`accounts.blockReason.${reason}`, { defaultValue: t("accounts.blockReason.outsidePool") });
   const awaitingRequest = requestProbeDue(reason, account.quota.source, state.until);
   const time = state.until && formatCompactDateTime(state.until, i18n.language).slice(5, 16);
   const status = (
     <span className="inline-flex max-w-full flex-col items-center gap-0.5 whitespace-normal">
-      <Badge variant="secondary" className={accountStatusTone(reason)}>
-        {t(`accounts.blockReason.${reason}`, { defaultValue: t("accounts.blockReason.outsidePool") })}
+      <Badge variant="secondary" className={accountStatusTone(group)}>
+        {label}
       </Badge>
       {awaitingRequest ? <span className="text-[11px] leading-4 text-muted-foreground">{t("dashboardQuota.probeDue")}</span> : time && <time dateTime={state.until} className="text-[11px] leading-4 tabular-nums text-muted-foreground">
         {reason === "continuationCooldown" ? t("accounts.reviewAt", { time }) : time}
       </time>}
     </span>
   );
+  let detail: ReactNode;
   if (reason === "reauthRequired") {
     const refreshErrorDetails = formatAdditionalRefreshErrorDetails(account);
     const hasRefreshError = Boolean(account.lastRefreshErrorStatus || account.lastRefreshErrorCode || account.lastRefreshErrorMessage || refreshErrorDetails);
-    if (!hasRefreshError) return status;
-    return (
-      <StatusTooltip content={(
+    if (hasRefreshError) {
+      detail = (
         <div className="grid w-72 max-w-[calc(100vw-2rem)] grid-cols-[4.5rem_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs font-normal leading-5">
           {account.lastRefreshErrorStatus ? <><span className="text-primary-foreground/60">{t("accounts.refreshErrorStatus")}</span><span>{account.lastRefreshErrorStatus}</span></> : null}
           {account.lastRefreshErrorCode ? <><span className="text-primary-foreground/60">{t("accounts.refreshErrorCode")}</span><span className="break-all">{account.lastRefreshErrorCode}</span></> : null}
           {account.lastRefreshErrorMessage ? <><span className="text-primary-foreground/60">{t("accounts.refreshErrorMessage")}</span><span className="break-words">{account.lastRefreshErrorMessage}</span></> : null}
           {refreshErrorDetails ? <><span className="text-primary-foreground/60">{t("accounts.refreshErrorResponse")}</span><span className="max-h-40 overflow-auto whitespace-pre-wrap break-all">{refreshErrorDetails}</span></> : null}
         </div>
-      )}>
-        {status}
-      </StatusTooltip>
-    );
+      );
+    }
+  } else if (awaitingRequest) {
+    detail = t("dashboardQuota.probeHint");
+  } else if (state.until) {
+    const detailKey = reason === "continuationCooldown" ? "accounts.nextReview"
+      : reason === "waitingReset" ? "accounts.quotaCheck" : "accounts.cooldownDeadline";
+    detail = t(detailKey, { time: formatDateTime(state.until, i18n.language) });
   }
-  if (awaitingRequest) return <StatusTooltip content={t("dashboardQuota.probeHint")}>{status}</StatusTooltip>;
-  if (!state.until) return status;
-  const detailKey = reason === "continuationCooldown" ? "accounts.nextReview"
-    : reason === "waitingReset" ? "accounts.quotaCheck" : "accounts.cooldownDeadline";
-  return <StatusTooltip content={t(detailKey, { time: formatDateTime(state.until, i18n.language) })}>{status}</StatusTooltip>;
+  if (label === title && !detail) return status;
+  return <StatusTooltip content={<>{label !== title && <div>{title}</div>}{detail}</>}>{status}</StatusTooltip>;
 }
 
 function formatAdditionalRefreshErrorDetails(account: AccountDTO): string | undefined {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -39,7 +40,23 @@ func TestReasoningOriginBoundaries(t *testing.T) {
 				c    account.Credential
 				want string
 			}{{a, "alpha"}, {same, "alpha"}, {b, "beta"}, {plain, "gamma"}, {account.Credential{ID: 7}, ""}} {
-				got := req.FilterReasoningHistory(body, ReasoningOwner(tc.c, plane), nil)
+				var logs bytes.Buffer
+				got := req.FilterReasoningHistory(body, ReasoningOwner(tc.c, plane), slog.New(slog.NewJSONHandler(&logs, nil)))
+				wantRemoved, wantSummaries := 3, 1
+				if tc.want == "" {
+					wantRemoved = 4
+				}
+				if tc.want == "alpha" {
+					wantSummaries = 0 // Still in its original item, not converted to text.
+				}
+				var entry struct {
+					Removed   int `json:"removed"`
+					Summaries int `json:"summaries_kept"`
+				}
+				if json.Unmarshal(logs.Bytes(), &entry) != nil || entry.Removed != wantRemoved || entry.Summaries != wantSummaries ||
+					strings.Contains(logs.String(), "alpha") || strings.Contains(logs.String(), "note") {
+					t.Fatalf("unexpected filtering diagnostic: %s", logs.String())
+				}
 				var env struct {
 					Input []map[string]any
 					Meta  int64

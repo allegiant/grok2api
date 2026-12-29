@@ -202,6 +202,42 @@ func TestBuildQuotaCatchupRefreshesExpiredWeekAndSkipsCurrentBilling(t *testing.
 	}
 }
 
+func TestBuildQuotaCatchupHonorsCredentialRetryAndKeepsWalking(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+	s, first, adapter := newCredentialRefreshTestService(t, now)
+	s.now = func() time.Time { return now }
+	expired, err := s.accounts.UpdateTokens(ctx, first.ID, first.EncryptedAccessToken, first.EncryptedRefreshToken, now.Add(-time.Minute), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter.refreshErr = &provider.CredentialRefreshError{Status: 403, Code: "oauth_http_403"}
+	if _, err := s.EnsureCredential(ctx, expired, false); err == nil {
+		t.Fatal("expected failed renewal")
+	}
+	held, err := s.accounts.Get(ctx, first.ID)
+	if err != nil || held.RefreshDueAt == nil || !held.RefreshDueAt.After(now) {
+		t.Fatalf("missing future retry: %v", err)
+	}
+	second, _, err := s.accounts.UpsertByIdentity(ctx, accountdomain.Credential{
+		Provider: accountdomain.ProviderBuild, SourceKey: "second", Name: "second", Enabled: true,
+		AuthStatus: accountdomain.AuthStatusActive, EncryptedAccessToken: "active", ExpiresAt: now.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter.billing = accountdomain.Billing{AccountID: second.ID, SyncedAt: now}
+	if next, attempted, err := s.refreshNextBuildQuota(ctx, 0); err != nil || !attempted || next != second.ID || adapter.refreshCount.Load() != 1 {
+		t.Fatalf("early retry or skipped healthy account: next=%d attempted=%v refreshes=%d err=%v", next, attempted, adapter.refreshCount.Load(), err)
+	}
+	now = *held.RefreshDueAt
+	adapter.refreshErr = nil
+	adapter.billing = accountdomain.Billing{AccountID: first.ID, SyncedAt: now}
+	if next, attempted, err := s.refreshNextBuildQuota(ctx, 0); err != nil || !attempted || next != first.ID || adapter.refreshCount.Load() != 2 {
+		t.Fatalf("due retry: next=%d attempted=%v refreshes=%d err=%v", next, attempted, adapter.refreshCount.Load(), err)
+	}
+}
+
 func TestDashboardBlockedRetainsSnapshotAndFallsBackOnlyForBuild(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()

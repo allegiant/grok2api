@@ -5,6 +5,9 @@ const resources = {
   "zh-CN": {
     translation: {
       appName: "Grok2API",
+      accountStatusGroup: {
+        active: "正常", cooldown: "冷却", review: "复核", exhausted: "耗尽", error: "异常", disabled: "停用",
+      },
       webAccountSettings: {
         menu: "账号设置",
         acceptTerms: "接受服务协议",
@@ -1500,6 +1503,9 @@ const resources = {
   en: {
     translation: {
       appName: "Grok2API",
+      accountStatusGroup: {
+        active: "Active", cooldown: "Cooldown", review: "Review", exhausted: "Exhausted", error: "Attention", disabled: "Inactive",
+      },
       webAccountSettings: {
         menu: "Account settings",
         acceptTerms: "Accept terms",

@@ -156,7 +156,7 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 		if len(session.normalCandidates) == 0 {
 			continue
 		}
-		plan, err := s.selector.planCandidateIndexes(ctx, session.values, session.normalCandidates, time.Now().UTC(),
+		plan, err := s.selector.planCandidateIndexes(session.toolPlanContext(ctx, request.longToolHistory), session.values, session.normalCandidates, time.Now().UTC(),
 			s.selector.resolveTierOrder(session.provider, session.upstreamModel, session.quotaMode))
 		if err != nil || plan.Len() == 0 {
 			continue

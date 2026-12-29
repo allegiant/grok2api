@@ -490,6 +490,7 @@ type qualityRequest struct {
 	hostedShell      bool
 	longToolHistory  bool
 	shortFollowup    bool
+	handoffFollowup  bool
 	agentAction      bool
 	agentTools       agentToolSchema
 	compatTools      bool
@@ -569,10 +570,15 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	if results >= 64 && request.declaresFunction && !request.hosted && !request.store &&
 		payload["previous_response_id"] == nil && payload["conversation"] == nil {
 		request.longToolHistory = true
-		if choice := payload["tool_choice"]; (choice == nil || choice == "auto") && !request.afterToolResult {
-			// A new user turn following another short assistant message. No
-			// intervening tool execution, no text retained by the monitor.
-			request.shortFollowup = strings.TrimSpace(previousShortReply(items, 64)) != ""
+		if choice := payload["tool_choice"]; choice == nil || choice == "auto" {
+			if request.afterToolResult {
+				// Only the background monitor can use this signal, and only
+				// after the selector confirms a change of bound account.
+				request.handoffFollowup = pairedClientFunctions(payload["tools"], items)
+			} else {
+				// A new user turn following another short assistant message.
+				request.shortFollowup = strings.TrimSpace(previousShortReply(items, 64)) != ""
+			}
 		}
 	}
 	if request.afterToolResult && !request.hosted {

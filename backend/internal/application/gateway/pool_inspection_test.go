@@ -165,6 +165,26 @@ func TestPoolInspectionBothProviders(t *testing.T) {
 	}
 }
 
+func TestInspectionLimitEventVariants(t *testing.T) {
+	for _, tc := range []struct {
+		event string
+		want  probeOutcome
+	}{
+		{`{"type":"error","code":402}`, probeRecoveryPayment},
+		{`{"type":"error","error":{"code":429}}`, probeRecoveryLimited},
+		{`{"type":"response.failed","response":{"status":"failed","error":{"status_code":"402"}}}`, probeRecoveryPayment},
+		{`{"type":"response.failed","status_code":429}`, probeRecoveryLimited},
+		{`{"type":"error","status":"failed","error":{"code":"insufficient_quota"}}`, probeRecoveryPayment},
+		{`{"type":"response.output_text.delta","delta":"error 402","code":"429"}`, ""},
+		{`{"type":"error","error":{"message":"402","code":"unknown_error"}}`, ""},
+		{`{"type":"error","error":{"code":{"value":402}}}`, ""},
+	} {
+		if got := inspectionStreamLimit([]byte("data: " + tc.event + "\n\n")); got != tc.want {
+			t.Errorf("event %s: got %q, want %q", tc.event, got, tc.want)
+		}
+	}
+}
+
 func TestPoolInspectionRateLimitAndBudget(t *testing.T) {
 	for _, code := range []int{402, 429, 200} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
@@ -184,6 +204,9 @@ func TestPoolInspectionRateLimitAndBudget(t *testing.T) {
 			}
 			if err != nil || used != 1 || len(rows) != 1 || rows[0].Failures != 0 || pause.Before(now.Add(delay)) {
 				t.Fatalf("pause: %v %v %v %v", rows, used, pause, err)
+			}
+			if code == 402 && s.pool.unavailable[rows[0].AccountID].Before(now.Add(defaultFreeQuotaRecoveryPause)) {
+				t.Fatal("routine inspection can reselect a depleted account when the shared pause ends")
 			}
 			s.ConfigurePoolInspection(cfg, func() int { return 0 })
 			s.inspectPool(t.Context(), now.Add(time.Minute))

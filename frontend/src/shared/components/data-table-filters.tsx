@@ -25,6 +25,7 @@ type DataTableFilterOptionGroup = {
 type DataTableFilterOption = {
   value: string;
   label: string;
+  title?: string;
   groups?: DataTableFilterOptionGroup[];
   onGroupsOpenChange?: (open: boolean) => void;
   groupSearch?: { value: string; placeholder: string; onChange: (value: string) => void };
@@ -117,7 +118,7 @@ export function DataTableFilters({ filters }: { filters: DataTableFilter[] }) {
                   <DropdownMenuRadioItem value="__all">{t("common.all")}</DropdownMenuRadioItem>
                   {filter.options.map((option) => {
                     if (!option.groups || option.groups.length === 0) {
-                      return <DropdownMenuRadioItem key={option.value} value={option.value}>{option.label}</DropdownMenuRadioItem>;
+                      return <DropdownMenuRadioItem key={option.value} value={option.value} title={option.title}>{option.label}</DropdownMenuRadioItem>;
                     }
                     const narrowedLabel = option.value === filter.value ? null : findGroupLabel(option.groups, filter.value);
                     return (

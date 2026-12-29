@@ -21,6 +21,53 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
+func TestConsoleInspectionOnlyReadsExistingKeyID(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"existing", 200, consoleHomeHTML(testTeamID, consoleHomeKey(testTeamID, testNewKeyID, false)), testNewKeyID},
+		{"disabled", 200, consoleHomeHTML(testTeamID, consoleHomeKey(testTeamID, testNewKeyID, true)), ""},
+		{"absent", 200, consoleHomeHTML(testTeamID, ""), ""},
+		{"rate limited", 429, "", ""},
+		{"depleted", 402, "", ""},
+		{"forbidden", 403, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var count atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				count.Add(1)
+				if r.Method != http.MethodGet || r.URL.Path != "/" || r.Header.Get(consoleAPIKeyHeader) != "" {
+					t.Error("unexpected request during inspection preparation")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Retry-After", "1200")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			a, c := newConsoleTestAdapter(t, server.URL)
+			store := newRecordingCacheStore()
+			a.SetCredentialCacheStore(store)
+			c.ConsoleAPIKeyID = ""
+			id, err := a.LookupInspectionKeyID(t.Context(), c)
+			if (err != nil) != (tc.status != 200) || id != tc.want || count.Load() != 1 || store.apiKey(c.ID) != "" {
+				t.Fatalf("unexpected discovery result or write: requests=%d err=%v", count.Load(), err)
+			}
+			if (tc.status == 402 || tc.status == 429) && (provider.ErrorHTTPStatusOrZero(err) != tc.status || provider.ErrorRetryAfter(err) != 20*time.Minute) {
+				t.Fatal("limit metadata lost")
+			}
+			c.ConsoleAPIKeyID = testConsoleAPIKeyID
+			if id, err := a.LookupInspectionKeyID(t.Context(), c); err != nil || id != testConsoleAPIKeyID || count.Load() != 1 {
+				t.Fatal("cached account required a network lookup")
+			}
+		})
+	}
+}
+
 type recordingCacheStore struct {
 	mu       sync.Mutex
 	apiKeys  map[uint64]string

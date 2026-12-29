@@ -48,9 +48,23 @@ func (r *AccountRepository) StartContinuationRecovery(ctx context.Context, h acc
 }
 
 func dueContinuationRecoveries(db *gorm.DB, model string, now time.Time) *gorm.DB {
-	return db.Table("account_continuation_recoveries AS h").
+	query := db.Table("account_continuation_recoveries AS h").
 		Joins("JOIN provider_accounts AS a ON a.id = h.account_id").
 		Where("h.upstream_model = ? AND h.next_probe_at <= ? AND a.enabled = ? AND a.auth_status = ?", model, now.UTC(), true, account.AuthStatusActive)
+	if model != inspectedModel {
+		return query
+	}
+	// Pinned verification cannot run against exhausted quota. Leave these
+	// holds due, but do not spend a worker slot or record an inconclusive
+	// attempt. A refreshed balance makes them claimable on the next scan.
+	return query.
+		Where("NOT EXISTS (SELECT 1 FROM account_quota_recovery q WHERE q.account_id = h.account_id)").
+		Where(`NOT EXISTS (SELECT 1 FROM account_quota_windows w
+			WHERE a.provider = ? AND w.account_id = h.account_id AND w.mode = ? AND w.remaining <= 0)`, account.ProviderConsole, "console").
+		Where(`NOT EXISTS (SELECT 1 FROM account_billing_snapshots b
+			WHERE a.provider = ? AND b.account_id = h.account_id AND (
+				(b.credit_usage_percent >= 100 AND (b.usage_period_type <> '' OR b.on_demand_cap > 0))
+				OR (b.monthly_limit > 0 AND b.monthly_limit - b.used <= a.minimum_remaining)))`, account.ProviderBuild)
 }
 
 // Count only work that may be claimed now, including expired leases.
