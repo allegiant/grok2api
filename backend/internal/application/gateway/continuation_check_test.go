@@ -9,11 +9,13 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/clientkey"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
+	"github.com/chenyme/grok2api/backend/internal/infra/runtime/memory"
 	"github.com/chenyme/grok2api/backend/internal/repository"
 )
 
@@ -134,6 +136,90 @@ func TestContinuationConsoleRotation(t *testing.T) {
 	}
 	if !m.observe(now.Add(continuationWindow+time.Second), b, "fresh", zeroTool) {
 		t.Fatal("expired check suppressed fresh observation")
+	}
+}
+
+func TestConsoleReviewWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		selector := NewSelector(nil, memory.NewConcurrencyLimiter(), nil, nil, 0, 0, 0)
+		// No adapter. A claimed review finishes immediately without network I/O.
+		s := NewService(nil, nil, nil, nil, provider.NewRegistry(), selector, nil, 1)
+		s.ConfigureContinuationCheck("verify")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		m := s.continuationCheck
+		go s.RunContinuationCheck(ctx)
+		pending := func(id uint64) bool {
+			synctest.Wait()
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return m.history[id].pending != nil
+		}
+		a := continuationTarget{provider: account.ProviderConsole, id: 1}
+		b := continuationTarget{provider: account.ProviderConsole, id: 2}
+		c := continuationTarget{provider: account.ProviderConsole, id: 3}
+		m.observe(time.Now(), a, "tool", zeroTool)
+		m.observe(time.Now(), b, "missing", missingFunction)
+		m.observe(time.Now(), c, "stopped", shortFollowupStop)
+		m.observe(time.Now(), c, "retry", zeroTool)
+		if !pending(a.id) || pending(b.id) || pending(c.id) {
+			t.Fatal("idle review blocked the explicit failure or ran immediately")
+		}
+		time.Sleep(40 * time.Second)
+		m.consoleActivity(a.id, time.Now())
+		time.Sleep(55 * time.Second)
+		if !pending(a.id) {
+			t.Fatal("review ran during client activity")
+		}
+		time.Sleep(10 * time.Second)
+		if pending(a.id) {
+			t.Fatal("idle review never ran")
+		}
+	})
+}
+
+func TestConsoleReviewWaitsForIdle(t *testing.T) {
+	f, ids := newStallRetryFixture(t)
+	s := f.service
+	m := s.continuationCheck
+	ctx := t.Context()
+	now := time.Now()
+	target := continuationTarget{id: ids[0], provider: account.ProviderConsole}
+	if !m.observe(now, target, "tool", zeroTool) {
+		t.Fatal("missing review")
+	}
+	j := <-m.queue
+	if !s.waitForConsoleIdle(ctx, j, now) {
+		t.Fatal("immediate review competed with the next client turn")
+	}
+	m.consoleActivity(target.id, now.Add(30*time.Second))
+	if !s.waitForConsoleIdle(ctx, j, now.Add(time.Minute)) {
+		t.Fatal("follow-up did not extend the idle period")
+	}
+	release, ok, err := s.selector.concurrency.Acquire(ctx, accountConcurrencyKey(target.id), 2)
+	if !ok || err != nil {
+		t.Fatal(err)
+	}
+	if !s.waitForConsoleIdle(ctx, j, now.Add(2*time.Minute)) {
+		t.Error("review competed with a long-running request")
+	}
+	release()
+	if s.waitForConsoleIdle(ctx, j, now.Add(3*time.Minute)) || !m.current(j, true) {
+		t.Fatal("idle account missed review")
+	}
+	target.id = ids[1]
+	m.observe(now, target, "tool", zeroTool)
+	j = <-m.queue
+	m.observe(now, target, "missed", missingFunction)
+	if s.waitForConsoleIdle(ctx, j, now) || j.signal != missingFunction || len(m.queue) != 0 {
+		t.Fatal("an explicit failure should take priority without a duplicate")
+	}
+	target.id = ids[2]
+	m.observe(now, target, "tool", zeroTool)
+	j = <-m.queue
+	m.observe(now, target, "valid", withSummary)
+	if s.waitForConsoleIdle(ctx, j, now) || m.current(j, false) {
+		t.Fatal("stale review survived new evidence")
 	}
 }
 

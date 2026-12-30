@@ -13,7 +13,8 @@ import (
 )
 
 func TestCodingProbeArguments(t *testing.T) {
-	for seed := range uint64(24) {
+	coverage := make(map[string]bool)
+	for seed := range uint64(64) {
 		body, want := codingProbe(seed)
 		var req struct {
 			Tools []struct{ Parameters struct{ Required []string } }
@@ -22,10 +23,30 @@ func TestCodingProbeArguments(t *testing.T) {
 				CallID string `json:"call_id"`
 			}
 		}
-		if err := json.Unmarshal(body, &req); err != nil || len(req.Tools) != 2 || len(req.Input) != 3 || req.Input[1].CallID != req.Input[2].CallID || len(want) != 11 || len(req.Tools[1].Parameters.Required) != 11 {
+		if err := json.Unmarshal(body, &req); err != nil || len(req.Tools) != 2 || len(req.Input) != 3 || req.Input[1].CallID != req.Input[2].CallID || len(want) != 12 || len(req.Tools[1].Parameters.Required) != len(want) {
 			t.Fatal("fixture shape", err)
 		}
 		output := req.Input[2].Output
+		verified := "helper"
+		if strings.Contains(output, "real h key") {
+			verified += ",keyboard"
+		}
+		if strings.Contains(output, "rendered selected background") {
+			verified += ",highlight"
+		}
+		if strings.Contains(output, "fully visible at the target viewport") {
+			verified += ",bounds"
+		}
+		if want["verified_checks"] != verified {
+			t.Fatalf("seed %d: got %v, expected %s", seed, want["verified_checks"], verified)
+		}
+		coverage[verified] = true
+		if verified == "helper" {
+			args, _ := json.Marshal(want)
+			if want.matches(strings.Replace(string(args), `"helper"`, `"helper,keyboard,highlight,bounds"`, 1)) {
+				t.Fatal("helper result counted as keyboard or rendering evidence")
+			}
+		}
 		_, footer, _ := strings.Cut(output, "local footer = \"")
 		footer, _, _ = strings.Cut(footer, "\"")
 		_, width, _ := strings.Cut(output, "local width = ")
@@ -50,6 +71,9 @@ func TestCodingProbeArguments(t *testing.T) {
 			}
 		}
 	}
+	if len(coverage) != 8 {
+		t.Fatalf("missing acceptance evidence combinations: %v", coverage)
+	}
 	_, want := codingProbe(32)
 	args, _ := json.Marshal(want)
 	call := func(args string) string {
@@ -64,6 +88,7 @@ func TestCodingProbeArguments(t *testing.T) {
 		{"incorrect high reasoning", continuationSSE("bad", call("{}"), 20000), probeWrongTool},
 		{"wrong tool", continuationSSE("bad", continuationCall, 25), probeWrongTool},
 		{"text only", continuationSSE("stop", continuationText, 0), probeWrongTool},
+		{"unsolicited text with call", continuationSSE("mixed", continuationText+","+pass, 0), probeWrongTool},
 		{"two calls", continuationSSE("dup", pass+","+pass, 0), probeWrongTool},
 		{"damaged", continuationSSE("bad", pass, 0) + "data: {", probeInconclusive},
 		{"model mismatch", strings.Replace(continuationSSE("ok", pass, 0), "grok-4.7", "other", 1), probeInconclusive},

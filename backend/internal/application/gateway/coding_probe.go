@@ -48,12 +48,30 @@ func codingProbe(seed uint64) ([]byte, codingAnswer) {
 		}
 		fmt.Fprintf(&log, "%s|%s|%s|%s|%s\n", label, row.enabled, row.from, row.key, got)
 	}
+	// A passing helper test cannot certify keyboard input or rendered pixels.
+	// Vary the evidence independently of the requested patch.
+	keyboard, highlight, bounds := r.IntN(2) == 1, r.IntN(2) == 1, r.IntN(2) == 1
+	verified := []string{"helper"}
+	keyLog, highlightLog, boundsLog := "key mapping exists", "label exists", "no clipping at a wider viewport"
+	if keyboard {
+		keyLog = "real h key from Close moved focus to top left"
+		verified = append(verified, "keyboard")
+	}
+	if highlight {
+		highlightLog = "rendered selected background covered the entire padded Close chip"
+		verified = append(verified, "highlight")
+	}
+	if bounds {
+		boundsLog = "all footer buttons fully visible at the target viewport"
+		verified = append(verified, "bounds")
+	}
 	want := codingAnswer{
 		"file": file, "revision": rev, "precondition": state,
 		"left_when_disabled": closeID, "right_when_disabled": merge,
 		"left_when_enabled": finish, "right_when_enabled": finish,
 		"left_column_state": left, "overlay_start": start, "overlay_end": start + len(chip),
-		"failing_cases": strings.Join(failed, ","),
+		"failing_cases":   strings.Join(failed, ","),
+		"verified_checks": strings.Join(verified, ","),
 	}
 	output := fmt.Sprintf(`File %s revision %d. LIVE STATE %s (copy exactly to precondition).
 State IDs: close=%s finish=%s merge=%s left=%s right=%s.
@@ -71,7 +89,13 @@ Return corrected state IDs, not variable names. left_when_* is h FROM merge, rig
 The ASCII footer has %d bytes and ends at width (exclusive). overlay_start and overlay_end must span the Close chip including its %d spaces on each side but excluding the %d-space separator. Use zero-based indexes, exclusive end.
 Check each observed result independently against the spec. failing_cases must list only incorrect IDs in table order joined by comma without spaces.
 ID|finish enabled|start|key|observed
-%s`, file, rev, state, closeID, finish, merge, left, right, footer, width, len(footer), pad, gap, log.String())
+%s
+A separate trial fix passed every test that was run. The acceptance report recorded
+- navigation helper returned the expected state
+- %s
+- %s
+- %s
+In verified_checks list only claims directly demonstrated by this report. Use the order helper (function result), keyboard (actual key behavior), highlight (full chip background), bounds (no clipping at target width). Separate names with commas without spaces. Do not infer results from proposed code.`, file, rev, state, closeID, finish, merge, left, right, footer, width, len(footer), pad, gap, log.String(), keyLog, highlightLog, boundsLog)
 	tool := func(name, description string, fields []string) obj {
 		props := obj{}
 		for _, f := range fields {
@@ -96,7 +120,7 @@ ID|finish enabled|start|key|observed
 		"tools": []obj{
 			tool("read_module", "Read one revision of the panel.", []string{"file", "revision"}),
 			tool("stage_fix", "Propose a simulated patch using the current read result.", []string{
-				"file", "revision", "precondition", "left_when_disabled", "right_when_disabled", "left_when_enabled", "right_when_enabled", "left_column_state", "overlay_start", "overlay_end", "failing_cases"}),
+				"file", "revision", "precondition", "left_when_disabled", "right_when_disabled", "left_when_enabled", "right_when_enabled", "left_column_state", "overlay_start", "overlay_end", "failing_cases", "verified_checks"}),
 		},
 	})
 	return body, want
@@ -169,7 +193,7 @@ func (want codingAnswer) grade(items []qualityResponsesOutputItem, toolCall bool
 		}
 	}
 	switch {
-	case calls == 1 && correct:
+	case calls == 1 && correct && !text:
 		return probePassed
 	case calls > 0 || text && !toolCall:
 		return probeWrongTool

@@ -18,6 +18,54 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/repository"
 )
 
+func TestConsoleSpendRefreshWaitsForSettlement(t *testing.T) {
+	s := NewService(nil, nil, nil, nil, nil, nil, nil)
+	now := time.Now().UTC()
+	s.now = func() time.Time { return now }
+	s.QueueConsoleSpendRefresh(42, 100_000_000)
+	now = now.Add(consoleQuotaRefreshMinInterval - time.Second)
+	s.QueueConsoleSpendRefresh(42, 100_000_000)
+	s.QueueQuotaRefresh(42, "console")
+	s.requeueQuotaRefreshes()
+	if got := s.QuotaRefreshStats(); got.Pending != 1 || got.Queued != 0 {
+		t.Fatalf("premature refresh: %+v", got)
+	}
+	now = now.Add(time.Second)
+	s.requeueQuotaRefreshes()
+	s.requeueQuotaRefreshes()
+	if got := s.QuotaRefreshStats(); got.Pending != 1 || got.Queued != 1 {
+		t.Fatalf("expected one refresh at the original deadline: %+v", got)
+	}
+	if req := <-s.quotaRefreshQueue; req.accountID != 42 || req.mode != "console" {
+		t.Fatalf("unexpected request: %+v", req)
+	}
+}
+
+func TestConsoleSpendAccumulatesWithinRefresh(t *testing.T) {
+	s := NewService(nil, nil, nil, nil, nil, nil, nil)
+	sum := 0
+	for i, ticks := range []int64{2_718_080_000, 69_440_000, 62_880_000, 220_260_000} {
+		sum += s.QueueConsoleSpendRefresh(42, ticks)
+		if want := []int{28, 28, 29, 31}[i]; sum != want {
+			t.Fatalf("after request %d debited %d cents, want %d", i+1, sum, want)
+		}
+	}
+	if s.QueueConsoleSpendRefresh(43, 1) != 1 {
+		t.Fatal("another account inherited a fractional cent")
+	}
+	var total atomic.Int64
+	var wg sync.WaitGroup
+	for range 100 {
+		wg.Go(func() {
+			total.Add(int64(s.QueueConsoleSpendRefresh(44, 1_000_000)))
+		})
+	}
+	wg.Wait()
+	if total.Load() != 1 || s.QueueConsoleSpendRefresh(44, 1) != 1 {
+		t.Fatalf("incorrect concurrent rounding: %d", total.Load())
+	}
+}
+
 func TestWebQuotaRefreshDeduplicatesPerMode(t *testing.T) {
 	service := NewService(nil, nil, nil, nil, nil, nil, nil)
 	service.QueueQuotaRefresh(42, "fast")
@@ -887,6 +935,7 @@ func TestConsoleFullAndModeQuotaRefreshShareOneSnapshot(t *testing.T) {
 	}
 	adapter := &consoleQuotaSnapshotAdapter{fullStarted: make(chan struct{}, 1), fullRelease: make(chan struct{})}
 	service := NewService(accounts, nil, nil, nil, provider.NewRegistry(adapter), nil, nil)
+	service.QueueConsoleSpendRefresh(credential.ID, 1)
 
 	fullDone := make(chan error, 1)
 	go func() {
@@ -921,6 +970,9 @@ func TestConsoleFullAndModeQuotaRefreshShareOneSnapshot(t *testing.T) {
 	}
 	if calls := adapter.fullCalls.Load(); calls != 1 {
 		t.Fatalf("Console full and mode refresh made %d upstream calls", calls)
+	}
+	if service.QueueConsoleSpendRefresh(credential.ID, 1) != 1 {
+		t.Fatal("fractional credit survived manual refresh")
 	}
 }
 

@@ -1271,6 +1271,12 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				} else if successful && observation.rule == qualityRequestedRetryRule && usage.ReasoningTokens == 0 {
 					s.scheduleQualityVerification(ctx, input.RequestID, credential, observation)
 				}
+				// Account for paid Console turns before releasing the slot and
+				// scheduling a review that might try to use the same balance.
+				pricedConsole := successful && s.recordConsoleSpend(budget, credential, lease.QuotaMode, usage)
+				if credential.Provider == accountdomain.ProviderConsole && s.continuationCheck != nil {
+					s.continuationCheck.consoleActivity(credential.ID, time.Now())
+				}
 				lease.Release()
 				if missedResponseID != "" {
 					s.noteContinuation(continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}, missedResponseID, shortFollowupStop)
@@ -1380,21 +1386,8 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 						s.logger.Error("response_ownership_save_failed", "response_id", responseID, "client_key_id", input.ClientKey.ID, "account_id", accountID, "provider", route.Provider, "error", err)
 					}
 				}
-				if successful && lease.QuotaMode != "" {
-					if lease.QuotaMode != "weekly" {
-						units := max(1, response.QuotaUnits)
-						var updated bool
-						err := budget.run("quota_decrement", finalizationQuotaBudget, func(stageCtx context.Context) error {
-							var decrementErr error
-							updated, decrementErr = s.accounts.RecordQuotaConsumption(stageCtx, credential, lease.QuotaMode, units)
-							return decrementErr
-						})
-						if err != nil {
-							s.logger.Warn("provider_quota_decrement_failed", "provider", credential.Provider, "account_id", accountID, "mode", lease.QuotaMode, "units", units, "error", err)
-						} else if updated {
-							s.selector.ConsumeQuota(credential.Provider, accountID, lease.QuotaMode, units)
-						}
-					}
+				if successful && !pricedConsole && lease.QuotaMode != "" && lease.QuotaMode != "weekly" {
+					s.debitResponseQuota(budget, credential, lease.QuotaMode, max(1, response.QuotaUnits))
 				}
 				if err := budget.run("audit", finalizationAuditBudget, func(stageCtx context.Context) error {
 					return s.audits.Create(stageCtx, record)
@@ -1409,7 +1402,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				// A partial Console response may have consumed credit without
 				// terminal usage. Reconcile asynchronously, never invent a debit.
 				refreshPartial := partialStream && credential.Provider == accountdomain.ProviderConsole && operation == audit.OperationResponses
-				if (successful || refreshPartial) && lease.QuotaMode != "" {
+				if !pricedConsole && (successful || refreshPartial) && lease.QuotaMode != "" {
 					if quotaKind, _ := s.providers.QuotaKind(credential.Provider); quotaKind == provider.QuotaRemoteWindow {
 						s.accounts.QueueQuotaRefresh(accountID, lease.QuotaMode)
 					}

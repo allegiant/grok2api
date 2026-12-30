@@ -69,6 +69,118 @@ func (a meteredConsoleAdapter) Definition() provider.Definition {
 	return d
 }
 
+func TestConsoleToolTurnBudgetDebit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ticks int64
+		cents int
+	}{
+		{"over budget", 10_876_280_000, 109},
+		{"cached edit", 2_959_360_000, 30},
+		{"cached test", 2_775_520_000, 28},
+		{"exact", 200_000_000, 2},
+		{"subcent", 69_440_000, 1},
+		{"missing price", 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f, ids := newStallRetryFixture(t)
+			s := f.service
+			s.providers = provider.NewRegistry(f.adapter, meteredConsoleAdapter{budgetConsoleAdapter{inspectionConsoleAdapter{f.adapter}}})
+			now := time.Now().UTC()
+			for _, id := range ids {
+				if err := f.accounts.SaveQuotaWindows(ctx, id, "", now, []account.QuotaWindow{{
+					AccountID: id, Mode: "console", Remaining: 100, Total: 100, Source: account.QuotaSourceUpstream, SyncedAt: &now,
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				f.adapter.responses[id] = []scriptedBuildResponse{{status: 200, body: continuationSSE("usage", continuationText, 123)}}
+			}
+			input := Input{ClientKey: f.key, PublicModel: "Console/grok-4.7", RequestID: "console-spend", PromptCacheSeed: "session", Streaming: true, Body: []byte(toolHandoffBody(3))}
+			r, err := s.CreateResponse(ctx, input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Body.Close()
+			if _, err := io.ReadAll(r.Body); err != nil {
+				t.Fatal(err)
+			}
+			r.Finalize(Usage{Reported: true, InputTokens: 266171, CachedInputTokens: 1152, OutputTokens: 2200, CostInUSDTicks: tc.ticks}, "usage", "")
+			calls := f.adapter.Attempts()
+			if len(calls) != 1 {
+				t.Fatalf("unexpected calls: %v", calls)
+			}
+			id := calls[0]
+			windows, err := f.accounts.GetQuotaWindows(ctx, []uint64{id})
+			if err != nil || len(windows[id]) != 1 || windows[id][0].Remaining != max(0, 100-tc.cents) {
+				t.Errorf("expected %d cents left, got %+v, %v", max(0, 100-tc.cents), windows[id], err)
+			}
+			key := accountQuotaConsumptionKey{accountID: id, mode: "console"}
+			if got := s.selector.quotaConsumptionSnapshot(account.ProviderConsole)[key]; got != tc.cents {
+				t.Errorf("selector spent %d cents, want %d", got, tc.cents)
+			}
+			rows, _, err := f.audits.List(ctx, 0, 10)
+			if err != nil || len(rows) != 1 || rows[0].CostInUSDTicks != tc.ticks {
+				t.Errorf("expected unrounded cost %d, got %+v, %v", tc.ticks, rows, err)
+			}
+			if stats := s.accounts.QuotaRefreshStats(); stats.Pending != 1 || (stats.Queued == 1) != (tc.ticks == 0) {
+				t.Errorf("unexpected quota refresh for %d cents: %+v", tc.cents, stats)
+			}
+			if tc.cents >= 100 {
+				// The next tool result has the same session binding. Do not
+				// spend an extra upstream attempt discovering a known overrun.
+				input.RequestID = "console-followup"
+				input.Body = []byte(toolHandoffBody(4))
+				next, err := s.CreateResponse(ctx, input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer next.Body.Close()
+				if _, err := io.ReadAll(next.Body); err != nil {
+					t.Fatal(err)
+				}
+				next.Finalize(Usage{Reported: true, OutputTokens: 10}, "followup", "")
+				if got := f.adapter.Attempts(); len(got) != 2 || got[1] == id {
+					t.Fatalf("reused exhausted account: %v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestConsoleReviewOnlyDebitsUpstreamQuota(t *testing.T) {
+	ctx := t.Context()
+	f, ids := newStallRetryFixture(t)
+	s := f.service
+	s.providers = provider.NewRegistry(f.adapter, meteredConsoleAdapter{budgetConsoleAdapter{inspectionConsoleAdapter{f.adapter}}})
+	id := ids[0]
+	now := time.Now().UTC()
+	if err := f.accounts.SaveQuotaWindows(ctx, id, "", now, []account.QuotaWindow{{
+		AccountID: id, Mode: "console", Remaining: 60, Total: 100, Source: account.QuotaSourceUpstream, SyncedAt: &now,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	wire := strings.Replace(continuationSSE("check", continuationText, 0), `"input_tokens"`, `"cost_in_usd_ticks":2775520000,"input_tokens"`, 1)
+	f.adapter.responses[id] = []scriptedBuildResponse{
+		{status: 200, body: strings.Replace(wire, "response.completed", "response.in_progress", 1)},
+		{status: 200, body: wire},
+	}
+	target := continuationTarget{provider: account.ProviderConsole, id: id, quota: "console"}
+	for _, want := range []int{60, 32} {
+		s.probeContinuation(ctx, target, pinnedContinuationCheck, zeroTool)
+		windows, err := f.accounts.GetQuotaWindows(ctx, []uint64{id})
+		if err != nil || len(windows[id]) != 1 || windows[id][0].Remaining != want {
+			t.Fatalf("expected %d cents left, got %+v, %v", want, windows[id], err)
+		}
+	}
+	if rows, _, err := f.audits.List(ctx, 0, 10); err != nil || len(rows) != 0 {
+		t.Errorf("review created a client audit: %v, %v", rows, err)
+	}
+	if stats := s.accounts.QuotaRefreshStats(); stats.Pending != 1 || stats.Queued != 0 {
+		t.Errorf("unexpected review reconciliation: %+v", stats)
+	}
+}
+
 func TestConsoleShortToolTurnWithInterruptedOutput(t *testing.T) {
 	for _, tc := range []struct {
 		name, code, body string

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"slices"
@@ -120,6 +121,7 @@ type buildBotFlagIndexRepository interface {
 }
 
 type quotaRefreshState struct {
+	roundedTicks        int64 // Fraction already covered by the last whole-cent debit.
 	generation          uint64
 	publishedGeneration uint64
 	sharedGeneration    uint64
@@ -3160,6 +3162,9 @@ func (s *Service) refreshQuota(ctx context.Context, id uint64) (quotaRefreshResu
 	if err := s.accounts.ReplaceQuotaWindows(ctx, id, snapshot.Tier, snapshot.SyncedAt, snapshot.Windows); err != nil {
 		return quotaRefreshResult{}, err
 	}
+	if value.Provider == accountdomain.ProviderConsole {
+		s.resetConsoleRounding(id)
+	}
 	return quotaRefreshResult{Credential: value, Windows: snapshot.Windows}, nil
 }
 
@@ -3416,6 +3421,7 @@ func (s *Service) refreshQuotaMode(ctx context.Context, id uint64, mode string) 
 		if err := s.accounts.ReplaceQuotaWindows(ctx, id, tier, syncedAt, windows); err != nil {
 			return quotaRefreshResult{}, err
 		}
+		s.resetConsoleRounding(id)
 	} else if err := s.accounts.SaveQuotaWindows(ctx, id, tier, syncedAt, windows); err != nil {
 		return quotaRefreshResult{}, err
 	}
@@ -3513,12 +3519,35 @@ func quotaRecoveryDueAt(window accountdomain.QuotaWindow, now time.Time, exhaust
 
 // QueueQuotaRefresh asynchronously refreshes the remote quota window after a successful request.
 func (s *Service) QueueQuotaRefresh(id uint64, mode string) {
+	s.queueQuotaRefresh(id, mode, 0)
+}
+
+// Manual sync and rate-limit reconciliation can replace the balance before
+// the pending refresh runs. No prior fractional credit applies to a new snapshot.
+func (s *Service) resetConsoleRounding(id uint64) {
+	s.quotaRefreshMu.Lock()
+	defer s.quotaRefreshMu.Unlock()
+	if state := s.quotaRefreshes[strconv.FormatUint(id, 10)+":console"]; state != nil {
+		state.roundedTicks = 0
+	}
+}
+
+// QueueConsoleSpendRefresh returns the additional whole cents to debit while
+// /usage is settling. The pending batch rounds up once, even for concurrent turns.
+func (s *Service) QueueConsoleSpendRefresh(id uint64, ticks int64) int {
+	if ticks <= 0 {
+		return 0
+	}
+	return s.queueQuotaRefresh(id, "console", ticks)
+}
+
+func (s *Service) queueQuotaRefresh(id uint64, mode string, spentTicks int64) int {
 	mode = strings.TrimSpace(mode)
 	if isWebImagineQuotaMode(mode) {
 		mode = accountdomain.QuotaGroupWebImagine
 	}
 	if id == 0 || (!isConsoleUsageQuotaMode(mode) && mode != "weekly" && mode != accountdomain.QuotaGroupWebImagine && !isWebChatQuotaMode(mode)) {
-		return
+		return 0
 	}
 	key := strconv.FormatUint(id, 10) + ":" + mode
 	s.quotaRefreshMu.Lock()
@@ -3532,6 +3561,23 @@ func (s *Service) QueueQuotaRefresh(id uint64, mode string) {
 		state = &quotaRefreshState{}
 		s.quotaRefreshes[key] = state
 	}
+	cents := 0
+	if spentTicks > 0 {
+		// Keep the first pending deadline under sustained traffic. A new
+		// snapshot starts a fresh batch, with no credit from older turns.
+		if !state.pending && !state.queued && !state.running {
+			state.roundedTicks = 0
+			if due := now.Add(consoleQuotaRefreshMinInterval); state.nextAttemptAt.Before(due) {
+				state.nextAttemptAt = due
+			}
+		}
+		const ticksPerCent = 100_000_000
+		net := spentTicks - state.roundedTicks
+		if net > 0 {
+			cents = int(min(1+(net-1)/ticksPerCent, math.MaxInt))
+		}
+		state.roundedTicks = (ticksPerCent - net%ticksPerCent) % ticksPerCent
+	}
 	state.generation++
 	state.pending = true
 	enqueued := state.queued || state.running || now.Before(state.nextAttemptAt) || s.enqueueQuotaRefreshLocked(quotaRefreshRequest{key: key, accountID: id, mode: mode}, state)
@@ -3541,6 +3587,7 @@ func (s *Service) QueueQuotaRefresh(id uint64, mode string) {
 		s.logger.Warn("quota_refresh_queue_full", "account_id", id, "mode", mode)
 		s.wakeQuotaRefreshRecovery()
 	}
+	return cents
 }
 
 func (s *Service) enqueueQuotaRefreshLocked(request quotaRefreshRequest, state *quotaRefreshState) bool {

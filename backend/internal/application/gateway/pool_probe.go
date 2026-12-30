@@ -148,7 +148,7 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 				"previous_result", previousResult, "result", item.Verdict(),
 				"early", early, "previous_passes", previousPasses, "previous_pass_age_s", previousAge,
 				"current", changed, "passes", item.Passes, "failures", item.Failures, "paused", !pause.IsZero(),
-				"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
+				"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens, probeCost(usage))
 		}
 		if !coding && changed && ctx.Err() == nil && m.cooldown && confirmFailure && outcome == probeWrongTool {
 			s.coolContinuation(final, t)
@@ -175,6 +175,7 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 		item.LastProbe = now
 	}
 	outcome, usage, limits = sendPoolProbe(ctx, adapter, cred, body, grade, minimum)
+	s.recordConsoleSpend(newFinalizationBudget(string(audit.OperationResponses), string(cred.Provider)), cred, t.quota, usage)
 	if ctx.Err() != nil {
 		outcome = probeInconclusive
 	}

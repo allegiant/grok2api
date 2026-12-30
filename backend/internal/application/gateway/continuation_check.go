@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"sync"
@@ -16,7 +17,10 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/pkg/resultcache"
 )
 
-const continuationWindow = 15 * time.Minute
+const (
+	continuationWindow = 15 * time.Minute
+	consoleReviewIdle  = time.Minute
+)
 
 type continuationSample struct {
 	invalid, tool, incomplete, eligible, firstTurn bool
@@ -63,10 +67,11 @@ type continuationHistory struct {
 	pending    *continuationJob
 }
 type continuationJob struct {
-	target  continuationTarget
-	at      time.Time
-	signal  continuationSignal
-	started bool // Protected by continuationMonitor.mu. The trigger is immutable after claim.
+	target    continuationTarget
+	at        time.Time
+	idleSince time.Time
+	signal    continuationSignal
+	started   bool // Protected by continuationMonitor.mu. The trigger is immutable after claim.
 }
 type continuationMonitor struct {
 	mu       sync.Mutex
@@ -215,8 +220,15 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 		signal == zeroTool && (t.provider == account.ProviderConsole || repeat)
 	if now.Before(h.retryAt) {
 		// Upgrade a waiting job in place without consuming a second probe.
-		if j := h.pending; strong && j != nil && !j.started && j.signal.needsCorroboration() {
-			j.signal, j.target = signal, t
+		if j := h.pending; j != nil && !j.started {
+			// A zero-reasoning tool on retry must not postpone a review
+			// that was already queued for stopping before the required work.
+			console := t.provider == account.ProviderConsole
+			upgrade := strong && j.signal.needsCorroboration() && !(console && signal == zeroTool)
+			expedite := console && j.signal == zeroTool && signal != zeroTool && (strong || signal == shortFollowupStop)
+			if upgrade || expedite {
+				j.signal, j.target = signal, t
+			}
 		}
 		return false
 	}
@@ -233,7 +245,7 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 	// Never borrow a previous turn's evidence from another account.
 	// Reserve half of the bounded queue for explicit failures.
 	if (strong || signal.needsCorroboration() && len(m.queue) < cap(m.queue)/2) && h.pending == nil {
-		j := &continuationJob{target: t, at: now, signal: signal}
+		j := &continuationJob{target: t, at: now, idleSince: now, signal: signal}
 		select {
 		case m.queue <- j:
 			h.pending = j
@@ -254,12 +266,44 @@ func (m *continuationMonitor) current(j *continuationJob, finish bool) bool {
 	if h.pending != j {
 		return false
 	}
-	if finish {
+	current := time.Since(j.at) < continuationWindow
+	if finish || !current {
 		m.history[j.target.id] = continuationHistory{retryAt: h.retryAt}
 	} else {
 		j.started = true
 	}
-	return time.Since(j.at) < continuationWindow
+	return current
+}
+
+// Track foreground completion separately from the original evidence timestamp.
+// Continued activity must never extend the lifetime of a pending check.
+func (m *continuationMonitor) consoleActivity(id uint64, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j := m.history[id].pending; j != nil && !j.started && j.signal == zeroTool && j.idleSince.Before(now) {
+		j.idleSince = now
+	}
+}
+
+// A metered tool call can be correct with zero reasoning. Give the next client
+// turn the slot and the balance before spending either on a generated probe.
+func (s *Service) waitForConsoleIdle(ctx context.Context, j *continuationJob, now time.Time) bool {
+	m := s.continuationCheck
+	m.mu.Lock()
+	id := j.target.id
+	wait := j.target.provider == account.ProviderConsole && j.signal == zeroTool &&
+		m.history[id].pending == j && now.Sub(j.at) < continuationWindow
+	recent := now.Sub(j.idleSince) < consoleReviewIdle
+	m.mu.Unlock()
+	if !wait || recent {
+		return wait
+	}
+	active, err := s.selector.concurrency.Current(ctx, accountConcurrencyKey(id))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// A foreground turn may have finished while the limiter was queried.
+	return m.history[id].pending == j && j.signal == zeroTool &&
+		(err != nil || active > 0 || now.Sub(j.idleSince) < consoleReviewIdle)
 }
 
 func (s *Service) RunContinuationCheck(ctx context.Context) error {
@@ -270,6 +314,11 @@ func (s *Service) RunContinuationCheck(ctx context.Context) error {
 	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	// Keep deferred reviews bounded and off the live queue. No sleeping
+	// workers or per-account timers, and unrelated checks can run immediately.
+	waiting := make([]*continuationJob, 0, cap(m.queue))
+	recheck := time.NewTicker(5 * time.Second)
+	defer recheck.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -282,8 +331,27 @@ func (s *Service) RunContinuationCheck(ctx context.Context) error {
 				}
 			}
 			m.mu.Unlock()
+		case <-recheck.C:
+			// Admit at most one idle review per tick. A batch of slow probes
+			// must not monopolize the worker ahead of explicit failures.
+			for i, j := range waiting {
+				if len(m.queue) != 0 {
+					break
+				}
+				if !s.waitForConsoleIdle(ctx, j, time.Now()) {
+					waiting = append(waiting[:i], waiting[i+1:]...)
+					s.runContinuationJob(ctx, j)
+					break
+				}
+			}
 		case j := <-m.queue:
-			s.runContinuationJob(ctx, j)
+			if !s.waitForConsoleIdle(ctx, j, time.Now()) {
+				s.runContinuationJob(ctx, j)
+			} else if len(waiting) < cap(waiting) {
+				waiting = append(waiting, j)
+			} else {
+				m.current(j, true)
+			}
 		}
 	}
 }
@@ -293,6 +361,7 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 	if !m.current(j, false) || ctx.Err() != nil {
 		return
 	}
+	queueWait := time.Since(j.at)
 	check, attempts := s.verifyContinuation(ctx, j.target, j)
 	result, usage := check.outcome, check.usage
 	current := m.current(j, true)
@@ -300,10 +369,18 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 		s.pool.recordPass(ctx, j.target)
 	}
 	s.logger.Info("continuation_check_result", "account_id", j.target.id, "provider", j.target.provider,
-		"signal", j.signal, "outcome", result, "attempts", attempts, "current", current, "input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens)
+		"signal", j.signal, "outcome", result, "attempts", attempts, "current", current, "queue_wait_ms", queueWait.Milliseconds(),
+		"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens, probeCost(usage))
 	if current && ctx.Err() == nil && m.cooldown && result == probeWrongTool {
 		s.coolContinuation(ctx, j.target)
 	}
+}
+
+func probeCost(usage Usage) slog.Attr {
+	if !usage.Reported || usage.CostInUSDTicks <= 0 {
+		return slog.Attr{}
+	}
+	return slog.Int64("cost_in_usd_ticks", usage.CostInUSDTicks)
 }
 
 type continuationResult struct {
@@ -330,7 +407,7 @@ func (s *Service) verifyContinuation(ctx context.Context, t continuationTarget, 
 	}
 	s.logger.Info("continuation_check_retry", "account_id", t.id, "provider", t.provider, "recovery", job == nil,
 		"first_attempt_ms", time.Since(started).Milliseconds(), "retry_timeout_ms", thinkingRecoveryTimeout.Milliseconds(),
-		"outcome", result.outcome, "input_tokens", result.usage.InputTokens, "output_tokens", result.usage.OutputTokens, "reasoning_tokens", result.usage.ReasoningTokens)
+		"outcome", result.outcome, "input_tokens", result.usage.InputTokens, "output_tokens", result.usage.OutputTokens, "reasoning_tokens", result.usage.ReasoningTokens, probeCost(result.usage))
 	result, _ = s.probeContinuation(ctx, t, mode, signal)
 	return result, 2
 }
@@ -401,6 +478,7 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 	}
 	sample := &continuationSample{}
 	grade, usage, retry := scanGeneratedInventory(raw, body, want, sample, 25000)
+	s.recordConsoleSpend(newFinalizationBudget(string(audit.OperationResponses), string(c.Provider)), c, t.quota, usage)
 	if !fixed {
 		return continuationResult{outcome: grade, usage: usage}, retry
 	}

@@ -613,6 +613,7 @@ func noteResponsesReasoningItem(state *qualityScanState, item qualityResponsesOu
 
 type qualityResponsesUsage struct {
 	provider.ResponseCacheUsage
+	CostInUSDTicks         int64 `json:"cost_in_usd_ticks"`
 	InputTokens            int64 `json:"input_tokens"`
 	InputTokensCamel       int64 `json:"inputTokens"`
 	OutputTokens           int64 `json:"output_tokens"`
@@ -644,6 +645,9 @@ func (state *qualityScanState) observeResponsesUsage(u *qualityResponsesUsage, c
 		output = u.CompletionTokens
 	}
 	state.usage.Reported = true
+	if completed {
+		state.usage.CostInUSDTicks = u.CostInUSDTicks
+	}
 	state.usage.InputTokens = max(u.InputTokens, u.InputTokensCamel)
 	if cached := u.CachedTokens(); cached != nil {
 		state.usage.CachedInputTokens = *cached
