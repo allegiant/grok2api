@@ -303,6 +303,71 @@ func TestGatewayErrorMapsDisallowedModelWithoutCallingItUpstreamUnavailable(t *t
 	}
 }
 
+func TestGuardSummaryHandoff(t *testing.T) {
+	const prefix = `data: {"type":"response.created","sequence_number":1,"response":{"id":"resp_live","output":[]}}
+
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"reasoning"}}
+
+data: {"type":"response.reasoning_summary_text.delta","sequence_number":3,"output_index":0,"delta":"early"}
+
+`
+	const second = `data: {"type":"response.reasoning_summary_text.delta","sequence_number":4,"output_index":0,"delta":"next"}
+
+`
+	const tail = `data: {"type":"response.reasoning_summary_text.done","sequence_number":5,"output_index":0,"text":"finished"}
+
+data: {"type":"response.output_item.added","sequence_number":6,"output_index":1,"item":{"type":"function_call","call_id":"call","name":"lookup","arguments":"{}"}}
+
+data: {"type":"response.completed","sequence_number":7,"response":{"status":"completed","usage":{"output_tokens":19,"output_tokens_details":{"reasoning_tokens":13}}}}
+
+`
+	for _, blocked := range []bool{true, false} {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		send := guardSummary(ctx, "grok-4.7")
+		pulse := guardHeartbeat(ctx, streamProtocolResponses)
+		if blocked {
+			if err := pulse(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := send([]byte(prefix)); err != nil {
+			t.Fatal(err)
+		}
+		if !rec.Flushed || rec.Header().Get("Content-Type") != "text/event-stream" || !strings.Contains(rec.Body.String(), "early") {
+			t.Fatal("summary not flushed")
+		}
+		if err := pulse(); err != nil {
+			t.Fatal(err)
+		}
+		if err := send([]byte(second)); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			writeGatewayError(ctx, &gateway.UpstreamFailure{HTTPStatus: 422, Code: "zero_reasoning", PublicMessage: "blocked"})
+			if wire := rec.Body.String(); !strings.Contains(wire, `"sequence_number":5`) || !strings.Contains(wire, "zero_reasoning") || strings.Contains(wire, "resp_abort") || !strings.Contains(wire, "response.failed") || strings.Contains(wire, "lookup") {
+				t.Fatalf("invalid rejection: %s", wire)
+			}
+			continue
+		}
+		finalized := false
+		res := &gateway.Result{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(prefix + second + tail)),
+			MarkFirstToken: func() { t.Fatal("timed first token twice") },
+			Finalize: func(u gateway.Usage, id, code string) {
+				finalized = true
+				if code != "" || id != "resp_live" || u.OutputTokens != 19 || u.ReasoningTokens != 13 || !u.OutputObserved {
+					t.Fatalf("lost metadata %s %s %+v", id, code, u)
+				}
+			}}
+		(&Handler{}).writeResponsesResult(ctx, res, true, "grok-4.7")
+		wire := rec.Body.String()
+		if !finalized || strings.Count(wire, "early") != 1 || strings.Count(wire, "next") != 1 || strings.Count(wire, "lookup") != 1 || strings.Count(wire, "response.created") != 1 || strings.Count(wire, "response.completed") != 1 || !strings.Contains(wire, `"id":"item_2"`) || strings.Contains(wire, "resp_abort") {
+			t.Fatalf("bad handoff: %s", wire)
+		}
+	}
+}
+
 func TestGuardHeartbeatThenRejection(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, protocol := range []streamProtocol{streamProtocolChat, streamProtocolResponses, streamProtocolAnthropic} {

@@ -19,6 +19,7 @@ type agentInspection struct {
 	guardOnly    bool
 	localShell   bool
 	heartbeat    func() error
+	summary      deliverySummary
 	blocked      continuationSignal
 	retrySafe    bool
 	blockErr     error
@@ -200,6 +201,12 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 					return newPrefixReplay(&buf, pump)
 				}
 				if !st.terminal && part.err == nil {
+					if a.summary.send != nil && !st.continuation.invalid {
+						if err := a.summary.advance(buf.Bytes()); err != nil {
+							a.blocked, a.blockErr = guardInterrupted, err
+							return pump
+						}
+					}
 					continue
 				}
 				if a.checkDelivery(st, mixed) {

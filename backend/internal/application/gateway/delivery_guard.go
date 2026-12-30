@@ -36,7 +36,7 @@ func (a *agentInspection) checkDelivery(st *qualityScanState, mixed bool) bool {
 	}
 	// Client tool arguments are still in the buffer. A server-side action,
 	// refusal or incomplete result must never be retried by this guard.
-	a.retrySafe = a.blocked != "" && a.blocked != guardInterrupted && st.validCompletion &&
+	a.retrySafe = a.summary.sent == 0 && a.blocked != "" && a.blocked != guardInterrupted && st.validCompletion &&
 		!st.continuation.invalid && !st.nonTextOutput && !st.otherOutput
 	return a.blocked != ""
 }

@@ -1,6 +1,7 @@
 package inference
 
 import (
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -16,39 +17,86 @@ const streamKeepaliveComment = ": keepalive\n\n"
 
 const guardStreamKey = "grok2api.guardStream"
 
-// The gateway calls this synchronously only when it is waiting for a
-// terminal event. Until the first comment, HTTP errors are still possible.
+// Prefix and heartbeat callbacks run synchronously before the normal copy.
+// Preserve the same compatibility IDs and event sequence across handoff.
+type guardStream struct {
+	inspector             responseInspector
+	compat                responsesCompatState
+	received, transferred int
+}
+
+func activeGuard(c *gin.Context) *guardStream {
+	raw, _ := c.Get(guardStreamKey)
+	state, _ := raw.(*guardStream)
+	return state
+}
+
+func writeGuard(c *gin.Context, s *guardStream, chunk []byte) error {
+	if err := setResponseWriteDeadline(c.Writer); err != nil {
+		return err
+	}
+	if !c.Writer.Written() {
+		c.Header("Content-Type", "text/event-stream")
+		c.Header("Cache-Control", "no-cache")
+		c.Header("X-Accel-Buffering", "no")
+	}
+	if activeGuard(c) == nil {
+		c.Set(guardStreamKey, s)
+	}
+	if n, err := c.Writer.Write(chunk); err != nil {
+		return err
+	} else if n != len(chunk) {
+		return io.ErrShortWrite
+	}
+	c.Writer.Flush()
+	return nil
+}
+
 func guardHeartbeat(c *gin.Context, protocol streamProtocol) func() error {
 	return func() error {
-		if err := setResponseWriteDeadline(c.Writer); err != nil {
+		s := activeGuard(c)
+		if s == nil {
+			s = &guardStream{inspector: responseInspector{protocol: protocol}}
+		}
+		return writeGuard(c, s, []byte(streamKeepaliveComment))
+	}
+}
+
+func guardSummary(c *gin.Context, model string) func([]byte) error {
+	return func(prefix []byte) error {
+		s := activeGuard(c)
+		if s == nil {
+			s = &guardStream{inspector: responseInspector{protocol: streamProtocolResponses}}
+		}
+		if s.received == 0 {
+			s.compat.model = model
+		}
+		chunk := rewriteResponsesStreamChunk(prefix, &s.compat)
+		if s.transferred+len(chunk) > maxStreamResponseTransferBytes {
+			return errResponseTransferLimit
+		}
+		if err := writeGuard(c, s, chunk); err != nil {
 			return err
 		}
-		if !c.Writer.Written() {
-			c.Header("Content-Type", "text/event-stream")
-			c.Header("Cache-Control", "no-cache")
-			c.Header("X-Accel-Buffering", "no")
-			c.Set(guardStreamKey, protocol)
-		}
-		if _, err := c.Writer.WriteString(streamKeepaliveComment); err != nil {
-			return err
-		}
-		c.Writer.Flush()
+		s.inspector.Inspect(chunk)
+		s.received += len(prefix)
+		s.transferred += len(chunk)
 		return nil
 	}
 }
 
 func writeGuardStreamError(c *gin.Context, code, message string) bool {
-	raw, ok := c.Get(guardStreamKey)
-	if !ok {
+	s := activeGuard(c)
+	if s == nil {
 		return false
 	}
-	protocol := raw.(streamProtocol)
+	protocol := s.inspector.protocol
 	if protocol == streamProtocolAnthropic && code != "" {
 		message = code + ": " + message
 	}
 	c.Abort()
 	if setResponseWriteDeadline(c.Writer) == nil {
-		_, _ = c.Writer.Write(streamErrorTrailer(protocol, code, message, responseMetadata{}, nil))
+		_, _ = c.Writer.Write(streamErrorTrailer(protocol, code, message, s.inspector.Metadata(), &s.compat))
 		c.Writer.Flush()
 	}
 	return true

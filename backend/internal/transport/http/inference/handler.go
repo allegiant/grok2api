@@ -1176,6 +1176,7 @@ func (h *Handler) handleCreate(c *gin.Context, compact bool) {
 	h.logResponsesRequestShape(requestIDValue, body)
 	input := gateway.Input{
 		GuardHeartbeat: guardHeartbeat(c, streamProtocolResponses),
+		GuardSummary:   guardSummary(c, request.Model),
 		RequestID:      requestIDValue, ClientKey: clientKey, PublicModel: request.Model,
 		Body: body, Streaming: request.Stream, PromptCacheKey: request.PromptCacheKey,
 		PromptCacheSeed: extractPromptCacheSeed(c.Request.Header, body), PreviousResponseID: request.PreviousResponseID,
@@ -1348,7 +1349,7 @@ func (h *Handler) writeProtocolResult(c *gin.Context, result *gateway.Result, st
 		// heartbeats while the upstream is thinking.
 		keepalive := newStreamKeepalive(c.Writer, streamKeepaliveInterval)
 		defer keepalive.stop()
-		metadata, copyErr := copyStreamWithFallbackModel(keepalive, result.Body, protocol, result.MarkFirstToken, fallbackModel)
+		metadata, copyErr := resumeStream(keepalive, result.Body, protocol, result.MarkFirstToken, fallbackModel, activeGuard(c))
 		usage, responseID, err = metadata.Usage, metadata.ResponseID, copyErr
 		if h != nil && h.logger != nil && (errors.Is(err, errUpstreamStreamRead) || errors.Is(err, neterror.ErrUpstreamStreamIncomplete)) {
 			// A successful local write does not guarantee downstream receipt.
@@ -1447,6 +1448,10 @@ func copyStream(writer gin.ResponseWriter, source io.Reader, protocol streamProt
 }
 
 func copyStreamWithFallbackModel(writer gin.ResponseWriter, source io.Reader, protocol streamProtocol, onFirstToken func(), fallbackModel string) (responseMetadata, error) {
+	return resumeStream(writer, source, protocol, onFirstToken, fallbackModel, nil)
+}
+
+func resumeStream(writer gin.ResponseWriter, source io.Reader, protocol streamProtocol, onFirstToken func(), fallbackModel string, guard *guardStream) (responseMetadata, error) {
 	inspector := &responseInspector{protocol: protocol, onFirstToken: onFirstToken}
 	markerFilter := internalSSEMarkerFilter{enabled: protocol == streamProtocolChat || protocol == streamProtocolAnthropic}
 	var compat responsesCompatState
@@ -1454,6 +1459,17 @@ func copyStreamWithFallbackModel(writer gin.ResponseWriter, source io.Reader, pr
 	buffer := make([]byte, responseCopyBufferBytes)
 	received := 0
 	transferred := 0
+	if guard != nil && guard.received > 0 {
+		// Consume the replayed prefix through the gateway's normal monitoring
+		// reader, without rewriting, timing or sending the same events twice.
+		inspector, compat = &guard.inspector, guard.compat
+		received, transferred = guard.received, guard.transferred
+		if _, err := io.CopyN(io.Discard, source, int64(received)); err != nil {
+			meta := inspector.Metadata()
+			meta.abortWritten = writeStreamAbortTrailer(writer, protocol, err, meta, &compat, transferred)
+			return meta, fmt.Errorf("%w: %w", errUpstreamStreamRead, err)
+		}
+	}
 	for {
 		n, readErr := source.Read(buffer)
 		if n > 0 {
