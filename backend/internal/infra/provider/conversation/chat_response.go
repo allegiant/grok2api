@@ -45,11 +45,10 @@ func chatUsage(value responseUsage) map[string]any {
 	if total == 0 {
 		total = value.InputTokens + value.OutputTokens
 	}
-	return map[string]any{
+	usage := map[string]any{
 		"prompt_tokens": value.InputTokens, "completion_tokens": value.OutputTokens,
 		"total_tokens":               total,
 		"prompt_tokens_details":      map[string]any{"cached_tokens": value.InputTokensDetails.CachedTokens},
-		"completion_tokens_details":  map[string]any{"reasoning_tokens": value.OutputTokensDetails.ReasoningTokens},
 		"cost_in_usd_ticks":          value.CostInUSDTicks,
 		"num_sources_used":           value.NumSourcesUsed,
 		"num_server_side_tools_used": value.NumServerSideToolsUsed,
@@ -57,4 +56,8 @@ func chatUsage(value responseUsage) map[string]any {
 			"input_tokens": value.ContextDetails.InputTokens, "output_tokens": value.ContextDetails.OutputTokens,
 		},
 	}
+	if count := value.OutputTokensDetails.ReasoningTokens; count != nil && *count >= 0 {
+		usage["completion_tokens_details"] = map[string]any{"reasoning_tokens": *count}
+	}
+	return usage
 }

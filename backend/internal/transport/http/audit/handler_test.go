@@ -220,6 +220,26 @@ func TestRequestAuditQuotaWaitAndSystemProbeViews(t *testing.T) {
 	}
 }
 
+func TestReasoningUsagePresenceInAuditJSON(t *testing.T) {
+	yes, no := true, false
+	for _, flag := range []*bool{nil, &no, &yes} {
+		data, err := json.Marshal(newAuditResponse(auditdomain.Record{
+			Operation: auditdomain.OperationResponses, ReasoningTokensReported: flag,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		value, exists := fields["reasoningTokensReported"]
+		if exists != (flag != nil) || (flag != nil && value != *flag) || fields["reasoningTokens"] != float64(0) {
+			t.Fatalf("invalid reasoning usage: %s", data)
+		}
+	}
+}
+
 func TestAuditResponseDerivesOutputThroughput(t *testing.T) {
 	firstTokenMS := int64(250)
 	response := newAuditResponse(auditdomain.Record{ClientIP: "203.0.113.8", StatusCode: http.StatusOK, Streaming: true, ReasoningEffort: "high", FirstTokenMS: &firstTokenMS, DurationMS: 1250, OutputTokens: 80})

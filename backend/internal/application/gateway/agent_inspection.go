@@ -8,12 +8,21 @@ import (
 	"time"
 )
 
-// Observe the original Responses wire format on every route. Only the first,
-// replayable attempt of an action request may hold a short prefix.
+// Inspect the Responses wire format before protocol conversion. The
+// verification gate can reject a report but never authorizes a retry.
 type agentInspection struct {
 	ctx          context.Context
 	startedAt    time.Time
 	stream, peek bool
+	verify       bool
+	blockZero    bool
+	guardOnly    bool
+	localShell   bool
+	heartbeat    func() error
+	blocked      continuationSignal
+	retrySafe    bool
+	blockErr     error
+	zeroToolCall bool
 	sample       continuationSample
 	monitor      *qualityTail
 	missed       bool
@@ -24,16 +33,21 @@ type agentInspection struct {
 
 func (a *agentInspection) scan() *qualityScanState {
 	sample := a.sample
-	return &qualityScanState{protocol: qualityProtocolResponses, continuation: &sample}
+	return &qualityScanState{protocol: qualityProtocolResponses, continuation: &sample, localShell: a.localShell}
 }
 
 func (a *agentInspection) wrap(body io.ReadCloser) io.ReadCloser {
-	if body == nil {
-		return nil
+	if body == nil || a.guardOnly && !a.blockZero && !a.verify {
+		return body
 	}
 	state := a.scan()
-	if a.peek || !a.stream {
+	state.verifyReport = a.verify
+	state.strictUsage = a.blockZero
+	if a.peek || a.verify || a.blockZero || !a.stream {
 		body = a.inspect(body, state)
+	}
+	if a.guardOnly || a.blocked != "" {
+		return body
 	}
 	// Conversion may start reading before the adapter returns. Never mutate
 	// monitor state from the selection goroutine after publishing it.
@@ -48,6 +62,7 @@ func (a *agentInspection) wrap(body io.ReadCloser) io.ReadCloser {
 }
 
 const agentPrefixLimit = 96 << 10
+const verificationPrefixLimit = 1 << 20
 const agentRetryWindow = 30 * time.Second
 
 // Report only what the gateway observed. A completed call does not prove
@@ -82,9 +97,8 @@ func agentRetryOutcome(t *qualityTail, delivered bool) string {
 	}
 }
 
-// Release immediately on tools, visible reasoning or unknown content. Limit
-// the wait from the first text or private reasoning evidence, not from headers.
-// On every exit replay exactly the bytes read, including any deferred error.
+// The short peek may stop early. A delivery guard waits for a terminal
+// verdict, including tool arguments when explicit zero usage is blocked.
 func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.ReadCloser {
 	pump := newQualityReadPump(body)
 	var buf bytes.Buffer
@@ -95,6 +109,7 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 	deadline := start.Add(agentRetryWindow)
 	initial := 12 * time.Second
 	limit, wait := agentPrefixLimit, 800*time.Millisecond
+	required := a.verify || a.blockZero
 	if st.continuation.agentTools.editFeedback {
 		// Long CLI sessions may echo the tool catalog in the SSE prefix.
 		// First text can also arrive late. Keep the original request
@@ -102,7 +117,12 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 		limit, wait = 384<<10, 2*time.Second
 		initial = agentRetryWindow
 	}
-	if a.peek {
+	if required {
+		limit = verificationPrefixLimit
+		if a.blockZero {
+			limit = usageGuardLimit
+		}
+	} else if a.peek {
 		initial = min(initial, time.Until(deadline))
 		if initial <= 0 {
 			return newPrefixReplay(&buf, pump)
@@ -110,10 +130,28 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 	}
 	timer := time.NewTimer(initial)
 	defer timer.Stop()
+	var pulse <-chan time.Time
+	if required {
+		timer.Stop()
+		if a.stream && a.heartbeat != nil {
+			ticker := time.NewTicker(15 * time.Second)
+			defer ticker.Stop()
+			pulse = ticker.C
+		}
+	}
 	shortWait := false
-	for buf.Len() < limit {
+	for {
 		select {
+		case <-pulse:
+			if err := a.heartbeat(); err != nil {
+				a.blocked, a.blockErr = guardInterrupted, err
+				return pump
+			}
 		case <-a.ctx.Done():
+			if required {
+				a.blocked, a.blockErr = guardInterrupted, a.ctx.Err()
+				return pump
+			}
 			return newPrefixReplay(&buf, pump)
 		case <-timer.C:
 			return newPrefixReplay(&buf, pump)
@@ -121,9 +159,20 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 			if !ok {
 				return newPrefixReplay(&buf, pump)
 			}
-			buf.Write(part.data)
 			pump.finalErr = part.err
-			if part.err != nil && part.err != io.EOF || buf.Len() > limit {
+			if required && buf.Len()+len(part.data) > limit {
+				a.blocked = guardLimit
+				return pump
+			}
+			buf.Write(part.data)
+			if part.err != nil && part.err != io.EOF {
+				if required {
+					a.blocked, a.blockErr = guardInterrupted, part.err
+					return pump
+				}
+				return newPrefixReplay(&buf, pump)
+			}
+			if !required && buf.Len() >= limit {
 				return newPrefixReplay(&buf, pump)
 			}
 			if a.stream {
@@ -136,13 +185,31 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 					continue
 				}
 				if !json.Valid(buf.Bytes()) {
+					if required {
+						a.blocked, a.blockErr = guardInterrupted, io.ErrUnexpectedEOF
+						return pump
+					}
 					return newPrefixReplay(&buf, pump)
 				}
 				event := append([]byte(`{"type":"response.completed","response":`), buf.Bytes()...)
 				observeQualityResponses(st, append(event, '}'))
 			}
-			if st.continuation.invalid || st.toolCall || st.nonTextOutput || st.clientToolOutput || st.otherOutput ||
-				max(st.visibleRunes, st.aggregateRunes) >= st.continuation.agentTools.textLimit() {
+			mixed := st.toolCall || st.nonTextOutput || st.clientToolOutput || st.otherOutput
+			if required {
+				if !a.blockZero && mixed {
+					return newPrefixReplay(&buf, pump)
+				}
+				if !st.terminal && part.err == nil {
+					continue
+				}
+				if a.checkDelivery(st, mixed) {
+					return pump
+				}
+			}
+			if st.continuation.invalid || mixed {
+				return newPrefixReplay(&buf, pump)
+			}
+			if max(st.visibleRunes, st.aggregateRunes) >= st.continuation.agentTools.textLimit() {
 				return newPrefixReplay(&buf, pump)
 			}
 			// A summary is live output even if the terminal event happens to
@@ -175,5 +242,4 @@ func (a *agentInspection) inspect(body io.ReadCloser, st *qualityScanState) io.R
 			}
 		}
 	}
-	return newPrefixReplay(&buf, pump)
 }

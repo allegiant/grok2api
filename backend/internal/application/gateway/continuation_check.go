@@ -44,6 +44,7 @@ const (
 	shortFollowupStop      continuationSignal = "short_tool_followup_stop"
 	unverifiedTestPass     continuationSignal = "unverified_test_pass"
 	contradictedTestPass   continuationSignal = "contradicted_test_pass"
+	repeatedReadStop       continuationSignal = "repeated_read_stop"
 	unverifiedWrite        continuationSignal = "unverified_write"
 	listedCallAsText       continuationSignal = "tool_as_text"
 	zeroTool               continuationSignal = "zero_reasoning_tool"
@@ -60,7 +61,7 @@ func (signal continuationSignal) needsCorroboration() bool {
 }
 
 func (signal continuationSignal) stoppedTurn() bool {
-	return signal == shortFollowupStop || signal == unverifiedTestPass || signal == contradictedTestPass || signal == unverifiedWrite || signal == listedCallAsText
+	return signal == shortFollowupStop || signal == unverifiedTestPass || signal == contradictedTestPass || signal == unverifiedWrite || signal == listedCallAsText || signal == repeatedReadStop
 }
 
 type continuationTarget struct {
@@ -92,8 +93,8 @@ type continuationMonitor struct {
 	cooldown bool
 }
 
-// ConfigureContinuationCheck is startup-only. It never enables stream holding,
-// an internal client key, or the legacy retry/disable policy.
+// ConfigureContinuationCheck is startup-only. Cooldown mode also guards
+// unsupported verification reports, independently of the legacy retry policy.
 func (s *Service) ConfigureContinuationCheck(mode string) {
 	if s.selector != nil && s.selector.accounts != nil {
 		s.selector.accounts.SetContinuationRecoveryEnabled(mode == "cooldown")
@@ -180,6 +181,14 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		// Short answers, refusals and mixed output are not weak evidence.
 		// Only count the completed message once, regardless of delta boundaries.
 		signal = textWithoutSummary
+		// A long answer after repeated identical file reads might simply
+		// explain a blocker. Only expedite a review, never reject that text.
+		if zero && !st.otherOutput && st.continuation.eligible && !st.continuation.switched && st.continuation.evidence == repeatedUncheckedReads {
+			signal = repeatedReadStop
+			if s.continuationCheck.cooldown {
+				s.pool.flagStalledTurn(c.ID, time.Now())
+			}
+		}
 	case st.continuation.firstTurn:
 		// A new user follow-up can itself produce the first of two
 		// zero-reasoning Build calls. Do not probe on that call alone.
@@ -388,7 +397,8 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 	}
 	s.logger.Info("continuation_check_result", "account_id", j.target.id, "provider", j.target.provider,
 		"signal", j.signal, "outcome", result, "attempts", attempts, "current", current, "queue_wait_ms", queueWait.Milliseconds(),
-		"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens, probeCost(usage))
+		"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens,
+		"reasoning_tokens_reported", usage.ReasoningTokensReported, probeCost(usage))
 	if current && ctx.Err() == nil && m.cooldown && result == probeWrongTool {
 		s.coolContinuation(ctx, j.target)
 	}
@@ -425,7 +435,8 @@ func (s *Service) verifyContinuation(ctx context.Context, t continuationTarget, 
 	}
 	s.logger.Info("continuation_check_retry", "account_id", t.id, "provider", t.provider, "recovery", job == nil,
 		"first_attempt_ms", time.Since(started).Milliseconds(), "retry_timeout_ms", thinkingRecoveryTimeout.Milliseconds(),
-		"outcome", result.outcome, "input_tokens", result.usage.InputTokens, "output_tokens", result.usage.OutputTokens, "reasoning_tokens", result.usage.ReasoningTokens, probeCost(result.usage))
+		"outcome", result.outcome, "input_tokens", result.usage.InputTokens, "output_tokens", result.usage.OutputTokens, "reasoning_tokens", result.usage.ReasoningTokens,
+		"reasoning_tokens_reported", result.usage.ReasoningTokensReported, probeCost(result.usage))
 	result, _ = s.probeContinuation(ctx, t, mode, signal)
 	return result, 2
 }

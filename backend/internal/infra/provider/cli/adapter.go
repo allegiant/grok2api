@@ -525,8 +525,12 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	}
 	if request.Operation == conversation.OperationChat || request.Operation == conversation.OperationMessages {
 		conversationOptions.ReplayDelivery = request.ReplayDelivery
-		if request.InspectConversation != nil && isHTTPSuccess(resp.StatusCode) && recoveredPrimaryFailure == nil && len(reasoningRecovery.attempts) == 0 {
-			resp.Body = request.InspectConversation(resp.Body)
+		if request.InspectConversation != nil && isHTTPSuccess(resp.StatusCode) {
+			var blocked bool
+			resp.Body, blocked = request.InspectConversation(resp.Body, recoveredPrimaryFailure != nil || len(reasoningRecovery.attempts) != 0)
+			if blocked {
+				return &provider.Response{StatusCode: resp.StatusCode, Status: resp.Status, Header: resp.Header, Body: resp.Body, UpstreamURL: reqURL, RecoveredPrimaryFailure: recoveredPrimaryFailure, RecoveredAttempts: recoveredAttempts(recoveredPrimaryAttempt, reasoningRecovery), RateLimit: rateLimit, ModelCatalogChanged: modelCatalogChanged}, nil
+			}
 		}
 		if request.Streaming && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			resp.Body = conversation.ConvertResponseStreamWithOptions(resp.Body, request.Operation, conversationOptions)

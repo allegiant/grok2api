@@ -37,7 +37,8 @@ func inspectConversationQuality(body []byte, op audit.Operation, model string, m
 	if !shape.declaresFunction || shape.hosted {
 		return q
 	}
-	q.compatTools = shape.hasToolResult || shape.agentAction
+	q.compatTools = shape.hasToolResult || shape.agentAction || shape.evidence == missingCheck
+	q.hasTestShell = shape.hasTestShell
 	q.preferToolBudget = shape.preferToolBudget && !q.store && orig["previous_response_id"] == nil && orig["conversation"] == nil
 	q.longToolHistory, q.shortFollowup = shape.longToolHistory, shape.shortFollowup
 	q.handoffFollowup = shape.handoffFollowup
@@ -211,6 +212,9 @@ func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem
 	if s.evidence != noEvidence {
 		limit = 512
 	}
+	if s.evidence.guardVerification() {
+		limit = verificationPrefixLimit
+	}
 	var b strings.Builder
 	for _, item := range items {
 		if item.Type != "message" {
@@ -230,6 +234,9 @@ func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem
 	}
 	if s.evidence != noEvidence {
 		s.inspectConclusion(text, lowCache)
+		if s.finding != "" {
+			return
+		}
 	}
 	if !s.agentAction || runes >= s.agentTools.textLimit() {
 		return

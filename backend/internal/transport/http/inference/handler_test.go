@@ -303,6 +303,47 @@ func TestGatewayErrorMapsDisallowedModelWithoutCallingItUpstreamUnavailable(t *t
 	}
 }
 
+func TestGuardHeartbeatThenRejection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, protocol := range []streamProtocol{streamProtocolChat, streamProtocolResponses, streamProtocolAnthropic} {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		pulse := guardHeartbeat(ctx, protocol)
+		if err := pulse(); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Body.String() != streamKeepaliveComment || rec.Header().Get("Content-Type") != "text/event-stream" {
+			t.Fatalf("unexpected held output %s", rec.Body.String())
+		}
+		f := &gateway.UpstreamFailure{HTTPStatus: 422, Code: "zero_reasoning", PublicMessage: "已拦截", AccountName: "private-account"}
+		write := writeGatewayError
+		if protocol == streamProtocolAnthropic {
+			write = writeGatewayAnthropicError
+		}
+		write(ctx, f)
+		wire := rec.Body.String()
+		if !strings.Contains(wire, "zero_reasoning") || strings.Contains(wire, f.AccountName) ||
+			!strings.Contains(wire, "data: ") || !ctx.IsAborted() || rec.Code != 200 {
+			t.Fatalf("unexpected terminal error %d: %s", protocol, wire)
+		}
+	}
+}
+
+func TestGatewayErrorBlockedVerification(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, write := range []func(*gin.Context, error){writeGatewayError, writeGatewayAnthropicError} {
+		for _, code := range []string{"unverified_test_pass", "contradicted_test_pass", "unverified_write", "zero_reasoning", "response_guard_limit"} {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			write(ctx, &gateway.UpstreamFailure{HTTPStatus: http.StatusUnprocessableEntity, Code: code, PublicMessage: "验证报告已拦截", AccountName: "private-account"})
+			if rec.Code != 422 || !strings.Contains(rec.Body.String(), `"code":"`+code+`"`) || !strings.Contains(rec.Body.String(), "验证报告已拦截") ||
+				strings.Contains(rec.Body.String(), "private-account") || rec.Header().Get("Retry-After") != "" {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+			}
+		}
+	}
+}
+
 func TestGatewayErrorMapsResponseHeaderTimeout(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	openAIRouter := gin.New()
@@ -1482,6 +1523,31 @@ func TestAnthropicUsageReconstructsCacheCreationAndSaturates(t *testing.T) {
 	usage = normalizeMetadataUsage(overflow, streamProtocolAnthropic).Usage
 	if usage.InputTokens != math.MaxInt64 || usage.TotalTokens != math.MaxInt64 {
 		t.Fatalf("anthropic saturated usage = %#v", usage)
+	}
+}
+
+func TestReasoningUsagePresence(t *testing.T) {
+	for _, tc := range []struct {
+		details string
+		want    int64
+		present bool
+	}{
+		{`{}`, 0, false},
+		{`{"output_tokens_details":{"reasoning_tokens":null}}`, 0, false},
+		{`{"output_tokens_details":{"reasoning_tokens":-1}}`, 0, false},
+		{`{"output_tokens_details":{"reasoning_tokens":0}}`, 0, true},
+		{`{"output_tokens_details":{"thinking_tokens":0}}`, 0, true},
+		{`{"completion_tokens_details":{"reasoning_tokens":0}}`, 0, true},
+		{`{"output_tokens_details":{"reasoning_tokens":0,"thinking_tokens":19}}`, 19, true},
+		{`{"output_tokens_details":{"reasoning_tokens":11,"thinking_tokens":19}}`, 11, true},
+	} {
+		inspector := &responseInspector{}
+		inspector.Inspect([]byte(`data: {"type":"response.created","response":{"usage":{"output_tokens_details":{"reasoning_tokens":0}}}}` + "\n\n"))
+		inspector.Inspect([]byte(`data: {"type":"response.completed","response":{"usage":` + tc.details + "}}\n\n"))
+		got := inspector.Metadata().Usage
+		if !got.Reported || got.ReasoningTokens != tc.want || got.ReasoningTokensReported != tc.present {
+			t.Errorf("details %s: got %+v", tc.details, got)
+		}
 	}
 }
 

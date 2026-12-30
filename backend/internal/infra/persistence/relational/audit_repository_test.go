@@ -63,6 +63,9 @@ func TestAuditRepositoryBatchAndCursor(t *testing.T) {
 		{RequestID: "cursor-2", ClientKeyID: 1, ModelRouteID: 1, StatusCode: 200, CreatedAt: now.Add(-2 * time.Minute)},
 		{RequestID: "cursor-3", ClientKeyID: 1, ClientKeyName: "production", ClientIP: "203.0.113.42", ModelRouteID: 1, ModelPublicID: "grok-test", ModelUpstreamModel: "grok-test-upstream", ReasoningEffort: "xhigh", AccountName: "primary", EgressNodeID: uint64Pointer(42), EgressNodeName: "proxy-shanghai", EgressScope: "grok_web", EgressMode: audit.EgressModeProxy, StatusCode: 200, CreatedAt: now.Add(-time.Minute)},
 	}
+	absent, explicit := false, true
+	values[2].ReasoningTokensReported = &absent
+	values[3].ReasoningTokensReported = &explicit
 	if err := repository.CreateBatch(ctx, values); err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +79,10 @@ func TestAuditRepositoryBatchAndCursor(t *testing.T) {
 	}
 	if first[0].ClientKeyName != "production" || first[0].ClientIP != "203.0.113.42" || first[0].ModelPublicID != "grok-test" || first[0].ModelUpstreamModel != "grok-test-upstream" || first[0].ReasoningEffort != "xhigh" || first[0].AccountName != "primary" || first[0].EgressNodeID == nil || *first[0].EgressNodeID != 42 || first[0].EgressNodeName != "proxy-shanghai" || first[0].EgressMode != audit.EgressModeProxy {
 		t.Fatalf("audit snapshots = %#v", first[0])
+	}
+	if first[0].ReasoningTokensReported == nil || !*first[0].ReasoningTokensReported ||
+		first[1].ReasoningTokensReported == nil || *first[1].ReasoningTokensReported {
+		t.Fatalf("reasoning presence lost in audit round trip: %#v", first)
 	}
 	matched, _, err := repository.ListCursor(ctx, repositorypkg.AuditCursorQuery{Limit: 10, Search: "proxy-shanghai", Sort: sort})
 	if err != nil || len(matched) != 1 || matched[0].RequestID != "cursor-3" {

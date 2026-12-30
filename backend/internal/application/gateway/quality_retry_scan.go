@@ -36,6 +36,10 @@ const (
 
 type qualityScanState struct {
 	continuation                    *continuationSample
+	verifyReport                    bool
+	strictUsage                     bool
+	validCompletion                 bool
+	reportDeltas                    strings.Builder
 	protocol                        string
 	awaitToolChoice                 bool
 	completedTextOnly               bool
@@ -356,7 +360,7 @@ func ObserveQualityChunk(state *qualityScanState, chunk []byte) {
 	for {
 		index := bytes.IndexByte(state.pending, '\n')
 		if index < 0 {
-			if len(state.pending) > 1<<20 {
+			if len(state.pending) > 1<<20 && !state.strictUsage {
 				if state.continuation != nil {
 					state.continuation.invalid = true
 				}
@@ -391,6 +395,11 @@ func ObserveQualityChunk(state *qualityScanState, chunk []byte) {
 		}
 		payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
 		if bytes.Equal(payload, []byte("[DONE]")) {
+			if (state.strictUsage || state.verifyReport) && !state.terminal {
+				// Responses still owes a terminal event. A bare sentinel
+				// cannot authorize delivery of partial text or arguments.
+				continue
+			}
 			if state.protocol == qualityProtocolChat && !state.terminal {
 				state.completed = true
 			}
@@ -457,6 +466,7 @@ func observeQualityChat(state *qualityScanState, payload []byte) {
 		state.usage.InputTokens = event.Usage.PromptTokens
 		state.usage.OutputTokens = event.Usage.CompletionTokens
 		if count := event.Usage.CompletionTokensDetails.ReasoningTokens; count != nil {
+			state.usage.ReasoningTokensReported = *count >= 0
 			state.usage.ReasoningTokens = *count
 			state.reportedZeroReasoning = *count == 0
 		}
@@ -656,8 +666,16 @@ func (state *qualityScanState) observeResponsesUsage(u *qualityResponsesUsage, c
 	state.usage.OutputTokens = output
 	state.outputTokens = output
 	hasZero := false
+	if completed && state.strictUsage && (u.OutputTokensDetails.ReasoningTokens != nil ||
+		u.OutputTokensDetails.ThinkingTokens != nil || u.CompletionTokensDetails.ReasoningTokens != nil) {
+		// Counts on response.created or response.in_progress are provisional.
+		state.reasoningTokens = 0
+	}
 	for _, count := range [...]*int64{u.OutputTokensDetails.ReasoningTokens, u.OutputTokensDetails.ThinkingTokens, u.CompletionTokensDetails.ReasoningTokens} {
 		if count != nil {
+			if *count > 0 || (completed && *count == 0) {
+				state.usage.ReasoningTokensReported = true
+			}
 			hasZero = hasZero || *count == 0
 			state.reasoningTokens = max(state.reasoningTokens, *count)
 		}
@@ -703,6 +721,9 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		return
 	}
 	if sample := state.continuation; sample != nil {
+		if state.verifyReport && event.Type == "response.output_text.delta" {
+			state.reportDeltas.WriteString(event.Delta)
+		}
 		if state.terminal {
 			sample.invalid = true
 		}
@@ -723,6 +744,7 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		}
 		if event.Type == "response.completed" && event.Response != nil &&
 			event.Response.Status == "completed" && (len(event.Response.Error) == 0 || string(event.Response.Error) == "null") {
+			state.validCompletion = true
 			u := event.Response.Usage
 			if event.Usage != nil {
 				u = event.Usage
@@ -732,10 +754,21 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 			if sample.metered {
 				sample.finalInputTokens = u.InputTokens
 			}
-			if sample.metered && completedAssistantText(event.Response.Output) {
+			// A missing usage report must not turn an unsupported success
+			// claim into an acceptable answer. Keep passive checks metered.
+			if state.verifyReport && state.reportDeltas.Len() > 0 && len(event.Response.Output) == 0 {
+				// Some final frames contain only usage. Evaluate the actual
+				// text that a client would receive, joining split sentences.
+				sample.inspectConclusion(state.reportDeltas.String(), false)
+			}
+			if (sample.metered || state.verifyReport) && completedAssistantText(event.Response.Output) {
 				if sample.agentAction || sample.evidence != noEvidence {
-					cached := u.CachedTokens()
-					sample.inspectAgentText(event.Response.Output, cached != nil && *cached <= 128)
+					lowCache := false
+					if sample.metered {
+						cached := u.CachedTokens()
+						lowCache = cached != nil && *cached <= 128
+					}
+					sample.inspectAgentText(event.Response.Output, lowCache)
 				}
 				for _, item := range event.Response.Output {
 					if item.Type == "message" {
@@ -865,7 +898,7 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		if event.Response.Model != "" {
 			state.usage.ResponseModel = event.Response.Model
 		}
-		state.observeResponsesUsage(event.Response.Usage, event.Type == "response.completed" && event.Usage == nil)
+		state.observeResponsesUsage(event.Response.Usage, (event.Type == "response.completed" || state.strictUsage && event.Type == "response.incomplete") && event.Usage == nil)
 		aggregateRunes := 0
 		for _, item := range event.Response.Output {
 			aggregateRunes += observeQualityResponsesOutputItem(state, item, event.Type)
@@ -873,7 +906,7 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		state.noteAggregateRunes(aggregateRunes)
 	}
 	// The audit reader prefers usage on the event when both envelopes are present.
-	state.observeResponsesUsage(event.Usage, event.Type == "response.completed")
+	state.observeResponsesUsage(event.Usage, event.Type == "response.completed" || state.strictUsage && event.Type == "response.incomplete")
 	if state.clientToolOutput && state.firstToolAt.IsZero() {
 		state.firstToolAt = time.Now()
 	}
@@ -1032,6 +1065,7 @@ func observeQualityAnthropic(state *qualityScanState, payload []byte) {
 		state.usage.Reported = true
 		state.usage.OutputTokens = event.Usage.OutputTokens
 		if count := event.Usage.OutputTokensDetails.ThinkingTokens; count != nil {
+			state.usage.ReasoningTokensReported = *count >= 0
 			state.usage.ReasoningTokens = *count
 			state.reportedZeroReasoning = *count == 0
 		}

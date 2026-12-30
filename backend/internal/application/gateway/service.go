@@ -104,11 +104,14 @@ const streamIdleFailureFingerprintLimit = 2
 var freeQuotaUsagePattern = regexp.MustCompile(`(?i)tokens\s*\(actual/limit\)\s*:\s*([0-9]+)\s*/\s*([0-9]+)`)
 
 type Input struct {
-	RequestID       string
-	ClientKey       clientkey.Key
-	PublicModel     string
-	Body            []byte
-	Streaming       bool
+	RequestID   string
+	ClientKey   clientkey.Key
+	PublicModel string
+	Body        []byte
+	Streaming   bool
+	// GuardHeartbeat sends only an SSE comment while waiting for final usage.
+	// It is called synchronously before returning a Result.
+	GuardHeartbeat  func() error
 	PromptCacheKey  string
 	PromptCacheSeed string
 	// AllowClientToolCacheRoute indicates that the client request is compatible with the Build mixed-tool cache route.
@@ -154,18 +157,19 @@ type Usage struct {
 	Reported bool
 	// OutputObserved records that the transport actually forwarded generated
 	// content even when an interrupted upstream never emitted final usage.
-	OutputObserved         bool
-	InputTokens            int64
-	CachedInputTokens      int64
-	OutputTokens           int64
-	ReasoningTokens        int64
-	TotalTokens            int64
-	CostInUSDTicks         int64
-	NumSourcesUsed         int64
-	NumServerSideToolsUsed int64
-	ContextInputTokens     int64
-	ContextOutputTokens    int64
-	ResponseModel          string
+	OutputObserved          bool
+	InputTokens             int64
+	CachedInputTokens       int64
+	OutputTokens            int64
+	ReasoningTokens         int64
+	ReasoningTokensReported bool // Separate an explicit zero from an absent usage detail.
+	TotalTokens             int64
+	CostInUSDTicks          int64
+	NumSourcesUsed          int64
+	NumServerSideToolsUsed  int64
+	ContextInputTokens      int64
+	ContextOutputTokens     int64
+	ResponseModel           string
 }
 
 type Result struct {
@@ -247,6 +251,7 @@ type Service struct {
 	continuationPauses          *resultcache.Cache[continuationKey, time.Time]
 	thinkingRecoveryKey         atomic.Uint64
 	continuationCheck           *continuationMonitor
+	blockZeroReasoning          bool
 	pool                        *poolInspector
 }
 
@@ -1085,14 +1090,23 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	pendingToolTurn := qualityHoldEnabled && qualityInput.toolRetryChoice != "" && qualityCrossAccountReplay &&
 		operation == audit.OperationResponses && route.Provider == accountdomain.ProviderBuild &&
 		input.ForcedAccountID == 0 && !input.ThinkingRecovery && holdCfg.MaxAttempts > 1 && attemptPolicy.hasNext(0)
+	verifyReport := s.continuationCheck != nil && s.continuationCheck.cooldown && qualityInput.evidence.guardVerification()
+	blockZero := s.blockZeroReasoning && route.UpstreamModel == thinkingRecoveryModel &&
+		(route.Provider == accountdomain.ProviderBuild || route.Provider == accountdomain.ProviderConsole) &&
+		path == "/responses" && auditOperation != audit.OperationCompaction && !input.skipQualityHold &&
+		!input.ThinkingRecovery && input.ForcedAccountID == 0 && input.ForcedEgressNodeID == 0
 	inspectAgent := s.continuationCheck != nil && !qualityHoldEnabled && !input.skipQualityHold &&
-		(qualityInput.compatTools || qualityInput.agentAction || input.Streaming && qualityInput.evidence != noEvidence) &&
+		(qualityInput.compatTools || qualityInput.agentAction || input.Streaming && qualityInput.evidence != noEvidence || verifyReport) &&
 		route.UpstreamModel == thinkingRecoveryModel &&
 		auditOperation != audit.OperationCompaction && path == "/responses" && !input.ThinkingRecovery &&
 		input.ForcedAccountID == 0 && input.ForcedEgressNodeID == 0 && input.PreviousResponseID == "" &&
-		!qualityInput.store && qualityCrossAccountReplay && !qualityRequestDisablesReasoning(input.Body)
+		!qualityInput.store && qualityCrossAccountReplay
+	reasoningDisabled := (inspectAgent || blockZero) && qualityRequestDisablesReasoning(input.Body)
+	blockZero = blockZero && !reasoningDisabled
+	inspectAgent = inspectAgent && (!reasoningDisabled || verifyReport)
 	var agent *agentInspection
 	agentRetried := false
+	var deliveryStage, deliveryLimit deliveryRetry
 	newSample := func(lease *accountLease) continuationSample {
 		switched := !lease.QuotaProbe && selection.switchedBinding(lease.Credential.ID)
 		// In coding turns rely on the client receipts. An ambiguous
@@ -1126,17 +1140,28 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		responseStartedAt = started
 		lease.markSelectorUpstreamStarted()
 		guarded := guardSummaryOnly && continuationAccount(credential)
-		var inspect func(io.ReadCloser) io.ReadCloser
+		var inspect func(io.ReadCloser, bool) (io.ReadCloser, bool)
 		agent = nil
-		if inspectAgent && !lease.QuotaProbe && continuationAccount(credential) {
+		inspectTurn := inspectAgent && !lease.QuotaProbe && continuationAccount(credential)
+		if inspectTurn || blockZero {
 			sample := newSample(lease)
-			sample.agentAction, sample.agentTools = qualityInput.agentAction, qualityInput.agentTools
+			sample.agentAction, sample.agentTools = inspectTurn && qualityInput.agentAction && !reasoningDisabled, qualityInput.agentTools
 			agent = &agentInspection{ctx: ctx, startedAt: startedAt, stream: input.Streaming,
-				peek:   s.continuationCheck.cooldown && qualityInput.agentAction && !agentRetried && attemptPolicy.hasNext(0),
-				sample: sample,
+				verify: inspectTurn && verifyReport, blockZero: blockZero, guardOnly: !inspectTurn,
+				localShell: qualityInput.localShell && !qualityInput.hostedShell,
+				heartbeat:  input.GuardHeartbeat,
+				peek:       sample.agentAction && s.continuationCheck.cooldown && !agentRetried && deliveryStage == noDeliveryRetry && attemptPolicy.hasNext(0),
+				sample:     sample,
 			}
-			if qualityInput.compatTools {
-				inspect = agent.wrap
+			if operation != audit.OperationResponses && (qualityInput.compatTools || blockZero) {
+				inspect = func(body io.ReadCloser, recovered bool) (io.ReadCloser, bool) {
+					agent.blockZero = blockZero && normalizedMetadata.ReasoningEffort != modeldomain.ReasoningEffortNone
+					if recovered {
+						agent.peek, agent.guardOnly = false, true
+					}
+					body = agent.wrap(body)
+					return body, agent.blocked != ""
+				}
 			}
 		}
 		var delivery *reasoningreplay.Delivery
@@ -1151,9 +1176,9 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			PromptCacheKey: input.PromptCacheKey, ReasoningReplayKey: reasoningReplayKey,
 			ReasoningOrigins:          &s.reasoningOrigins,
 			AllowClientToolCacheRoute: input.AllowClientToolCacheRoute,
-			ClientFunctionsOnly:       pendingToolTurn || agent != nil && (agent.peek || agentRetried),
+			ClientFunctionsOnly:       deliveryStage != noDeliveryRetry || pendingToolTurn || agent != nil && (agent.peek || agentRetried),
 			InspectConversation:       inspect,
-			SingleAttempt:             agentRetried,
+			SingleAttempt:             agentRetried || deliveryStage != noDeliveryRetry,
 			DefaultReasoningSummary:   observeSummaries && qualityInput.defaultSummary && continuationAccount(credential),
 			GuardSummaryOnly:          guarded,
 			BareToolResume:            guarded && credential.Provider == accountdomain.ProviderConsole && qualityInput.bareToolResume,
@@ -1186,8 +1211,12 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		)
 		err = failureAttempts.captureResponse(credential, started, response, err)
 		timing.markUpstream(time.Since(started))
-		if err == nil && agent != nil && operation == audit.OperationResponses && response != nil && response.StatusCode == http.StatusOK &&
-			response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
+		if err == nil && agent != nil && operation == audit.OperationResponses && response != nil && response.StatusCode >= 200 && response.StatusCode < 300 &&
+			(blockZero || response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0) {
+			agent.blockZero = blockZero && normalizedMetadata.ReasoningEffort != modeldomain.ReasoningEffortNone
+			if response.RecoveredPrimaryFailure != nil || len(response.RecoveredAttempts) != 0 {
+				agent.peek, agent.guardOnly = false, true
+			}
 			response.Body = agent.wrap(response.Body)
 		}
 		return response, err
@@ -1200,6 +1229,9 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		return result, err
 	}
 	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, observation qualityObservation) *Result {
+		if deliveryStage == retryOtherAccount && !qualityHoldEnabled && response.StatusCode >= 200 && response.StatusCode < 300 {
+			_ = selection.bindDeliveredAccount(ctx, credential.ID)
+		}
 		response.ReplayDelivery.Accept()
 		accountID := credential.ID
 		body := &finalizingBody{ReadCloser: response.Body}
@@ -1324,6 +1356,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				record.CachedInputTokens = usage.CachedInputTokens
 				record.OutputTokens = usage.OutputTokens
 				record.ReasoningTokens = usage.ReasoningTokens
+				record.ReasoningTokensReported = &usage.ReasoningTokensReported
 				record.TotalTokens = usage.TotalTokens
 				record.CostInUSDTicks = usage.CostInUSDTicks
 				imagePricing, imagePriced := audit.EstimateOfficialImageCost(pricingModel, "", "", response.QuotaUnits)
@@ -1371,6 +1404,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					"reasoning_effort", normalizedMetadata.ReasoningEffort,
 					"default_reasoning_effort", normalizedMetadata.DefaultReasoningEffort,
 					"reasoning_tokens", usage.ReasoningTokens,
+					"reasoning_tokens_reported", usage.ReasoningTokensReported,
 					"output_tokens", usage.OutputTokens,
 					"usage_reported", usage.Reported,
 					"quality_hold_enabled", qualityHoldEnabled,
@@ -1511,7 +1545,7 @@ attemptLoop:
 				rankNew := (route.Provider == accountdomain.ProviderConsole ||
 					route.Provider == accountdomain.ProviderBuild && (qualityInput.declaresFunction || qualityInput.coding)) &&
 					!qualityInput.store && ownership == nil && !input.ThinkingRecovery && operation != audit.OperationCompaction
-				if (qualityInput.afterToolResult || rankNew) && !qualityInput.hosted && route.UpstreamModel == thinkingRecoveryModel {
+				if (qualityInput.afterToolResult || rankNew || deliveryStage == retryOtherAccount) && !qualityInput.hosted && route.UpstreamModel == thinkingRecoveryModel {
 					selectionCtx = s.pool.rankRequest(ctx, qualityInput)
 				}
 				selectionCtx = selection.requestPlanContext(selectionCtx, qualityInput)
@@ -1533,6 +1567,11 @@ attemptLoop:
 			break
 		}
 		excluded[lease.Credential.ID] = true
+		if deliveryStage == retryOtherAccount && (lease.QuotaProbe || !continuationAccount(lease.Credential)) {
+			// No on-demand Console key creation or change of Build route.
+			lease.Release()
+			break attemptLoop
+		}
 		if limited, ok := s.activeTeamModelRateLimit(lease.Credential, route.UpstreamModel, time.Now().UTC()); ok {
 			lease.Release()
 			lastFailure = &UpstreamFailure{
@@ -1629,7 +1668,7 @@ attemptLoop:
 		}
 		if response.StatusCode == http.StatusUnauthorized {
 			response.Body.Close()
-			if agentRetried {
+			if agentRetried || deliveryStage != noDeliveryRetry {
 				lease.Release()
 				lastErr = errors.New("补试时上游拒绝认证")
 				lastFailure = newHTTPUpstreamFailure(http.StatusUnauthorized, nil, credential.ID, credential.Name)
@@ -1775,7 +1814,7 @@ attemptLoop:
 			// Grok Build treats only HTTP 401 as an OAuth authentication failure.
 			// A 403 is already authenticated and must not trigger token rotation or
 			// replay the same request with freshly issued credentials.
-			if credential.Provider != accountdomain.ProviderBuild && s.providers.SupportsCredentialRefresh(credential.Provider) && !authRecoveryAttempted[credential.ID] && credential.EncryptedRefreshToken != "" && !lastFailure.AccountBlocked && !buildForbiddenReauth && (lastFailure.PermanentAccountDenial || lastFailure.CredentialRejected) {
+			if deliveryStage == noDeliveryRetry && credential.Provider != accountdomain.ProviderBuild && s.providers.SupportsCredentialRefresh(credential.Provider) && !authRecoveryAttempted[credential.ID] && credential.EncryptedRefreshToken != "" && !lastFailure.AccountBlocked && !buildForbiddenReauth && (lastFailure.PermanentAccountDenial || lastFailure.CredentialRejected) {
 				authRecoveryAttempted[credential.ID] = true
 				refreshed, refreshErr := ensureCredential(credential, true)
 				if refreshErr != nil {
@@ -1886,10 +1925,78 @@ attemptLoop:
 		}
 		var heldObservation qualityObservation
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
+			if agent != nil && agent.blocked != "" {
+				// Only SSE keepalive comments may have reached the client.
+				// Discard the entire response, including tentative replay state.
+				_ = response.Body.Close()
+				s.recordConsoleSpend(newFinalizationBudget(string(operation), string(route.Provider)), credential, lease.QuotaMode, agent.usage)
+				discardFallback(true)
+				responseID := agent.responseID
+				if responseID == "" || len(responseID) > 256 {
+					responseID = eventID
+				}
+				lastFailure = agent.failure(credential)
+				if s.continuationCheck != nil && continuationAccount(credential) && !lease.QuotaProbe {
+					target := continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}
+					switch {
+					case agent.blocked.stoppedTurn():
+						s.pool.flagStalledTurn(credential.ID, time.Now())
+						s.noteContinuation(target, responseID, agent.blocked)
+					case agent.zeroToolCall && !qualityInput.hosted && !qualityInput.store && ownership == nil:
+						s.noteContinuation(target, responseID, zeroTool)
+					case agent.blocked == guardInterrupted && observeSummaries && lastFailure.Code == neterrorpkg.ReasoningStallCode:
+						if ownership == nil && !qualityInput.store {
+							s.continuationCheck.rememberStall(selection, input.Body, credential.ID)
+						}
+						s.pool.flagStalledTurn(credential.ID, time.Now())
+						s.noteContinuation(target, responseID, reasoningStall)
+					}
+				}
+				s.logger.Warn("response_delivery_blocked", "request_id", input.RequestID, "account_id", credential.ID, "provider", route.Provider, "signal", lastFailure.Code)
+				if agent.retrySafe && !agentRetried && !lease.QuotaProbe && qualityCrossAccountReplay && continuationAccount(credential) &&
+					!continuationRecoveryUsed && bytes.Equal(attemptBody, input.Body) &&
+					response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 &&
+					ctx.Err() == nil && (!qualityHoldEnabled || qualityAccountAttempts < holdCfg.MaxAttempts && retryFitsBudget()) {
+					if deliveryStage == noDeliveryRetry && attemptPolicy.hasNext(attempt) {
+						deliveryLimit = deliveryRetryScope(input, qualityInput)
+						if !attemptPolicy.allows(attempt + 2) {
+							deliveryLimit = min(deliveryLimit, retrySameAccount)
+						}
+					}
+					if key, keyErr := security.NewOpaqueToken(18); keyErr == nil && deliveryStage < deliveryLimit &&
+						(deliveryStage == noDeliveryRetry || selection.prepareDeliverySwitch(excluded)) {
+						deliveryStage++
+						code := "delivery_retry_same_" + string(agent.blocked)
+						if deliveryStage == retryOtherAccount {
+							code = "delivery_retry_switch_" + string(agent.blocked)
+						}
+						s.recordWithheldResponse(ctx, auditBase, credential, agent.usage, responseStartedAt, egressTrace, route.Provider, code)
+						failureAttempts.captureQualityDegraded(credential, responseStartedAt, string(agent.blocked))
+						// Authorize only the next call. A transport or HTTP error
+						// must not reopen ordinary account rotation.
+						attemptPolicy = routingAttemptPolicy{limit: attempt + 2}
+						toolRetryAvailable = false
+						if deliveryStage == retrySameAccount {
+							attempt++
+							attemptKey = key
+							goto sendAttempt
+						}
+						idempotencyID = key
+						quotaProbeAttempted = true
+						lease.completeSelectorObservation(false)
+						lease.Release()
+						continue attemptLoop
+					}
+				}
+				recordWithheldUsage(&auditBase, agent.usage)
+				lease.completeSelectorObservation(false)
+				lease.Release()
+				break attemptLoop
+			}
 			// Only a complete, undelivered text-only promise on a client-only
 			// request may spend one more attempt on this exact account. No
 			// tool is forced, no assistant text or instruction is appended.
-			if agent != nil && agent.missed && !agentRetried && attemptPolicy.hasNext(attempt) &&
+			if agent != nil && agent.missed && !agentRetried && deliveryStage == noDeliveryRetry && attemptPolicy.hasNext(attempt) &&
 				ctx.Err() == nil && time.Since(startedAt) < agentRetryWindow {
 				if key, keyErr := security.NewOpaqueToken(18); keyErr == nil {
 					agentRetried = true

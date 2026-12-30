@@ -366,6 +366,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 	gatewayService := gateway.NewService(modelService, auditService, accountService, clientKeyService, providers, selector, responseRepo, cfg.Routing.MaxAttempts)
 	gatewayService.UpdateQualityRetry(qualityRetryRuntime(cfg.QualityGuard))
 	gatewayService.ConfigureContinuationCheck(cfg.ContinuationCheck)
+	gatewayService.ConfigureZeroReasoningBlock(cfg.BlockZeroReasoningEnabled())
 	if qualityGuardIdentity.Enabled {
 		gatewayService.SetThinkingRecoveryKey(qualityGuardIdentity.ID)
 	}

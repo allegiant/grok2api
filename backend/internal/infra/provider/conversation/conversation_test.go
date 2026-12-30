@@ -683,6 +683,7 @@ func TestConvertResponsesJSONToChatAndMessages(t *testing.T) {
 func TestAnthropicUsageClampsCacheReadToTotalInput(t *testing.T) {
 	usage := responseUsage{InputTokens: 10, OutputTokens: 2}
 	usage.InputTokensDetails.CachedTokens = 12
+	usage.OutputTokensDetails.ReasoningTokens = new(int64)
 
 	converted := anthropicUsage(usage, 0)
 	if converted["input_tokens"] != int64(0) || converted["cache_read_input_tokens"] != int64(10) {
@@ -696,7 +697,8 @@ func TestAnthropicUsageClampsCacheReadToTotalInput(t *testing.T) {
 
 func TestAnthropicUsageClampsThinkingTokensToOutputTokens(t *testing.T) {
 	usage := responseUsage{OutputTokens: 5}
-	usage.OutputTokensDetails.ReasoningTokens = 8
+	count := int64(8)
+	usage.OutputTokensDetails.ReasoningTokens = &count
 	converted := anthropicUsage(usage, 0)
 	outputDetails := converted["output_tokens_details"].(map[string]any)
 	if outputDetails["thinking_tokens"] != int64(5) {
@@ -1349,6 +1351,36 @@ func TestConvertResponsesStreamMessagesInputTokens(t *testing.T) {
 	}
 	if !strings.Contains(text, `"cost_in_usd_ticks":9000`) || !strings.Contains(text, `"input_tokens":180`) {
 		t.Fatalf("message_delta should retain upstream usage extensions:\n%s", text)
+	}
+}
+
+func TestPlainConversationReasoningUsage(t *testing.T) {
+	for _, tc := range []struct{ details, want string }{
+		{`{}`, ""},
+		{`{"reasoning_tokens":null}`, ""},
+		{`{"reasoning_tokens":0}`, "0"},
+		{`{"reasoning_tokens":3}`, "3"},
+	} {
+		body := `{"id":"resp_chat","status":"completed","usage":{"input_tokens":2,"output_tokens":5,"output_tokens_details":` + tc.details + `},"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}`
+		wire := `data: {"type":"response.created","response":{"id":"resp_chat","usage":{"output_tokens_details":{"reasoning_tokens":0}}}}` + "\n\n" +
+			`data: {"type":"response.completed","response":` + body + "}\n\n"
+		for op, key := range map[string]string{OperationChat: "reasoning_tokens", OperationMessages: "thinking_tokens"} {
+			plain, err := ConvertResponseJSON([]byte(body), op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, err := io.ReadAll(ConvertResponseStream(io.NopCloser(strings.NewReader(wire)), op))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for kind, data := range map[string][]byte{"json": plain, "stream": stream} {
+				field := `"` + key + `":`
+				if tc.want == "" && strings.Contains(string(data), field) ||
+					tc.want != "" && !strings.Contains(string(data), field+tc.want) {
+					t.Errorf("%s %s lost usage presence for %s: %s", op, kind, tc.details, data)
+				}
+			}
+		}
 	}
 }
 

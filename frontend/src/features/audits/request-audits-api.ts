@@ -52,6 +52,7 @@ export type AuditDTO = {
   cachedInputTokens: number;
   outputTokens: number;
   reasoningTokens: number;
+  reasoningTokensReported?: boolean;
   totalTokens: number;
   costInUsdTicks: number;
   estimatedCostInUsdTicks: number;
@@ -154,6 +155,7 @@ const auditValidator = hasShape({
   statusCode: isNumber, streaming: isBoolean,
   mediaInputImages: isNumber, mediaOutputImages: isNumber, mediaOutputSeconds: isNumber, inputTokens: isNumber,
   cachedInputTokens: isNumber, outputTokens: isNumber, reasoningTokens: isNumber, totalTokens: isNumber,
+  reasoningTokensReported: isOptional(isBoolean),
   costInUsdTicks: isNumber, estimatedCostInUsdTicks: isNumber, pricingModel: isOptional(isString), pricingVersion: isOptional(isString), billing: isOptional(auditBillingValidator),
   numSourcesUsed: isNumber, numServerSideToolsUsed: isNumber, contextInputTokens: isNumber, contextOutputTokens: isNumber,
   firstTokenMs: isOptional(isNumber), outputTokensPerSecond: isOptional(isNumber),

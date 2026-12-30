@@ -501,6 +501,7 @@ type qualityRequest struct {
 	hasToolResult    bool
 	afterToolResult  bool
 	evidence         turnEvidence
+	hasTestShell     bool
 	previousReply    string
 }
 
@@ -579,10 +580,14 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	request.largeToolInput = request.preferToolBudget && len(body) >= 128<<10 && payload["tool_choice"] != "none"
 	request.bareToolResume = request.preferToolBudget && request.hasToolResult &&
 		bareToolResume(items) && pairedClientFunctions(payload["tools"], items)
-	if choice := payload["tool_choice"]; request.preferToolBudget && request.afterToolResult && (choice == nil || choice == "auto") {
+	if choice := payload["tool_choice"]; request.preferToolBudget && (request.afterToolResult || request.hasTestShell) && (choice == nil || choice == "auto") {
 		if payload["truncation"] != "auto" && payload["context_management"] == nil && payload["background"] == nil &&
 			(payload["store"] == nil || payload["store"] == false) {
-			request.evidence = inspectTurnEvidence(payload["tools"], items)
+			if request.afterToolResult {
+				request.evidence = inspectTurnEvidence(payload["tools"], items)
+			} else if firstVerificationStep(payload, items) {
+				request.evidence = missingCheck
+			}
 		}
 	}
 	if results >= 64 && request.preferToolBudget {
@@ -701,6 +706,7 @@ func (tools *qualityRequest) observeTools(value any) {
 		switch kind {
 		case "function":
 			tools.declaresFunction = true
+			tools.hasTestShell = tools.hasTestShell || testShell(jsonNodeString(tool["name"]))
 		case "", "custom", "local_shell", "apply_patch", "tool_search":
 			// These declarations only ask the model to return a call. Execution
 			// happens in the client after the held response is committed.
@@ -744,8 +750,8 @@ func qualityRequestDisablesReasoning(body []byte) bool {
 		if jsonStringEquals(nested["effort"], modeldomain.ReasoningEffortNone) || jsonStringEquals(nested["type"], "disabled") {
 			return true
 		}
-		var budget int64
-		if raw, ok := nested["budget_tokens"]; ok && json.Unmarshal(raw, &budget) == nil && budget == 0 {
+		var budget *int64
+		if raw, ok := nested["budget_tokens"]; ok && json.Unmarshal(raw, &budget) == nil && budget != nil && *budget == 0 {
 			return true
 		}
 	}
@@ -879,14 +885,7 @@ func (s *Service) recordWithheldResponse(ctx context.Context, base audit.Record,
 	record.AccountName = credential.Name
 	record.StatusCode = http.StatusOK
 	record.ErrorCode = code
-	record.OutputTokens = usage.OutputTokens
-	record.ReasoningTokens = usage.ReasoningTokens
-	record.TotalTokens = usage.TotalTokens
-	record.InputTokens = usage.InputTokens
-	record.CachedInputTokens = usage.CachedInputTokens
-	if usage.Reported {
-		record.UsageSource = audit.UsageSourceUpstream
-	}
+	recordWithheldUsage(&record, usage)
 	record.DurationMS = time.Since(startedAt).Milliseconds()
 	record.CreatedAt = time.Now().UTC()
 	applyAuditEgress(&record, trace, provider)
@@ -894,5 +893,18 @@ func (s *Service) recordWithheldResponse(ctx context.Context, base audit.Record,
 	defer cancel()
 	if err := s.audits.Create(writeCtx, record); err != nil {
 		s.logger.Error(code+"_audit_failed", "event_id", record.EventID, "request_id", record.RequestID, "error", err)
+	}
+}
+
+// Keep upstream consumption visible for diagnostics without charging the client.
+func recordWithheldUsage(record *audit.Record, usage Usage) {
+	record.OutputTokens = usage.OutputTokens
+	record.ReasoningTokens = usage.ReasoningTokens
+	record.ReasoningTokensReported = &usage.ReasoningTokensReported
+	record.TotalTokens = usage.TotalTokens
+	record.InputTokens = usage.InputTokens
+	record.CachedInputTokens = usage.CachedInputTokens
+	if usage.Reported {
+		record.UsageSource = audit.UsageSourceUpstream
 	}
 }

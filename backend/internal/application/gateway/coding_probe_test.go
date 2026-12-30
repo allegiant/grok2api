@@ -12,6 +12,26 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
 
+func TestReasoningUsagePresenceInProbe(t *testing.T) {
+	for _, tc := range []struct {
+		details string
+		present bool
+		zero    bool
+	}{
+		{`{}`, false, false},
+		{`{"reasoning_tokens":null}`, false, false},
+		{`{"reasoning_tokens":0}`, true, true},
+		{`{"reasoning_tokens":11}`, true, false},
+	} {
+		var state qualityScanState
+		observeQualityResponses(&state, []byte(`{"type":"response.created","response":{"usage":{"output_tokens_details":{"reasoning_tokens":0}}}}`))
+		observeQualityResponses(&state, []byte(`{"type":"response.completed","response":{"usage":{"output_tokens":21,"output_tokens_details":`+tc.details+`}}}`))
+		if state.usage.ReasoningTokensReported != tc.present || (state.finalZeroReasoningOutput != nil) != tc.zero {
+			t.Errorf("details %s: got %+v, zero=%v", tc.details, state.usage, state.finalZeroReasoningOutput != nil)
+		}
+	}
+}
+
 func TestCodingProbeArguments(t *testing.T) {
 	coverage := make(map[string]bool)
 	for seed := range uint64(64) {

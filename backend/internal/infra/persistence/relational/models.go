@@ -347,6 +347,7 @@ type requestAuditModel struct {
 	CachedInputTokens       int64     `gorm:"not null;default:0"`
 	OutputTokens            int64     `gorm:"not null;default:0"`
 	ReasoningTokens         int64     `gorm:"not null;default:0"`
+	ReasoningTokensReported *bool     `gorm:"column:reasoning_tokens_reported"`
 	TotalTokens             int64     `gorm:"not null;default:0"`
 	CostInUSDTicks          int64     `gorm:"not null;default:0"`
 	EstimatedCostInUSDTicks int64     `gorm:"not null;default:0"`

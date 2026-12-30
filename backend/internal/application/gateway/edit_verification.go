@@ -6,8 +6,8 @@ import (
 	"strings"
 )
 
-// Evidence describes only what the client returned for this user turn.
-// It must never authorize another attempt, a tool call or a body change.
+// Evidence describes only this user turn. It cannot authorize a retry,
+// a tool call or an edit to the client's request.
 type turnEvidence uint8
 
 const (
@@ -16,6 +16,8 @@ const (
 	unverifiedEdit
 	failedCheck
 	passedCheck
+	missingCheck
+	repeatedUncheckedReads
 )
 
 func inspectTurnEvidence(tools any, items []any) turnEvidence {
@@ -31,7 +33,7 @@ func inspectTurnEvidence(tools any, items []any) turnEvidence {
 			break
 		}
 	}
-	if prompt == "" || len(prompt) > 4096 || !pairedClientFunctions(tools, items) {
+	if prompt == "" || len(prompt) > 32<<10 || !pairedClientFunctions(tools, items) {
 		return noEvidence
 	}
 	evidence := readsOnly
@@ -91,6 +93,17 @@ func inspectTurnEvidence(tools any, items []any) turnEvidence {
 			evidence = batch
 		}
 	}
+	// A long review assignment can contain a full verification checklist.
+	// Do not apply the short action-prompt heuristics to that document.
+	if (evidence == readsOnly && read || evidence == unverifiedEdit) && verificationRequested(prompt) {
+		if evidence == readsOnly && repeatedReadResult(items) {
+			return repeatedUncheckedReads
+		}
+		return missingCheck
+	}
+	if len(prompt) > 4096 && evidence != failedCheck {
+		return noEvidence
+	}
 	if evidence == readsOnly {
 		if !read || agentReadOnly.MatchString(prompt) {
 			return noEvidence
@@ -144,25 +157,40 @@ func testShell(name string) bool {
 // Match a direct test invocation and a client-supplied exit status. File
 // contents, "passed" in stdout and shell snippets in prose are not receipts.
 var (
-	testCommand = regexp.MustCompile(`(?i)^(?:go\s+test|(?:npm|pnpm|yarn|cargo)\s+test|(?:python3?\s+-m\s+)?pytest|(?:&\s*)?(?:"[^"]*[\\/]nvim(?:\.exe)?"|nvim(?:\.exe)?)\s+--headless\b[^;&|\n]*\s-l\s+tests?[/\\][^\s;]+)(?:\s+[^;&|\n]*)?(?:;\s*Write-Host\s+"EXIT \$LASTEXITCODE")?$`)
-	testExit    = regexp.MustCompile(`(?i)^(?:exit:\s*|Process exited with code )([0-9]{1,10})(?:\r?\n|$)`)
+	testCommand    = regexp.MustCompile(`(?i)^(?:go\s+test|(?:npm|pnpm|yarn|cargo)\s+test|(?:python3?\s+-m\s+)?pytest|(?:&\s*)?(?:"[^"]*[\\/]nvim(?:\.exe)?"|nvim(?:\.exe)?)\s+--headless\b[^;&|\n]*\s-l\s+tests?[/\\][^\s;]+)(?:\s+[^;&|\n]*)?(;\s*Write-Host\s+"EXIT \$LASTEXITCODE")?$`)
+	testExit       = regexp.MustCompile(`(?i)^(?:exit:\s*|Process exited with code )([0-9]{1,10})(?:\r?\n|$)`)
+	testExitMarker = regexp.MustCompile(`(?i)\nEXIT (-?[0-9]{1,10})$`)
 )
 
 func testResult(raw any, output string) turnEvidence {
 	args, _ := raw.(string)
 	var command struct{ Command, Cmd string }
-	if len(args) > 8192 || json.Unmarshal([]byte(args), &command) != nil || (command.Command == "") == (command.Cmd == "") ||
-		!testCommand.MatchString(strings.TrimSpace(command.Command+command.Cmd)) {
+	if len(args) > 8192 || json.Unmarshal([]byte(args), &command) != nil || (command.Command == "") == (command.Cmd == "") {
+		return noEvidence
+	}
+	invocation := testCommand.FindStringSubmatch(strings.TrimSpace(command.Command + command.Cmd))
+	if invocation == nil {
 		return noEvidence
 	}
 	match := testExit.FindStringSubmatch(output)
 	if match == nil {
 		return noEvidence
 	}
-	if match[1] == "0" {
-		return passedCheck
+	if match[1] != "0" {
+		return failedCheck
 	}
-	return failedCheck
+	// In the recognized PowerShell wrapper the last successful command
+	// can be Write-Host. Only trust its marker when explicitly requested.
+	if invocation[1] != "" {
+		marker := testExitMarker.FindStringSubmatch(output)
+		if marker == nil {
+			return noEvidence
+		}
+		if marker[1] != "0" {
+			return failedCheck
+		}
+	}
+	return passedCheck
 }
 
 // Require an affirmative sentence outside example blocks. Neither a status
@@ -174,9 +202,11 @@ var (
 	ambiguousClaim     = regexp.MustCompile(`(?i)如果|假如|假设|之前|先前|此前|上次|上一轮|示例|例如|比如|假定|并未|尚未|还没|没有|未(?:运行|执行|验证|测试)|[?？“”「」『』"]|\b(?:if|example|previously|earlier|not|never|before|suppose|unless)\b`)
 )
 
-func assertsResult(text string, claim *regexp.Regexp) bool {
+// Fenced examples and Markdown quotations cannot establish either an
+// instruction from the user or a claim about the work just performed.
+func anyProseLine(text string, matches func(string) bool) bool {
 	fence := ""
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		line = strings.TrimSpace(line)
 		if fence != "" {
 			if line == fence {
@@ -188,11 +218,17 @@ func assertsResult(text string, claim *regexp.Regexp) bool {
 			fence = line[:3]
 			continue
 		}
-		if !strings.HasPrefix(line, ">") && !ambiguousClaim.MatchString(line) && claim.MatchString(agentInlineLabel.ReplaceAllString(line, " ")) {
+		if line != "" && !strings.HasPrefix(line, ">") && matches(line) {
 			return true
 		}
 	}
 	return false
+}
+
+func assertsResult(text string, claim *regexp.Regexp) bool {
+	return anyProseLine(text, func(line string) bool {
+		return !ambiguousClaim.MatchString(line) && claim.MatchString(agentInlineLabel.ReplaceAllString(line, " "))
+	})
 }
 
 // A claim may justify checking the account even with positive reasoning.
@@ -200,7 +236,10 @@ func assertsResult(text string, claim *regexp.Regexp) bool {
 func (s *continuationSample) inspectConclusion(text string, lowCache bool) {
 	// A sequence of reads supplies no test receipt either. An earlier
 	// successful run does not establish that this turn ran the tests.
-	if (s.evidence == readsOnly || s.evidence == unverifiedEdit || s.evidence == failedCheck) && assertsResult(text, testPassedSentence) {
+	// A failed command does not contradict a positive row for a different
+	// check. A specific row is only conclusive if no check ran at all.
+	if s.evidence.guardVerification() &&
+		(assertsResult(text, testPassedSentence) || s.evidence.requiredCheck() && s.evidence.reportedVerificationPass(text)) {
 		s.finding = unverifiedTestPass
 		if s.evidence == failedCheck {
 			s.finding = contradictedTestPass

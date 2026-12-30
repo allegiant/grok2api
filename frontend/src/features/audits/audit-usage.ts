@@ -50,6 +50,7 @@ export type AuditUsageInput = {
   cachedInputTokens: number;
   outputTokens: number;
   reasoningTokens: number;
+  reasoningTokensReported?: boolean;
   totalTokens: number;
   durationMs: number;
 };
@@ -83,11 +84,14 @@ function mediaItems(audit: AuditUsageInput, labels: AuditUsageLabels): AuditUsag
 
 function tokenItems(audit: AuditUsageInput, formatNumber: (value: number) => string, labels: AuditUsageLabels): AuditUsageItem[] {
   const available = auditTokenUsageAvailable(audit);
+  // Older chat audits cannot distinguish absent details from a real zero.
+  const conversation = audit.operation === "responses" || audit.operation === "chat" || audit.operation === "messages";
+  const reasoningAvailable = available && (!conversation || audit.reasoningTokens > 0 || audit.reasoningTokensReported === true);
   return [
     { key: "input", label: labels.input, value: formatAuditTokenValue(audit.inputTokens, available, formatNumber) },
     { key: "output", label: labels.output, value: formatAuditTokenValue(audit.outputTokens, available, formatNumber) },
     { key: "cached", label: labels.cached, value: formatAuditTokenValue(audit.cachedInputTokens, available, formatNumber) },
-    { key: "reasoning", label: labels.reasoning, value: formatAuditTokenValue(audit.reasoningTokens, available, formatNumber) },
+    { key: "reasoning", label: labels.reasoning, value: formatAuditTokenValue(audit.reasoningTokens, reasoningAvailable, formatNumber) },
   ];
 }
 

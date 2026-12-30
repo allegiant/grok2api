@@ -271,7 +271,13 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	}
 	if request.Operation == conversation.OperationChat || request.Operation == conversation.OperationMessages {
 		if request.InspectConversation != nil && response.StatusCode >= 200 && response.StatusCode < 300 {
-			response.Body = request.InspectConversation(response.Body)
+			var blocked bool
+			response.Body, blocked = request.InspectConversation(response.Body, false)
+			if blocked {
+				result := responseResult(response, &releaseBody{ReadCloser: response.Body, release: release})
+				result.RateLimit = rateLimit
+				return result, nil
+			}
 		}
 		if request.Streaming && response.StatusCode >= 200 && response.StatusCode < 300 {
 			response.Body = conversation.ConvertResponseStreamWithOptions(response.Body, request.Operation, conversationOptions)

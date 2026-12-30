@@ -45,6 +45,16 @@ function values(items: Array<{ key: string; value: string }> | undefined, key: s
 }
 
 describe("buildAuditUsageView", () => {
+  for (const operation of ["responses", "chat", "messages"] as const) {
+    it(`shows a ${operation} zero only when reasoning usage was explicit`, () => {
+      for (const reported of [true, false, undefined]) {
+        const view = buildAuditUsageView(audit({ operation, reasoningTokensReported: reported, outputTokens: 57 }), formatNumber, labels);
+        assert.equal(values(view.tokenItems, "reasoning"), reported ? "0" : MISSING_AUDIT_USAGE_PLACEHOLDER);
+        assert.equal(values(view.tokenItems, "output"), "57");
+      }
+    });
+  }
+
   it("keeps the token grid when a chat request has media input", () => {
     const view = buildAuditUsageView(audit({
       mediaInputImages: 10,

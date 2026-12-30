@@ -105,6 +105,7 @@ type Record struct {
 	CachedInputTokens       int64
 	OutputTokens            int64
 	ReasoningTokens         int64
+	ReasoningTokensReported *bool // nil for records predating reasoning usage tracking.
 	TotalTokens             int64
 	CostInUSDTicks          int64
 	EstimatedCostInUSDTicks int64

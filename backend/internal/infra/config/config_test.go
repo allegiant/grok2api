@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -208,6 +209,18 @@ func TestContinuationCheckConfig(t *testing.T) {
 		}
 		if err != nil || cfg.ContinuationCheck != mode || cfg.QualityGuard.Enabled || cfg.QualityGuard.RequestRetry.Enabled {
 			t.Fatalf("mode %q changed unrelated guard settings or failed to load: %v", mode, err)
+		}
+		if cfg.BlockZeroReasoningEnabled() != (mode == "cooldown") {
+			t.Fatalf("unexpected zero reasoning policy for %q", mode)
+		}
+		for _, explicit := range []bool{true, false} {
+			if err := os.WriteFile(path, []byte(data+"blockZeroReasoning: "+strconv.FormatBool(explicit)+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if err != nil || cfg.BlockZeroReasoningEnabled() != explicit {
+				t.Fatalf("explicit zero guard = %t in mode %q: %v", explicit, mode, err)
+			}
 		}
 	}
 }

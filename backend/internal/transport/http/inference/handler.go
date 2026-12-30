@@ -331,7 +331,8 @@ func (h *Handler) createChatCompletion(c *gin.Context) {
 	requestID, _ := c.Get(middleware.RequestIDKey)
 	requestIDValue, _ := requestID.(string)
 	result, err := h.gateway.CreateChatCompletion(c.Request.Context(), gateway.Input{
-		RequestID: requestIDValue, ClientKey: clientKey, PublicModel: request.Model,
+		GuardHeartbeat: guardHeartbeat(c, streamProtocolChat),
+		RequestID:      requestIDValue, ClientKey: clientKey, PublicModel: request.Model,
 		Body: body, Streaming: request.Stream, PromptCacheKey: request.PromptCacheKey,
 		PromptCacheSeed:           extractPromptCacheSeed(c.Request.Header, body),
 		AllowClientToolCacheRoute: allowBuildClientToolCacheRoute(c.Request.Header),
@@ -380,7 +381,8 @@ func (h *Handler) createMessage(c *gin.Context) {
 	requestID, _ := c.Get(middleware.RequestIDKey)
 	requestIDValue, _ := requestID.(string)
 	result, err := h.gateway.CreateMessage(c.Request.Context(), gateway.Input{
-		RequestID: requestIDValue, ClientKey: clientKey, PublicModel: request.Model,
+		GuardHeartbeat: guardHeartbeat(c, streamProtocolAnthropic),
+		RequestID:      requestIDValue, ClientKey: clientKey, PublicModel: request.Model,
 		Body: body, Streaming: request.Stream, PromptCacheKey: request.PromptCacheKey,
 		PromptCacheSeed:           extractPromptCacheSeed(c.Request.Header, body),
 		AllowClientToolCacheRoute: allowBuildClientToolCacheRoute(c.Request.Header),
@@ -1173,7 +1175,8 @@ func (h *Handler) handleCreate(c *gin.Context, compact bool) {
 	requestIDValue, _ := requestID.(string)
 	h.logResponsesRequestShape(requestIDValue, body)
 	input := gateway.Input{
-		RequestID: requestIDValue, ClientKey: clientKey, PublicModel: request.Model,
+		GuardHeartbeat: guardHeartbeat(c, streamProtocolResponses),
+		RequestID:      requestIDValue, ClientKey: clientKey, PublicModel: request.Model,
 		Body: body, Streaming: request.Stream, PromptCacheKey: request.PromptCacheKey,
 		PromptCacheSeed: extractPromptCacheSeed(c.Request.Header, body), PreviousResponseID: request.PreviousResponseID,
 		AllowClientToolCacheRoute: allowBuildClientToolCacheRoute(c.Request.Header),
@@ -1570,6 +1573,10 @@ func streamAbortTrailer(protocol streamProtocol, cause error, meta responseMetad
 	case errors.Is(cause, neterror.ErrUpstreamStreamIncomplete):
 		code, message = "upstream_stream_incomplete", "上游流式响应未完整结束"
 	}
+	return streamErrorTrailer(protocol, code, message, meta, compat)
+}
+
+func streamErrorTrailer(protocol streamProtocol, code, message string, meta responseMetadata, compat *responsesCompatState) []byte {
 	switch protocol {
 	case streamProtocolChat:
 		payload, err := json.Marshal(map[string]any{
@@ -2146,11 +2153,18 @@ func extractMetadata(data []byte) responseMetadata {
 		return metadata
 	}
 	metadata.Usage = usage.toGatewayUsage(metadata.Model)
+	// Some streams open with zero-filled counters. Only a terminal Responses
+	// event (or an unwrapped JSON response) can confirm a zero for the turn.
+	if metadata.Usage.ReasoningTokens == 0 && strings.HasPrefix(root.Type, "response.") &&
+		root.Type != "response.completed" && root.Type != "response.incomplete" && root.Type != "response.failed" {
+		metadata.Usage.ReasoningTokensReported = false
+	}
 	metadata.cacheCreationInputTokens = usage.CacheCreationInputTokens
 	return metadata
 }
 
 type responsePayloadDTO struct {
+	Type           string              `json:"type"`
 	ID             string              `json:"id"`
 	Model          string              `json:"model"`
 	SequenceNumber int64               `json:"sequence_number"`
@@ -2188,8 +2202,8 @@ type responseInputDetailsDTO struct {
 }
 
 type responseOutputDetailsDTO struct {
-	ReasoningTokens int64 `json:"reasoning_tokens"`
-	ThinkingTokens  int64 `json:"thinking_tokens"`
+	ReasoningTokens *int64 `json:"reasoning_tokens"`
+	ThinkingTokens  *int64 `json:"thinking_tokens"`
 }
 
 type responseContextDetailsDTO struct {
@@ -2227,16 +2241,20 @@ func (value responseUsageDTO) toGatewayUsage(responseModel string) gateway.Usage
 	if cached == 0 {
 		cached = value.CacheReadInputTokens
 	}
-	reasoning := value.OutputTokensDetails.ReasoningTokens
-	if reasoning == 0 {
-		reasoning = value.CompletionTokensDetails.ReasoningTokens
-	}
-	if reasoning == 0 {
-		reasoning = value.OutputTokensDetails.ThinkingTokens
+	var reasoning int64
+	var reasoningReported bool
+	for _, count := range [...]*int64{value.OutputTokensDetails.ReasoningTokens, value.CompletionTokensDetails.ReasoningTokens, value.OutputTokensDetails.ThinkingTokens} {
+		if count != nil && *count >= 0 {
+			reasoning, reasoningReported = *count, true
+			if reasoning > 0 {
+				break
+			}
+		}
 	}
 	return gateway.Usage{
-		Reported:    true,
-		InputTokens: input, CachedInputTokens: cached,
+		ReasoningTokensReported: reasoningReported,
+		Reported:                true,
+		InputTokens:             input, CachedInputTokens: cached,
 		OutputTokens: output, ReasoningTokens: reasoning,
 		TotalTokens: total, CostInUSDTicks: value.CostInUSDTicks,
 		NumSourcesUsed: value.NumSourcesUsed, NumServerSideToolsUsed: value.NumServerSideToolsUsed,
@@ -2256,6 +2274,7 @@ func hasUsageMetadata(usage gateway.Usage) bool {
 // preventing a later partial frame from erasing an already parsed cache hit.
 func mergeGatewayUsage(base, next gateway.Usage) gateway.Usage {
 	base.Reported = base.Reported || next.Reported
+	base.ReasoningTokensReported = base.ReasoningTokensReported || next.ReasoningTokensReported
 	if next.InputTokens > 0 {
 		base.InputTokens = next.InputTokens
 	}
@@ -2326,6 +2345,9 @@ func isEventStreamContentType(value string) bool {
 }
 
 func writeOpenAIError(c *gin.Context, status int, code, message string) {
+	if writeGuardStreamError(c, code, message) {
+		return
+	}
 	errorType := "invalid_request_error"
 	switch {
 	case status == http.StatusUnauthorized:
@@ -2428,8 +2450,11 @@ func writeGatewayAnthropicError(c *gin.Context, err error) {
 			status, errorType, message = http.StatusServiceUnavailable, "overloaded_error", credentialErrorMessage(clientCode)
 		} else {
 			status, message = upstreamFailure.HTTPStatus, upstreamFailure.PublicMessage
-			if upstreamFailure.Code == "upstream_header_timeout" {
+			switch upstreamFailure.Code {
+			case "upstream_header_timeout":
 				errorType = "timeout_error"
+			case "unverified_test_pass", "contradicted_test_pass", "unverified_write", "zero_reasoning", "response_guard_limit":
+				clientCode = upstreamFailure.Code
 			}
 		}
 		if !isUpstreamCredentialStatus(upstreamFailure.HTTPStatus) && upstreamFailure.RetryAfter > 0 {
@@ -2493,6 +2518,13 @@ func selectionErrorResponse(c *gin.Context, failure *gateway.SelectionUnavailabl
 }
 
 func writeAnthropicError(c *gin.Context, status int, errorType, message string, errorCode ...string) {
+	code := errorType
+	if len(errorCode) > 0 && errorCode[0] != "" {
+		code = errorCode[0]
+	}
+	if writeGuardStreamError(c, code, message) {
+		return
+	}
 	errorPayload := gin.H{"type": errorType, "message": message}
 	if len(errorCode) > 0 && errorCode[0] != "" && errorCode[0] != "upstream_unavailable" {
 		errorPayload["code"] = errorCode[0]

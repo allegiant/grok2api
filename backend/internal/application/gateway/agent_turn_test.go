@@ -39,7 +39,11 @@ func (a *agentProtocolAdapter) ForwardResponse(ctx context.Context, r provider.R
 		return res, err
 	}
 	if r.InspectConversation != nil {
-		res.Body = r.InspectConversation(res.Body)
+		var blocked bool
+		res.Body, blocked = r.InspectConversation(res.Body, false)
+		if blocked {
+			return res, nil
+		}
 	}
 	if r.Streaming {
 		res.Body = conversation.ConvertResponseStreamWithOptions(res.Body, r.Operation, conversation.ResponseOptions{})

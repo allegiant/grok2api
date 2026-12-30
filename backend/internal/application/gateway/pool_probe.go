@@ -148,7 +148,8 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 				"previous_result", previousResult, "result", item.Verdict(),
 				"early", early, "previous_passes", previousPasses, "previous_pass_age_s", previousAge,
 				"current", changed, "passes", item.Passes, "failures", item.Failures, "paused", !pause.IsZero(),
-				"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens, probeCost(usage))
+				"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens,
+				"reasoning_tokens_reported", usage.ReasoningTokensReported, probeCost(usage))
 		}
 		if !coding && changed && ctx.Err() == nil && m.cooldown && confirmFailure && outcome == probeWrongTool {
 			s.coolContinuation(final, t)

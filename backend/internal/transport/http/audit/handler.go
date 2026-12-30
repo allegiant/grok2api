@@ -112,6 +112,7 @@ type auditResponse struct {
 	CachedInputTokens       int64                     `json:"cachedInputTokens"`
 	OutputTokens            int64                     `json:"outputTokens"`
 	ReasoningTokens         int64                     `json:"reasoningTokens"`
+	ReasoningTokensReported *bool                     `json:"reasoningTokensReported,omitempty"`
 	TotalTokens             int64                     `json:"totalTokens"`
 	CostInUSDTicks          int64                     `json:"costInUsdTicks"`
 	EstimatedCostInUSDTicks int64                     `json:"estimatedCostInUsdTicks"`
@@ -494,6 +495,7 @@ func newAuditResponse(value auditdomain.Record) auditResponse {
 		MediaInputImages: value.MediaInputImages, MediaOutputImages: value.MediaOutputImages, MediaOutputSeconds: value.MediaOutputSeconds,
 		InputTokens: value.InputTokens, CachedInputTokens: value.CachedInputTokens, OutputTokens: value.OutputTokens,
 		ReasoningTokens: value.ReasoningTokens, TotalTokens: value.TotalTokens, CostInUSDTicks: value.CostInUSDTicks,
+		ReasoningTokensReported: value.ReasoningTokensReported,
 		EstimatedCostInUSDTicks: value.EstimatedCostInUSDTicks, PricingModel: value.PricingModel, PricingVersion: value.PricingVersion,
 		Billing:        newBillingBreakdown(value),
 		NumSourcesUsed: value.NumSourcesUsed, NumServerSideToolsUsed: value.NumServerSideToolsUsed,

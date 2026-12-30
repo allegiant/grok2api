@@ -303,6 +303,10 @@ func (c *streamConverter) handle(event string, data []byte) error {
 	case "response.created", "response.in_progress":
 		var response responseEnvelope
 		_ = json.Unmarshal(root["response"], &response)
+		// A provisional zero cannot establish the final reasoning count.
+		if n := response.Usage.OutputTokensDetails.ReasoningTokens; n != nil && *n == 0 {
+			response.Usage.OutputTokensDetails.ReasoningTokens = nil
+		}
 		c.setResponse(response)
 		return c.start()
 	case "response.output_text.delta":
@@ -796,8 +800,8 @@ func mergeResponseUsage(current, update responseUsage) responseUsage {
 	if update.InputTokensDetails.CachedTokens != 0 {
 		current.InputTokensDetails.CachedTokens = update.InputTokensDetails.CachedTokens
 	}
-	if update.OutputTokensDetails.ReasoningTokens != 0 {
-		current.OutputTokensDetails.ReasoningTokens = update.OutputTokensDetails.ReasoningTokens
+	if n := update.OutputTokensDetails.ReasoningTokens; n != nil && (*n > 0 || *n == 0 && current.OutputTokensDetails.ReasoningTokens == nil) {
+		current.OutputTokensDetails.ReasoningTokens = n
 	}
 	if update.ContextDetails.InputTokens != 0 {
 		current.ContextDetails.InputTokens = update.ContextDetails.InputTokens

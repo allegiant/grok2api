@@ -14,6 +14,46 @@ const streamKeepaliveInterval = 15 * time.Second
 // lines, so it never reaches the message body of any protocol we proxy.
 const streamKeepaliveComment = ": keepalive\n\n"
 
+const guardStreamKey = "grok2api.guardStream"
+
+// The gateway calls this synchronously only when it is waiting for a
+// terminal event. Until the first comment, HTTP errors are still possible.
+func guardHeartbeat(c *gin.Context, protocol streamProtocol) func() error {
+	return func() error {
+		if err := setResponseWriteDeadline(c.Writer); err != nil {
+			return err
+		}
+		if !c.Writer.Written() {
+			c.Header("Content-Type", "text/event-stream")
+			c.Header("Cache-Control", "no-cache")
+			c.Header("X-Accel-Buffering", "no")
+			c.Set(guardStreamKey, protocol)
+		}
+		if _, err := c.Writer.WriteString(streamKeepaliveComment); err != nil {
+			return err
+		}
+		c.Writer.Flush()
+		return nil
+	}
+}
+
+func writeGuardStreamError(c *gin.Context, code, message string) bool {
+	raw, ok := c.Get(guardStreamKey)
+	if !ok {
+		return false
+	}
+	protocol := raw.(streamProtocol)
+	if protocol == streamProtocolAnthropic && code != "" {
+		message = code + ": " + message
+	}
+	c.Abort()
+	if setResponseWriteDeadline(c.Writer) == nil {
+		_, _ = c.Writer.Write(streamErrorTrailer(protocol, code, message, responseMetadata{}, nil))
+		c.Writer.Flush()
+	}
+	return true
+}
+
 // streamKeepalive serializes SSE writes and adds idle heartbeats between events.
 type streamKeepalive struct {
 	gin.ResponseWriter

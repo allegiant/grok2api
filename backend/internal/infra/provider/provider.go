@@ -386,7 +386,8 @@ type ResponseResourceRequest struct {
 	ClientFunctionsOnly bool
 	// InspectConversation wraps successful Responses bodies before Chat or
 	// Messages conversion strips tool, usage and terminal-event evidence.
-	InspectConversation func(io.ReadCloser) io.ReadCloser `json:"-"`
+	// When blocked, leave the body unconverted for gateway cleanup.
+	InspectConversation func(body io.ReadCloser, recovered bool) (wrapped io.ReadCloser, blocked bool) `json:"-"`
 	// SingleAttempt limits a background inspection to one inference POST.
 	// The scheduler must see the original status, including a 402 or 429.
 	SingleAttempt bool `json:"-"`

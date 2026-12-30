@@ -145,6 +145,13 @@ audit:
 # 每道复核题消耗约 3.3 万输入 token。无需启动 quality-guard 容器。
 continuationCheck: "off"
 
+# 可选。省略时只在 cooldown 模式启用。显式 true 或 false 可独立控制，重启生效。
+# Build / Console 的 grok-4.7 会等本轮结束，再交付正文和工具参数。
+# 已开启推理且上游明确报告 0 时拦截。缺失计量不会按 0 处理。
+# 等待时仅发送 SSE 心跳。暂存上限为 8 MiB，超限停止交付。
+# 在剩余尝试次数内，安全的请求可在原账号补试一次，若仍被拦截且上下文可迁移，再换同渠道账号一次。
+# blockZeroReasoning: true
+
 # [按需启用] 账号池主动巡检会额外消耗上游额度，要求 continuationCheck 为 verify 或 cooldown。
 # 管理端可在线调整。数据库已有巡检设置时，优先使用保存的设置。
 poolInspection:

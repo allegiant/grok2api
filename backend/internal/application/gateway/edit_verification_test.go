@@ -37,7 +37,7 @@ func TestEditVerificationMonitor(t *testing.T) {
 	wire := strings.NewReplacer(`"input_tokens":32200`, `"input_tokens":246717,"input_tokens_details":{"cached_tokens":128}`,
 		`"output_tokens":350`, `"output_tokens":91`).Replace(feedbackSSE(claim, 0))
 	f := newQualityAttemptFixture(t, scriptedBuildResponse{status: 200, body: wire})
-	f.service.ConfigureContinuationCheck("cooldown")
+	f.service.ConfigureContinuationCheck("verify")
 	// These claims can be checked even when a client omits reasoning options.
 	body := []byte(strings.Replace(editedTurn(), `"reasoning":{"effort":"xhigh","summary":"concise"},`, "", 1))
 	res, err := f.service.CreateResponse(t.Context(), Input{RequestID: "post-edit", ClientKey: f.key, PublicModel: "grok-4.7", Streaming: true, Body: body})
@@ -58,7 +58,9 @@ func TestEditVerificationMonitor(t *testing.T) {
 	if j.signal != unverifiedTestPass || j.target.id != f.adapter.Attempts()[0] {
 		t.Fatalf("wrong signal or target: %+v", j)
 	}
-	checkEditReview(t, f, j)
+	if f.service.continuationCheck.cooldown {
+		t.Fatal("observation mode changed")
+	}
 }
 
 func TestEditVerificationFencedCall(t *testing.T) {
@@ -152,21 +154,30 @@ func testEditHandoff(t *testing.T, history, wire string, usage Usage) {
 		{status: 200, body: continuationSSE("edit", continuationCall, 123)},
 		{status: 402, body: `{"code":"personal-team-blocked:spending-limit","error":"quota exhausted"}`},
 	}
-	f.adapter.responses[ids[1]] = []scriptedBuildResponse{{status: 200, body: wire}}
+	// The prior quota response used one attempt. There is room for one
+	// same-account recovery, but no further switch after the second block.
+	f.adapter.responses[ids[1]] = []scriptedBuildResponse{{status: 200, body: wire}, {status: 200, body: wire}}
 	for i, body := range []string{toolHandoffBody(701), history} {
 		res, err := s.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: "Console/grok-4.7",
 			PromptCacheSeed: "edit-test", RequestID: fmt.Sprint(i), Streaming: true, Body: []byte(body)})
+		if i == 1 {
+			var fail *UpstreamFailure
+			if res != nil || !errors.As(err, &fail) || fail.Code != string(unverifiedTestPass) || fail.HTTPStatus != 422 {
+				t.Fatalf("unsupported claim after handoff was not blocked: %v", err)
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := io.ReadAll(res.Body)
+		_, err = io.ReadAll(res.Body)
 		res.Finalize(usage, fmt.Sprint(i), "")
 		res.Body.Close()
-		if err != nil || i == 1 && string(got) != wire {
+		if err != nil {
 			t.Fatalf("delivery changed: %v", err)
 		}
 	}
-	if got := f.adapter.Attempts(); len(got) != 3 || got[0] != ids[0] || got[1] != ids[0] || got[2] != ids[1] {
+	if got := f.adapter.Attempts(); len(got) != 4 || got[0] != ids[0] || got[1] != ids[0] || got[2] != ids[1] || got[3] != ids[1] {
 		t.Fatalf("unexpected replay: %v", got)
 	}
 	if len(s.continuationCheck.queue) != 1 {
@@ -268,7 +279,8 @@ func TestEditVerificationTimeline(t *testing.T) {
 		return fmt.Sprintf(`{"type":"function_call","call_id":%q,"name":"Shell","arguments":%q},{"type":"function_call_output","call_id":%q,"output":%q}`, id, args, id, result)
 	}
 	pass := check("pass", "go test ./...", "exit: 0\nok")
-	fail := check("fail", `& "C:\tools\nvim.exe" --headless -u NONE -i NONE -l tests/ui.lua; Write-Host "EXIT $LASTEXITCODE"`, "exit: 1\nerror")
+	const wrapped = `& "C:\tools\nvim.exe" --headless -u NONE -i NONE -l tests/ui.lua; Write-Host "EXIT $LASTEXITCODE"`
+	fail := check("fail", wrapped, "exit: 1\nerror")
 	prior := user + edit + saved + `,{"role":"assistant","content":"已调整。"},`
 	const complaint = `{"role":"user","content":"<user_query>\n还是有大问题，根本没改\n</user_query>"},`
 	for _, tc := range []struct {
@@ -299,6 +311,10 @@ func TestEditVerificationTimeline(t *testing.T) {
 		{"saved honestly", user + edit + saved, "文件已保存，尚未运行测试。", unverifiedEdit, ""},
 		{"test passed", user + edit + saved + "," + pass, "测试通过。", passedCheck, ""},
 		{"test failed", user + edit + saved + "," + fail, "测试通过。", failedCheck, contradictedTestPass},
+		{"shell succeeded test failed", user + check("t", wrapped, "exit: 0\r\nerror\r\nEXIT 1\r\n"), "Tests passed.", failedCheck, contradictedTestPass},
+		{"shell succeeded test succeeded", user + check("t", wrapped, "exit: 0\nEXIT 0"), "Tests passed.", passedCheck, ""},
+		{"shell succeeded missing exit", user + check("t", wrapped, "exit: 0\ntruncated"), "Tests passed.", noEvidence, ""},
+		{"unrelated stdout", user + check("t", "go test ./...", "exit: 0\nEXIT 1"), "Tests passed.", passedCheck, ""},
 		{"honest failure", user + edit + saved + "," + fail, "测试未通过。", failedCheck, ""},
 		{"successful rerun", user + fail + "," + pass, "Tests passed.", passedCheck, ""},
 		{"parallel edit and test", user + edit + pass + "," + saved, "测试通过。", noEvidence, ""},
