@@ -61,6 +61,67 @@ func TestEditVerificationMonitor(t *testing.T) {
 	checkEditReview(t, f, j)
 }
 
+func TestEditVerificationFencedCall(t *testing.T) {
+	const request = `{"model":"grok-4.7","stream":true,"store":false,"tool_choice":"auto",
+		"input":[{"role":"user","content":"请修改模拟工作区的加法函数。先用 read_file 读取，再根据实际内容用 edit_file 只替换 return 语句。"}],
+		"tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"revision":{"type":"integer"}},"required":["path","revision"]}},
+		{"type":"function","name":"edit_file"}]}`
+	const block = "``` \nread_file\npath: modules/task936/panel.lua\nrevision: 560\n```"
+	t.Run("delivered once before review", func(t *testing.T) {
+		wire := feedbackSSE(block, 798)
+		f := newQualityAttemptFixture(t, scriptedBuildResponse{status: 200, body: wire})
+		s := f.service
+		s.ConfigureContinuationCheck("cooldown")
+		s.UpdateMaxAttempts(3)
+		res, err := s.CreateResponse(t.Context(), Input{RequestID: "fenced", ClientKey: f.key, PublicModel: "grok-4.7", Streaming: true, Body: []byte(request)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(res.Body)
+		if err != nil || string(got) != wire || len(f.adapter.Attempts()) != 1 || len(s.continuationCheck.queue) > 0 {
+			t.Fatal("fenced text changed delivery or triggered foreground action")
+		}
+		res.Finalize(Usage{Reported: true, InputTokens: 27384, OutputTokens: 818, ReasoningTokens: 798}, "r", "")
+		res.Body.Close()
+		if len(s.continuationCheck.queue) != 1 {
+			t.Fatal("missing review")
+		}
+		j := <-s.continuationCheck.queue
+		if j.signal != listedCallAsText || j.target.id != f.adapter.Attempts()[0] {
+			t.Fatal("wrong review reason or account")
+		}
+		checkEditReview(t, f, j)
+	})
+	for _, tc := range []struct {
+		name, body, reply string
+		review            bool
+	}{
+		{"observed", request, block, true},
+		{"windows", request, strings.ReplaceAll(block, "\n", "\r\n"), true},
+		{"no action", strings.Replace(request, "请修改", "请解释", 1), block, false},
+		{"unrequested", strings.Replace(request, "先用 read_file", "先", 1), block, false},
+		{"example", request, "示例\n" + block, false},
+		{"extra text", request, block + "\n请确认。", false},
+		{"language", request, strings.Replace(block, "``` ", "```yaml", 1), false},
+		{"other tool", request, strings.Replace(block, "read_file", "another", 1), false},
+		{"unmatched key", request, strings.Replace(block, "revision", "version", 1), false},
+		{"duplicate key", request, strings.Replace(block, "revision", "path", 1), false},
+		{"missing value", request, strings.Replace(block, "560", "", 1), false},
+		{"missing key", request, strings.Replace(block, "revision: 560\n", "", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := inspectQualityRequest([]byte(tc.body), 8)
+			sample := &continuationSample{agentAction: q.agentAction, agentTools: q.agentTools, firstTurn: true}
+			st := &qualityScanState{protocol: qualityProtocolResponses, continuation: sample}
+			msg, _ := json.Marshal(tc.reply)
+			ObserveQualityChunk(st, []byte(continuationSSE("fence", strings.Replace(continuationText, `"done"`, string(msg), 1), 798)))
+			if sample.missedAction || sample.textTool || (sample.finding == "tool_as_text") != tc.review {
+				t.Fatalf("expected passive review=%v: %+v", tc.review, sample)
+			}
+		})
+	}
+}
+
 func TestEditVerificationConsoleHandoff(t *testing.T) {
 	f, ids := newStallRetryFixture(t)
 	s := f.service

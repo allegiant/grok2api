@@ -45,6 +45,7 @@ const (
 	unverifiedTestPass     continuationSignal = "unverified_test_pass"
 	contradictedTestPass   continuationSignal = "contradicted_test_pass"
 	unverifiedWrite        continuationSignal = "unverified_write"
+	listedCallAsText       continuationSignal = "tool_as_text"
 	zeroTool               continuationSignal = "zero_reasoning_tool"
 	missingFunction        continuationSignal = "missing_required_function"
 	cappedFunction         continuationSignal = "required_function_output_limit"
@@ -59,7 +60,7 @@ func (signal continuationSignal) needsCorroboration() bool {
 }
 
 func (signal continuationSignal) stoppedTurn() bool {
-	return signal == shortFollowupStop || signal == unverifiedTestPass || signal == contradictedTestPass || signal == unverifiedWrite
+	return signal == shortFollowupStop || signal == unverifiedTestPass || signal == contradictedTestPass || signal == unverifiedWrite || signal == listedCallAsText
 }
 
 type continuationTarget struct {

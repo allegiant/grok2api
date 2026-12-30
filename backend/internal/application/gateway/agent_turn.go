@@ -73,12 +73,14 @@ type agentParameter struct{ tool, name string }
 type agentToolSchema struct {
 	pairs         map[agentParameter]bool
 	shorthand     map[string]bool
+	listed        map[string]int
 	namedAction   bool
 	editFeedback  bool
 	briefFeedback bool
 }
 
 var agentNamedCall = regexp.MustCompile(`(?:调用|(?i:\bcall|\binvoke)\s+)\s*([a-zA-Z_][a-zA-Z_0-9.-]{0,127})(?:$|[\s,，。;；:：!?！？])`)
+var agentListedCall = regexp.MustCompile(`(?:先用|使用|调用|(?i:\buse|\bcall|\binvoke)\s+)\s*([a-zA-Z_][a-zA-Z_0-9.-]{0,127})(?:$|[\s,，。;；:：!?！？])`)
 var agentNamedClaim = regexp.MustCompile(`已(?:经)?(?:按(?:照)?|根据|依照)[^\n。！？；，]{1,32}(?:修改|改成|调整|更新|修复|提交|写入|替换|实现|应用|对齐)`)
 
 func agentReadTool(name string) bool {
@@ -112,6 +114,11 @@ func agentParameters(value any, action string) agentToolSchema {
 		}
 	}
 	keys.shorthand = make(map[string]bool, len(named))
+	listed := agentListedCall.FindAllStringSubmatch(action, -1)
+	keys.listed = make(map[string]int, len(listed))
+	for _, call := range listed {
+		keys.listed[call[1]] = 0
+	}
 	for _, raw := range tools {
 		tool, _ := raw.(map[string]any)
 		name, _ := tool["name"].(string)
@@ -122,6 +129,9 @@ func agentParameters(value any, action string) agentToolSchema {
 			keys.pairs[agentParameter{name, k}] = true
 		}
 		required, _ := schema["required"].([]any)
+		if _, ok := keys.listed[name]; ok && len(props) >= 2 && len(required) == len(props) {
+			keys.listed[name] = len(props)
+		}
 		if !named[name] || len(props) != 1 || len(required) != 1 {
 			continue
 		}
@@ -161,6 +171,33 @@ func (tools agentToolSchema) matchesShorthand(text string) bool {
 	return m != nil && tools.shorthand[m[1]] && !agentBlocker.MatchString(m[2]) && !agentStatusValue.MatchString(m[2])
 }
 
+// Recognize a complete, unlabelled block containing only the requested
+// function and all its fields. Never parse, log or execute the values.
+func (tools agentToolSchema) matchesListedCall(text string) bool {
+	if len(tools.listed) == 0 || !strings.HasPrefix(text, "```") {
+		return false
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) < 5 || strings.TrimSpace(lines[0]) != "```" || strings.TrimSpace(lines[len(lines)-1]) != "```" {
+		return false
+	}
+	name := strings.TrimSpace(lines[1])
+	fields := lines[2 : len(lines)-1]
+	if tools.listed[name] != len(fields) {
+		return false
+	}
+	seen := make(map[string]bool, len(fields))
+	for _, line := range fields {
+		key, value, ok := strings.Cut(line, ":")
+		key = strings.TrimSpace(key)
+		if !ok || strings.TrimSpace(value) == "" || seen[key] || !tools.pairs[agentParameter{name, key}] {
+			return false
+		}
+		seen[key] = true
+	}
+	return true
+}
+
 func (tools agentToolSchema) textLimit() int {
 	if tools.editFeedback {
 		return 512
@@ -195,6 +232,11 @@ func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem
 		s.inspectConclusion(text, lowCache)
 	}
 	if !s.agentAction || runes >= s.agentTools.textLimit() {
+		return
+	}
+	if s.agentTools.matchesListedCall(text) {
+		// Observe after delivery only. Do not set replay flags for a block.
+		s.finding = listedCallAsText
 		return
 	}
 	if s.agentTools.editFeedback {
