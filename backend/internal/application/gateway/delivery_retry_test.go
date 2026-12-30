@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
@@ -39,20 +40,16 @@ func TestDeliveryRetryRecovers(t *testing.T) {
 	for _, route := range []string{"Build", "Console"} {
 		for _, op := range []audit.Operation{audit.OperationResponses, audit.OperationChat, audit.OperationMessages} {
 			for _, stream := range []bool{true, false} {
-				for _, switchAccount := range []bool{false, true} {
-					t.Run(fmt.Sprintf("%s/%s/stream=%t/switch=%t", route, op, stream, switchAccount), func(t *testing.T) {
+				for _, switches := range []int{1, 2} {
+					t.Run(fmt.Sprintf("%s/%s/stream=%t/switches=%d", route, op, stream, switches), func(t *testing.T) {
 						f, ids, a := deliveryFixture(t, route)
 						bad := scriptedBuildResponse{status: 200, body: strings.ReplaceAll(agentWire(t, stream, "bad", continuationCall, 0), "lookup", "blocked_tool")}
 						good := scriptedBuildResponse{status: 200, body: agentWire(t, stream, "accepted", continuationCall, 150)}
-						a.responses[ids[0]] = []scriptedBuildResponse{bad, good}
-						want := []uint64{ids[0], ids[0]}
-						same, switches := 1, 0
-						if switchAccount {
-							a.responses[ids[0]] = []scriptedBuildResponse{bad, bad, bad}
-							a.responses[ids[1]] = []scriptedBuildResponse{bad, good}
-							want = append(want, ids[0], ids[1], ids[1])
-							same, switches = 3, 1
+						want := ids[:switches+1]
+						for _, id := range ids[:switches] {
+							a.responses[id] = []scriptedBuildResponse{bad}
 						}
+						a.responses[ids[switches]] = []scriptedBuildResponse{good}
 						body := strings.Replace(agentInput(op, "查一下明天的安排"), `"stream":true`, fmt.Sprintf(`"stream":%t`, stream), 1)
 						in := Input{PublicModel: route + "/grok-4.7", ClientKey: f.key, Body: []byte(body), RequestID: "recovery", PromptCacheSeed: "recovery-session", Streaming: stream}
 						call := f.service.CreateResponse
@@ -93,7 +90,7 @@ func TestDeliveryRetryRecovers(t *testing.T) {
 								t.Fatal("wrong delivered usage")
 							}
 						}
-						if codes[""] != 1 || codes["delivery_retry_same_zero_reasoning"] != same || codes["delivery_retry_switch_zero_reasoning"] != switches {
+						if codes[""] != 1 || codes["delivery_retry_same_zero_reasoning"] != 0 || codes["delivery_retry_switch_zero_reasoning"] != switches {
 							t.Fatalf("wrong audit labels %v", codes)
 						}
 					})
@@ -113,8 +110,8 @@ func TestDeliveryRetryBoundaries(t *testing.T) {
 	}{
 		{"unlimited", plain, zero, -1, 5},
 		{"normal", plain, zero, 5, 5},
-		{"two per account", plain, zero, 4, 4},
-		{"avoid single shot switch", plain, zero, 3, 3},
+		{"four attempts", plain, zero, 4, 4},
+		{"three accounts", plain, zero, 3, 3},
 		{"one retry", plain, zero, 2, 2},
 		{"no retry", plain, zero, 1, 1},
 		{"stored", plain + `,"store":true`, zero, 3, 1},
@@ -136,8 +133,10 @@ func TestDeliveryRetryBoundaries(t *testing.T) {
 			res, err := f.service.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: "Build/grok-4.7", Streaming: true, RequestID: "cap", Body: []byte("{" + base + tc.fields + "}")})
 			var fail *UpstreamFailure
 			want := []uint64{ids[0], ids[0], ids[0], ids[0], ids[0]}[:tc.attempts]
-			if tc.fields == plain && tc.attempts >= 4 {
-				want[tc.attempts-2], want[tc.attempts-1] = ids[1], ids[1]
+			if tc.fields == plain {
+				for i := range want {
+					want[i] = ids[min(i, len(ids)-1)]
+				}
 			}
 			if res != nil || !errors.As(err, &fail) || fail.HTTPStatus != 422 || fail.Code != "zero_reasoning" || !slices.Equal(a.Attempts(), want) {
 				t.Fatalf("result=%v err=%v attempts=%v", res != nil, err, a.Attempts())
@@ -191,12 +190,13 @@ func TestDeliveryRetryStopsOnError(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, ids, a := deliveryFixture(t, "Build")
-			a.responses[ids[0]] = []scriptedBuildResponse{{status: 200, body: continuationSSE("first", continuationText, 0)}, tc.response}
+			a.responses[ids[0]] = []scriptedBuildResponse{{status: 200, body: continuationSSE("first", continuationText, 0)}}
+			a.responses[ids[1]] = []scriptedBuildResponse{tc.response}
 			res, err := f.service.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: "Build/grok-4.7", RequestID: "stop", Streaming: true, Body: []byte(`{"stream":true,"model":"grok-4.7","input":"hi"}`)})
 			if res != nil {
 				res.Body.Close()
 			}
-			if err == nil || res != nil || !slices.Equal(a.Attempts(), []uint64{ids[0], ids[0]}) || a.refreshes.Load() != 0 {
+			if err == nil || res != nil || !slices.Equal(a.Attempts(), ids[:2]) || a.refreshes.Load() != 0 {
 				t.Fatalf("err=%v attempts=%v", err, a.Attempts())
 			}
 		})
@@ -210,12 +210,13 @@ func TestDeliveryRetryConversationBinding(t *testing.T) {
 				f, ids, a := deliveryFixture(t, route)
 				bad := scriptedBuildResponse{status: 200, body: continuationSSE("blocked", continuationText, 0)}
 				good := scriptedBuildResponse{status: 200, body: continuationSSE("ok", continuationText, 19)}
-				a.responses[ids[0]] = []scriptedBuildResponse{bad, bad, bad, good}
-				a.responses[ids[1]] = []scriptedBuildResponse{bad, bad, good}
+				a.responses[ids[0]] = []scriptedBuildResponse{bad, good}
+				a.responses[ids[1]] = []scriptedBuildResponse{bad}
+				a.responses[ids[2]] = []scriptedBuildResponse{bad, bad, bad, good}
 				bound := ids[0]
 				if accepted {
-					a.responses[ids[1]][1] = good
-					bound = ids[1]
+					a.responses[ids[2]][2] = good
+					bound = ids[2]
 				}
 				for i := range 2 {
 					in := Input{ClientKey: f.key, PublicModel: route + "/grok-4.7", PromptCacheSeed: "plain-session", RequestID: fmt.Sprint(i), Streaming: true, Body: []byte(`{"model":"grok-4.7","input":"hi","stream":true}`)}
@@ -237,7 +238,7 @@ func TestDeliveryRetryConversationBinding(t *testing.T) {
 						t.Fatalf("unexpected reply, err=%v", err)
 					}
 				}
-				if !slices.Equal(a.Attempts(), []uint64{ids[0], ids[0], ids[0], ids[1], ids[1], bound}) {
+				if !slices.Equal(a.Attempts(), []uint64{ids[0], ids[1], ids[2], ids[2], ids[2], bound}) {
 					t.Fatalf("binding=%v wanted %d", a.Attempts(), bound)
 				}
 			})
@@ -282,8 +283,114 @@ func TestDeliveryRetryPriorAttemptCounts(t *testing.T) {
 	a.responses[ids[2]] = []scriptedBuildResponse{bad, bad, bad}
 	res, err := f.service.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: "Build/grok-4.7", RequestID: "prior", Streaming: true, Body: []byte(`{"stream":true,"model":"grok-4.7","input":"hello"}`)})
 	var failure *UpstreamFailure
-	if res != nil || !errors.As(err, &failure) || failure.Code != "zero_reasoning" || !slices.Equal(a.Attempts(), []uint64{ids[0], ids[1], ids[1], ids[2], ids[2]}) {
+	if res != nil || !errors.As(err, &failure) || failure.Code != "zero_reasoning" || !slices.Equal(a.Attempts(), []uint64{ids[0], ids[1], ids[2], ids[2], ids[2]}) {
 		t.Fatalf("unexpected prior retry accounting: err=%v attempts=%v", err, a.Attempts())
+	}
+}
+
+func TestDeliveryRetryFiveDistinctAccounts(t *testing.T) {
+	bad := scriptedBuildResponse{status: 200, body: continuationSSE("blocked", continuationText, 0)}
+	good := scriptedBuildResponse{status: 200, body: continuationSSE("accepted", continuationText, 42)}
+	f := newQualityAttemptFixture(t, bad, bad, bad, bad, good)
+	f.service.ConfigureZeroReasoningBlock(true)
+	f.service.UpdateMaxAttempts(5)
+	var want []uint64
+	for _, c := range f.credentials {
+		want = append(want, c.ID)
+	}
+	res, err := f.service.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: "Build/grok-4.7", RequestID: "five", Streaming: true, Body: []byte(`{"stream":true,"model":"grok-4.7","input":"hello"}`)})
+	if err != nil {
+		t.Fatalf("calls=%v err=%v", f.adapter.Attempts(), err)
+	}
+	defer res.Body.Close()
+	got, err := io.ReadAll(res.Body)
+	res.Finalize(Usage{Reported: true, OutputTokens: 350, ReasoningTokens: 42}, "accepted", "")
+	if err != nil || string(got) != good.body || !slices.Equal(f.adapter.Attempts(), want) {
+		t.Fatalf("calls=%v want=%v err=%v", f.adapter.Attempts(), want, err)
+	}
+}
+
+// Exercise the same ownership filter as both production adapters. The gateway
+// always supplies the original client body, even after an account switch.
+type filteredDeliveryAdapter struct {
+	*agentProtocolAdapter
+	route account.Provider
+}
+
+func (a filteredDeliveryAdapter) Provider() account.Provider { return a.route }
+func (a filteredDeliveryAdapter) Definition() provider.Definition {
+	return testConversationDefinition(a.route)
+}
+func (a filteredDeliveryAdapter) ForwardResponse(ctx context.Context, r provider.ResponseResourceRequest) (*provider.Response, error) {
+	r.Body = r.FilterReasoningHistory(r.Body, provider.ReasoningOwner(r.Credential, string(a.route)), nil)
+	return a.agentProtocolAdapter.ForwardResponse(ctx, r)
+}
+
+func TestDeliveryRetryFilteredToolHistory(t *testing.T) {
+	const receipts = `{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"received"}`
+	const old = `{"type":"reasoning","encrypted_content":"old"}`
+	const newer = `{"type":"reasoning","encrypted_content":"newer"}`
+	const plain = `{"role":"user","content":"read a file"}`
+	const history = plain + "," + old + "," + newer + "," + receipts
+	for _, route := range []string{"Build", "Console"} {
+		for _, tc := range []struct {
+			name, items string
+			owner       int
+			calls       []int
+		}{
+			{"all filtered", history, -1, []int{0, 1, 2}},
+			{"one retained", history, 0, []int{0, 0, 0}},
+			{"second account owns one", history, 1, []int{0, 1, 1}},
+			{"file reference", history + `,{"type":"message","role":"user","content":[{"type":"input_image","file_id":"f"}]}`, -1, []int{0, 0, 0}},
+			{"unfinished reasoning", history + "," + old, -1, []int{0, 0, 0}},
+			{"compaction", history + `,{"type":"compaction","encrypted_content":"state"}`, -1, []int{0, 0, 0}},
+		} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				f, ids, a := deliveryFixture(t, route)
+				p := account.ProviderBuild
+				if route == "Console" {
+					p = account.ProviderConsole
+				}
+				f.service.providers = provider.NewRegistry(filteredDeliveryAdapter{a, p})
+				if tc.owner >= 0 {
+					owner := provider.ReasoningOwner(account.Credential{ID: ids[tc.owner]}, string(p))
+					observed := f.service.reasoningOrigins.Observe(io.NopCloser(strings.NewReader(`{"output":[`+newer+`]}`)), owner, false)
+					if _, err := io.Copy(io.Discard, observed); err != nil {
+						t.Fatal(err)
+					}
+					observed.Close()
+				}
+				var want []uint64
+				for i, index := range tc.calls {
+					id := ids[index]
+					want = append(want, id)
+					wire := continuationSSE("bad", continuationCall, 0)
+					if i == len(tc.calls)-1 {
+						wire = continuationSSE("ok", continuationCall, 50)
+					}
+					if i == 0 || tc.calls[i-1] != index {
+						a.responses[id] = nil
+					}
+					a.responses[id] = append(a.responses[id], scriptedBuildResponse{status: 200, body: wire})
+				}
+				body := `{"model":"grok-4.7","stream":true,"store":false,"input":[` + tc.items + `],"tools":[{"type":"function","name":"lookup"}]}`
+				res, err := f.service.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: route + "/grok-4.7", Streaming: true, Body: []byte(body), RequestID: "filtered"})
+				if err != nil {
+					t.Fatalf("calls=%v want=%v err=%v", a.Attempts(), want, err)
+				}
+				defer res.Body.Close()
+				b, err := io.ReadAll(res.Body)
+				res.Finalize(Usage{Reported: true, OutputTokens: 350, ReasoningTokens: 50}, "ok", "")
+				if err != nil || string(b) != continuationSSE("ok", continuationCall, 50) || !slices.Equal(a.Attempts(), want) {
+					t.Fatalf("calls=%v want=%v err=%v", a.Attempts(), want, err)
+				}
+				for i, req := range a.requests {
+					if !bytes.Contains(req.Body, []byte(receipts)) || bytes.Contains(req.Body, []byte(old)) || bytes.Contains(req.Body, []byte(newer)) != (tc.owner == tc.calls[i]) {
+						t.Fatalf("incorrect filter or modified tool history on attempt %d", i+1)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -296,7 +403,7 @@ func TestDeliveryRetryStopsAfterSwitch(t *testing.T) {
 			a.responses[ids[0]] = []scriptedBuildResponse{bad, bad, bad}
 			a.responses[ids[1]] = []scriptedBuildResponse{{status: status, body: `{"error":"limit"}`}, bad}
 			res, err := f.service.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: "Console/grok-4.7", RequestID: "stop-after-switch", Streaming: true, Body: []byte(`{"stream":true,"model":"grok-4.7","input":"hello"}`)})
-			if res != nil || err == nil || !slices.Equal(a.Attempts(), []uint64{ids[0], ids[0], ids[0], ids[1]}) {
+			if res != nil || err == nil || !slices.Equal(a.Attempts(), ids[:2]) {
 				t.Fatalf("err=%v attempts=%v", err, a.Attempts())
 			}
 		})
@@ -334,7 +441,7 @@ func TestDeliveryRetryScope(t *testing.T) {
 		{"chat receipts", `{"messages":[{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"check","arguments":"{}"}}]},{"role":"tool","content":"ok","tool_call_id":"a"}]}`, retryOtherAccount},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := deliveryRetryScope(Input{Body: []byte(tc.body)}, qualityRequest{}); got != tc.want {
+			if got := deliveryRetryScope(Input{Body: []byte(tc.body)}, qualityRequest{}, 0); got != tc.want {
 				t.Fatalf("scope=%v want %v", got, tc.want)
 			}
 		})
@@ -366,7 +473,7 @@ func TestDeliveryRetryReserveConsoleAccount(t *testing.T) {
 			a.responses[ids[0]] = []scriptedBuildResponse{bad, bad, bad, bad, bad}
 			a.responses[ids[2]] = []scriptedBuildResponse{good}
 			res, err := f.service.CreateResponse(ctx, Input{ClientKey: f.key, PublicModel: "Console/grok-4.7", RequestID: "reserve", Streaming: true, Body: []byte(agentInput(audit.OperationResponses, "查一下明天的安排"))})
-			want := []uint64{ids[0], ids[0], ids[0]}
+			want := []uint64{ids[0]}
 			wantSwitches := 0
 			if tc == "missing key before ready account" {
 				want = append(want, ids[2])
@@ -381,7 +488,7 @@ func TestDeliveryRetryReserveConsoleAccount(t *testing.T) {
 					t.Fatalf("bad delivery: %v", readErr)
 				}
 			} else {
-				want = append(want, ids[0], ids[0])
+				want = append(want, ids[0], ids[0], ids[0], ids[0])
 				var failure *UpstreamFailure
 				if res != nil || !errors.As(err, &failure) || failure.Code != "zero_reasoning" {
 					t.Fatalf("expected original rejection: %v", err)

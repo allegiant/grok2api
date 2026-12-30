@@ -472,6 +472,9 @@ func (g *ToolCallGroups) Group(digest [32]byte) int {
 // in audit records. It must never contain request content or credentials.
 type NormalizedRequestMetadata struct {
 	ReasoningEffort string
+	// Count only opaque items actually dropped before a client tool receipt
+	// on this attempt. A retained item still belongs to its original owner.
+	FilteredToolReasoning int
 	// True only if the final upstream request actually received the default.
 	DefaultedReasoningSummary bool
 	// DefaultReasoningEffort is the provider-declared effort for an automatic

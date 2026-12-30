@@ -1974,7 +1974,7 @@ attemptLoop:
 					if qualityHoldEnabled {
 						remaining = min(remaining, holdCfg.MaxAttempts-qualityAccountAttempts)
 					}
-					next := deliveryPlan.next(input, qualityInput, agent.blocked, remaining)
+					next := deliveryPlan.next(input, qualityInput, agent.blocked, remaining, normalizedMetadata.FilteredToolReasoning)
 					if next == retryOtherAccount {
 						reserved = s.reserveDeliverySwitch(ctx, selection, qualityInput, excluded)
 						if reserved == nil {

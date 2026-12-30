@@ -139,8 +139,8 @@ func TestDeliverySummaryOpaqueReasoningKeepsRetry(t *testing.T) {
 	good := continuationSSE("ok", continuationCall, 42)
 	a.responses[ids[0]] = []scriptedBuildResponse{
 		{status: 200, stream: io.NopCloser(io.MultiReader(strings.NewReader(opaque), strings.NewReader(continuationSSE("r", continuationCall, 0))))},
-		{status: 200, body: good},
 	}
+	a.responses[ids[1]] = []scriptedBuildResponse{{status: 200, body: good}}
 	in := Input{PublicModel: "Build/grok-4.7", RequestID: "opaque", ClientKey: f.key, Streaming: true,
 		Body:         []byte(agentInput(audit.OperationResponses, "查一下明天的安排")),
 		GuardSummary: func([]byte) error { t.Fatal("published opaque reasoning"); return nil },

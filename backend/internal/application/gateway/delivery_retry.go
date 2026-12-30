@@ -18,51 +18,54 @@ const (
 	retryOtherAccount
 )
 
-// Bound even unlimited routing. A portable turn with five slots tries
-// A,A,A,B,B. A bound turn keeps all of its slots on A.
+// Bound even unlimited routing. Prefer a fresh account after each blocked
+// zero, without increasing the total number of upstream calls.
 const maxZeroReasoningRetries = 4
 
 type deliveryRetryPlan struct {
 	scope              deliveryRetry
-	used               int
+	used, filtered     int
 	zeroOnly, switched bool
 }
 
-func (p *deliveryRetryPlan) next(input Input, q qualityRequest, signal continuationSignal, remaining int) deliveryRetry {
+func (p *deliveryRetryPlan) next(input Input, q qualityRequest, signal continuationSignal, remaining, filtered int) deliveryRetry {
 	remaining = min(remaining, maxZeroReasoningRetries-p.used)
 	if remaining <= 0 {
 		return noDeliveryRetry
 	}
 	if p.used == 0 {
-		p.scope = deliveryRetryScope(input, q)
-		p.zeroOnly = true
+		p.zeroOnly = signal == blockedZeroReasoning
+		if p.zeroOnly {
+			p.filtered = filtered
+		}
+		p.scope = deliveryRetryScope(input, q, p.filtered)
 	}
 	if p.scope == noDeliveryRetry {
 		return noDeliveryRetry
 	}
 	p.zeroOnly = p.zeroOnly && signal == blockedZeroReasoning
+	if p.zeroOnly {
+		// The next account may own an item the previous one dropped. Check
+		// the actual filter result again before authorizing another switch.
+		if p.filtered != filtered {
+			p.scope = retrySameAccount
+		}
+		return p.scope
+	}
+	// An unsupported execution report retains its single local retry and
+	// at most one portable failover, including mixed sequences.
 	if p.used == 0 {
 		return retrySameAccount
 	}
-	if !p.zeroOnly {
-		// A verification failure, including a mixed sequence, retains the
-		// original one local retry and at most one portable failover.
-		if p.used == 1 && p.scope == retryOtherAccount && !p.switched {
-			return retryOtherAccount
-		}
-		return noDeliveryRetry
-	}
-	// Do not move a turn for a single remaining call. If no alternative
-	// can be reserved, both attempts can still use the current lease.
-	if p.scope == retryOtherAccount && !p.switched && remaining == 2 {
+	if p.used == 1 && p.scope == retryOtherAccount && p.filtered == 0 && !p.switched {
 		return retryOtherAccount
 	}
-	return retrySameAccount
+	return noDeliveryRetry
 }
 
 // Only inspect a request again after a block. Do not search user text, tool
 // schemas or JSON arguments for field names, or rewrite the original history.
-func deliveryRetryScope(input Input, q qualityRequest) deliveryRetry {
+func deliveryRetryScope(input Input, q qualityRequest, filtered int) deliveryRetry {
 	if q.hosted || q.store || input.PreviousResponseID != "" ||
 		input.ForcedAccountID != 0 || input.ForcedEgressNodeID != 0 || input.ThinkingRecovery {
 		return noDeliveryRetry
@@ -87,11 +90,36 @@ func deliveryRetryScope(input Input, q qualityRequest) deliveryRetry {
 	if body["input"] == nil && body["messages"] == nil {
 		return noDeliveryRetry
 	}
-	if accountBoundHistory(body["input"]) || accountBoundHistory(body["messages"]) ||
+	if accountBoundInput(body["input"], filtered) || accountBoundHistory(body["messages"]) ||
 		accountBoundHistory(body["system"]) || body["prompt"] != nil {
 		return retrySameAccount
 	}
 	return retryOtherAccount
+}
+
+// A completed tool turn may already have lost foreign opaque items in the
+// provider's ownership filter. Ignore only those top-level items when every
+// one was discarded. Do not edit the client history or pass it around the
+// provider filter. Other references and nested history remain binding.
+func accountBoundInput(input any, filtered int) bool {
+	if filtered == 0 {
+		return accountBoundHistory(input)
+	}
+	items, ok := input.([]any)
+	if !ok {
+		return true
+	}
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		if encrypted, _ := item["encrypted_content"].(string); item["type"] == "reasoning" && encrypted != "" {
+			filtered--
+			continue
+		}
+		if accountBoundHistory(raw) {
+			return true
+		}
+	}
+	return filtered != 0
 }
 
 // Only allow tools that need the client's participation to run. In particular

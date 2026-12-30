@@ -96,6 +96,10 @@ func lastClientToolResult(input []json.RawMessage) int {
 // Filter only opaque reasoning. Preserve call IDs, tool arguments, outputs,
 // ordinary messages, numeric precision and upstream compaction items.
 func (r ResponseResourceRequest) FilterReasoningHistory(body []byte, owner string, logger *slog.Logger) []byte {
+	if r.NormalizedMetadata != nil {
+		// A fallback on a different plane re-evaluates the original history.
+		r.NormalizedMetadata.FilteredToolReasoning = 0
+	}
 	if r.ReasoningOrigins == nil || !bytes.Contains(body, []byte(`"encrypted_content"`)) {
 		return body
 	}
@@ -117,6 +121,9 @@ func (r ResponseResourceRequest) FilterReasoningHistory(body []byte, owner strin
 			lastResult = lastClientToolResult(input)
 		}
 		removed++
+		if i < lastResult && r.NormalizedMetadata != nil {
+			r.NormalizedMetadata.FilteredToolReasoning++
+		}
 		var parts []string
 		var summary []struct{ Text string }
 		_ = json.Unmarshal(item.Summary, &summary)
