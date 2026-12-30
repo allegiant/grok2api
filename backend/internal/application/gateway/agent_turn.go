@@ -18,6 +18,7 @@ func inspectConversationQuality(body []byte, op audit.Operation, model string, m
 	if op != audit.OperationChat && op != audit.OperationMessages {
 		return q
 	}
+	q.evidence = noEvidence
 	q.agentAction = false
 	if q.hosted || !bytes.Contains(body, []byte(`"tools"`)) {
 		return q
@@ -41,6 +42,10 @@ func inspectConversationQuality(body []byte, op audit.Operation, model string, m
 	q.longToolHistory, q.shortFollowup = shape.longToolHistory, shape.shortFollowup
 	q.handoffFollowup = shape.handoffFollowup
 	q.afterToolResult, q.hasToolResult = shape.afterToolResult, shape.hasToolResult
+	if q.preferToolBudget && orig["context_management"] == nil && orig["background"] == nil && orig["truncation"] == nil &&
+		(orig["store"] == nil || bytes.Equal(orig["store"], []byte("false"))) {
+		q.evidence = shape.evidence
+	}
 	q.agentAction, q.agentTools = shape.agentAction, shape.agentTools
 	// Fields some converters intentionally drop are still binding for replay.
 	for _, key := range []string{"stop", "stop_sequences", "response_format", "functions", "function_call", "previous_response_id", "conversation", "max_tool_calls", "background", "n", "client_metadata", "container", "context_management"} {
@@ -163,9 +168,12 @@ func (tools agentToolSchema) textLimit() int {
 	return 256
 }
 
-func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem) {
+func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem, lowCache bool) {
 	// The caller has verified a single completed assistant message.
 	limit := s.agentTools.textLimit()
+	if s.evidence != noEvidence {
+		limit = 512
+	}
 	var b strings.Builder
 	for _, item := range items {
 		if item.Type != "message" {
@@ -179,7 +187,14 @@ func (s *continuationSample) inspectAgentText(items []qualityResponsesOutputItem
 		}
 	}
 	text := strings.TrimSpace(b.String())
-	if text == "" || utf8.RuneCountInString(text) >= limit {
+	runes := utf8.RuneCountInString(text)
+	if text == "" || runes >= limit {
+		return
+	}
+	if s.evidence != noEvidence {
+		s.inspectConclusion(text, lowCache)
+	}
+	if !s.agentAction || runes >= s.agentTools.textLimit() {
 		return
 	}
 	if s.agentTools.editFeedback {
@@ -264,8 +279,7 @@ func previousAgentEdit(items []any) bool {
 			}
 			results[id] = true
 		case "function_call":
-			switch jsonNodeString(item["name"]) {
-			case "strreplace", "edit", "edit_file", "write", "write_file", "apply_patch":
+			if agentEditTool(jsonNodeString(item["name"])) {
 				return id != "" && results[id]
 			}
 		default:

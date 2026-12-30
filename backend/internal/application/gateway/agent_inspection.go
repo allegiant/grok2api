@@ -71,6 +71,8 @@ func agentRetryOutcome(t *qualityTail, delivered bool) string {
 		return "unconfirmed"
 	case st.continuation.textTool:
 		return "tool_as_text"
+	case st.continuation.finding != "":
+		return string(st.continuation.finding)
 	case st.continuation.missedAction:
 		return "repeated_promise"
 	case st.continuation.textRunes > 0:

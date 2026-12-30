@@ -500,6 +500,7 @@ type qualityRequest struct {
 	compatTools      bool
 	hasToolResult    bool
 	afterToolResult  bool
+	evidence         turnEvidence
 	previousReply    string
 }
 
@@ -578,6 +579,12 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	request.largeToolInput = request.preferToolBudget && len(body) >= 128<<10 && payload["tool_choice"] != "none"
 	request.bareToolResume = request.preferToolBudget && request.hasToolResult &&
 		bareToolResume(items) && pairedClientFunctions(payload["tools"], items)
+	if choice := payload["tool_choice"]; request.preferToolBudget && request.afterToolResult && (choice == nil || choice == "auto") {
+		if payload["truncation"] != "auto" && payload["context_management"] == nil && payload["background"] == nil &&
+			(payload["store"] == nil || payload["store"] == false) {
+			request.evidence = inspectTurnEvidence(payload["tools"], items)
+		}
+	}
 	if results >= 64 && request.preferToolBudget {
 		request.longToolHistory = true
 		if choice := payload["tool_choice"]; choice == nil || choice == "auto" {

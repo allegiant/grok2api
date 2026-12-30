@@ -26,6 +26,9 @@ type continuationSample struct {
 	invalid, tool, incomplete, eligible, firstTurn bool
 	metered, streamedSummary, shortFollowup        bool
 	agentAction, missedAction                      bool
+	evidence                                       turnEvidence
+	switched                                       bool
+	finding                                        continuationSignal
 	agentTools                                     agentToolSchema
 	textTool                                       bool
 	buildRequired, requiredOnly, outputLimit       bool
@@ -39,6 +42,9 @@ const (
 	withSummary            continuationSignal = "summary"
 	withoutSummary         continuationSignal = "no_summary"
 	shortFollowupStop      continuationSignal = "short_tool_followup_stop"
+	unverifiedTestPass     continuationSignal = "unverified_test_pass"
+	contradictedTestPass   continuationSignal = "contradicted_test_pass"
+	unverifiedWrite        continuationSignal = "unverified_write"
 	zeroTool               continuationSignal = "zero_reasoning_tool"
 	missingFunction        continuationSignal = "missing_required_function"
 	cappedFunction         continuationSignal = "required_function_output_limit"
@@ -49,7 +55,11 @@ const (
 )
 
 func (signal continuationSignal) needsCorroboration() bool {
-	return signal == repeatedMissingSummary || signal == shortFollowupStop
+	return signal == repeatedMissingSummary || signal.stoppedTurn()
+}
+
+func (signal continuationSignal) stoppedTurn() bool {
+	return signal == shortFollowupStop || signal == unverifiedTestPass || signal == contradictedTestPass || signal == unverifiedWrite
 }
 
 type continuationTarget struct {
@@ -142,6 +152,13 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		signal = missingFunction
 	case st.continuation.requiredOnly:
 		return
+	case st.continuation.finding != "" && !st.awaitToolChoice && !st.toolCall && !st.clientToolOutput && !st.nonTextOutput && !st.otherOutput:
+		// Only review the account that delivered the claim. This never
+		// replays the client's calls, even for contradictory test results.
+		signal = st.continuation.finding
+		if s.continuationCheck.cooldown {
+			s.pool.flagStalledTurn(c.ID, time.Now())
+		}
 	case (st.continuation.shortFollowup && st.continuation.eligible || st.continuation.missedAction) &&
 		st.continuation.textRunes > 0 && (st.continuation.textRunes < 256 || st.continuation.missedAction) &&
 		(zero || st.continuation.unfulfilledCall()) && !st.nonTextOutput && !st.toolCall && !st.clientToolOutput && !st.awaitToolChoice:
@@ -225,7 +242,7 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 			// that was already queued for stopping before the required work.
 			console := t.provider == account.ProviderConsole
 			upgrade := strong && j.signal.needsCorroboration() && !(console && signal == zeroTool)
-			expedite := console && j.signal == zeroTool && signal != zeroTool && (strong || signal == shortFollowupStop)
+			expedite := console && j.signal == zeroTool && signal != zeroTool && (strong || signal.stoppedTurn())
 			if upgrade || expedite {
 				j.signal, j.target = signal, t
 			}
@@ -442,7 +459,7 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 	if fixed {
 		seed = inventoryReferenceSeed
 	}
-	body, want := generateInventory(seed, 650, signal == shortFollowupStop)
+	body, want := generateInventory(seed, 650, signal.stoppedTurn())
 	id := newAuditEventID()
 	monitorLimits := mode == pinnedContinuationRecovery && s.pool.inspectionEnabled()
 	resp, err := adapter.ForwardResponse(ctx, provider.ResponseResourceRequest{

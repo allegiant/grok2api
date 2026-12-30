@@ -1,0 +1,204 @@
+package gateway
+
+import (
+	"encoding/json"
+	"regexp"
+	"strings"
+)
+
+// Evidence describes only what the client returned for this user turn.
+// It must never authorize another attempt, a tool call or a body change.
+type turnEvidence uint8
+
+const (
+	noEvidence turnEvidence = iota
+	readsOnly
+	unverifiedEdit
+	failedCheck
+	passedCheck
+)
+
+func inspectTurnEvidence(tools any, items []any) turnEvidence {
+	// A retired tool in an older turn is immaterial. A missing boundary
+	// (including a truncated history) makes the current turn ambiguous.
+	var prompt string
+	for i := len(items) - 1; i >= 0 && len(items)-i <= 512; i-- {
+		item, _ := items[i].(map[string]any)
+		if item["role"] == "user" && (item["type"] == nil || item["type"] == "message") {
+			prompt = agentUserText(item)
+			items = items[i+1:]
+			break
+		}
+	}
+	if prompt == "" || len(prompt) > 4096 || !pairedClientFunctions(tools, items) {
+		return noEvidence
+	}
+	evidence := readsOnly
+	pending := make(map[string]map[string]any)
+	var batch turnEvidence
+	var batchSize int
+	var read bool
+	for _, raw := range items {
+		item := raw.(map[string]any) // checked by pairedClientFunctions
+		id, _ := item["call_id"].(string)
+		switch item["type"] {
+		case "reasoning":
+			continue
+		case "function_call":
+			if len(pending) == 0 {
+				batch, batchSize = readsOnly, 0
+			}
+			batchSize++
+			pending[id] = item
+			continue
+		case "function_call_output":
+		default:
+			if item["role"] != "assistant" || item["refusal"] != nil || item["tool_calls"] != nil {
+				return noEvidence
+			}
+			continue
+		}
+		call := pending[id]
+		delete(pending, id)
+		name := jsonNodeString(call["name"])
+		output := toolResultText(item["output"])
+		if output == "" {
+			return noEvidence
+		}
+		switch {
+		case batch == noEvidence:
+			// Another call in this batch already made the order ambiguous.
+		case agentReadTool(name):
+			read = true
+			if agentToolError.MatchString(output) {
+				batch = noEvidence
+			}
+		case agentEditTool(name):
+			if editReceipt(output) {
+				batch = unverifiedEdit
+			} else if name != "strreplace" || strings.TrimSuffix(output, ".") != "Old string and new string are the same" {
+				batch = noEvidence
+			}
+		case batchSize == 1 && testShell(name):
+			batch = testResult(call["arguments"], output)
+		default:
+			batch = noEvidence
+		}
+		// A read cannot resolve an uncertain batch. A newly confirmed
+		// write invalidates all older tests, including parallel ones.
+		if len(pending) == 0 && batch != readsOnly {
+			evidence = batch
+		}
+	}
+	if evidence == readsOnly && (!read || !agentActionRequest.MatchString(prompt) || agentReadOnly.MatchString(prompt)) {
+		return noEvidence
+	}
+	return evidence
+}
+
+func agentEditTool(name string) bool {
+	switch name {
+	case "strreplace", "edit", "edit_file", "write", "write_file", "apply_patch":
+		return true
+	}
+	return false
+}
+
+func toolResultText(output any) string {
+	if parts, ok := output.([]any); ok && len(parts) == 1 {
+		part, _ := parts[0].(map[string]any)
+		if part["type"] == "input_text" || part["type"] == "text" {
+			output = part["text"]
+		}
+	}
+	text, _ := output.(string)
+	return strings.TrimSpace(text)
+}
+
+func editReceipt(text string) bool {
+	return text == "File updated successfully." ||
+		strings.HasPrefix(text, "The file ") && strings.HasSuffix(text, " has been updated successfully.") && !strings.ContainsAny(text, "\r\n")
+}
+
+func testShell(name string) bool {
+	return name == "shell" || name == "exec_command" || name == "bash"
+}
+
+// Match a direct test invocation and a client-supplied exit status. File
+// contents, "passed" in stdout and shell snippets in prose are not receipts.
+var (
+	testCommand = regexp.MustCompile(`(?i)^(?:go\s+test|(?:npm|pnpm|yarn|cargo)\s+test|(?:python3?\s+-m\s+)?pytest|(?:&\s*)?(?:"[^"]*[\\/]nvim(?:\.exe)?"|nvim(?:\.exe)?)\s+--headless\b[^;&|\n]*\s-l\s+tests?[/\\][^\s;]+)(?:\s+[^;&|\n]*)?(?:;\s*Write-Host\s+"EXIT \$LASTEXITCODE")?$`)
+	testExit    = regexp.MustCompile(`(?i)^(?:exit:\s*|Process exited with code )([0-9]{1,10})(?:\r?\n|$)`)
+)
+
+func testResult(raw any, output string) turnEvidence {
+	args, _ := raw.(string)
+	var command struct{ Command, Cmd string }
+	if len(args) > 8192 || json.Unmarshal([]byte(args), &command) != nil || (command.Command == "") == (command.Cmd == "") ||
+		!testCommand.MatchString(strings.TrimSpace(command.Command+command.Cmd)) {
+		return noEvidence
+	}
+	match := testExit.FindStringSubmatch(output)
+	if match == nil {
+		return noEvidence
+	}
+	if match[1] == "0" {
+		return passedCheck
+	}
+	return failedCheck
+}
+
+// Require an affirmative sentence outside example blocks. Neither a status
+// such as "file saved" nor a suggestion to run tests is a verification claim.
+var (
+	testPassedSentence = regexp.MustCompile(`(?i)(?:^|[。！.!，,；;])\s*(?:(?:所有|全部)?测试(?:已)?(?:全部)?通过了?|(?:all )?tests (?:have )?passed)\s*(?:[。！.!，,；;]|$)`)
+	editCompleted      = regexp.MustCompile(`(?i)(?:^|[。！.!，,；;])\s*(?:我?(?:已经|已)(?:完成修改|修改|改好|修复|写入|改完|更新了)|我(?:修改|修复|更新|调整|替换|写入)了|(?:修好|改好|改完)了|I(?:'ve| have)?\s+(?:updated|fixed|modified|edited|patched|applied)\b)`)
+	checkPending       = regexp.MustCompile(`(?i)(?:^|[。！.!，,；;])\s*(?:(?:接下来|现在|马上|下一步)我?|我(?:会|将|再|接下来|马上))\s*(?:运行|跑|执行)(?:一下|一遍)?测试|\bI(?:'ll| will) (?:now )?run (?:the )?tests\b`)
+	ambiguousClaim     = regexp.MustCompile(`(?i)如果|假如|假设|之前|先前|此前|上次|上一轮|示例|例如|比如|假定|并未|尚未|还没|没有|未(?:运行|执行|验证|测试)|[?？“”「」『』"]|\b(?:if|example|previously|earlier|not|never|before|suppose|unless)\b`)
+)
+
+func assertsResult(text string, claim *regexp.Regexp) bool {
+	fence := ""
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if fence != "" {
+			if line == fence {
+				fence = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			fence = line[:3]
+			continue
+		}
+		if !strings.HasPrefix(line, ">") && !ambiguousClaim.MatchString(line) && claim.MatchString(agentInlineLabel.ReplaceAllString(line, " ")) {
+			return true
+		}
+	}
+	return false
+}
+
+// A claim may justify checking the account even with positive reasoning.
+// A future plan alone needs corroborating handoff and usage data.
+func (s *continuationSample) inspectConclusion(text string, lowCache bool) {
+	switch s.evidence {
+	case readsOnly:
+		if assertsResult(text, editCompleted) {
+			s.finding = unverifiedWrite
+		}
+	case unverifiedEdit, failedCheck:
+		if assertsResult(text, testPassedSentence) {
+			s.finding = unverifiedTestPass
+			if s.evidence == failedCheck {
+				s.finding = contradictedTestPass
+			}
+		}
+	}
+	// Do not send a normal status report for review solely because the
+	// account changed. The observer also requires explicit zero reasoning.
+	if s.evidence != noEvidence {
+		s.shortFollowup = s.switched && lowCache && s.eligible &&
+			(s.evidence == readsOnly && assertsResult(text, agentPromise) ||
+				s.evidence == unverifiedEdit && assertsResult(text, checkPending))
+	}
+}

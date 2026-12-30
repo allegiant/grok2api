@@ -1086,15 +1086,23 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		operation == audit.OperationResponses && route.Provider == accountdomain.ProviderBuild &&
 		input.ForcedAccountID == 0 && !input.ThinkingRecovery && holdCfg.MaxAttempts > 1 && attemptPolicy.hasNext(0)
 	inspectAgent := s.continuationCheck != nil && !qualityHoldEnabled && !input.skipQualityHold &&
-		(qualityInput.compatTools || qualityInput.agentAction) && route.UpstreamModel == thinkingRecoveryModel &&
+		(qualityInput.compatTools || qualityInput.agentAction || input.Streaming && qualityInput.evidence != noEvidence) &&
+		route.UpstreamModel == thinkingRecoveryModel &&
 		auditOperation != audit.OperationCompaction && path == "/responses" && !input.ThinkingRecovery &&
 		input.ForcedAccountID == 0 && input.ForcedEgressNodeID == 0 && input.PreviousResponseID == "" &&
 		!qualityInput.store && qualityCrossAccountReplay && !qualityRequestDisablesReasoning(input.Body)
 	var agent *agentInspection
 	agentRetried := false
-	reviewShortFollowup := func(lease *accountLease) bool {
-		return qualityInput.shortFollowup || qualityInput.handoffFollowup && !lease.QuotaProbe &&
-			selection.switchedBinding(lease.Credential.ID)
+	newSample := func(lease *accountLease) continuationSample {
+		switched := !lease.QuotaProbe && selection.switchedBinding(lease.Credential.ID)
+		// In coding turns rely on the client receipts. An ambiguous
+		// history must not fall back to judging a handoff by length alone.
+		sample := continuationSample{firstTurn: !qualityInput.afterToolResult, switched: switched,
+			shortFollowup: qualityInput.shortFollowup || qualityInput.handoffFollowup && switched && !qualityInput.coding}
+		if ownership == nil && !lease.QuotaProbe {
+			sample.evidence = qualityInput.evidence
+		}
+		return sample
 	}
 	var missedResponseID string
 	protocolCooldown := route.Provider == accountdomain.ProviderBuild && input.ForcedEgressNodeID == 0 && !input.ThinkingRecovery
@@ -1121,9 +1129,11 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		var inspect func(io.ReadCloser) io.ReadCloser
 		agent = nil
 		if inspectAgent && !lease.QuotaProbe && continuationAccount(credential) {
+			sample := newSample(lease)
+			sample.agentAction, sample.agentTools = qualityInput.agentAction, qualityInput.agentTools
 			agent = &agentInspection{ctx: ctx, startedAt: startedAt, stream: input.Streaming,
 				peek:   s.continuationCheck.cooldown && qualityInput.agentAction && !agentRetried && attemptPolicy.hasNext(0),
-				sample: continuationSample{agentAction: qualityInput.agentAction, agentTools: qualityInput.agentTools, firstTurn: !qualityInput.afterToolResult, shortFollowup: reviewShortFollowup(lease)},
+				sample: sample,
 			}
 			if qualityInput.compatTools {
 				inspect = agent.wrap
@@ -1201,10 +1211,11 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		} else if observeSummaries && (checkSummary || buildRequired) &&
 			continuationAccount(credential) &&
 			response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
+			sample := newSample(lease)
+			sample.buildRequired, sample.requiredOnly = buildRequired, !checkSummary
 			monitor = &qualityTail{ReadCloser: response.Body, state: &qualityScanState{
 				protocol: qualityProtocolResponses, awaitToolChoice: qualityInput.requireFunction,
-				continuation: &continuationSample{firstTurn: !qualityInput.afterToolResult, shortFollowup: reviewShortFollowup(lease),
-					buildRequired: buildRequired, requiredOnly: !checkSummary},
+				continuation: &sample,
 			}}
 			body.ReadCloser = monitor
 		}
