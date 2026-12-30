@@ -22,11 +22,12 @@ func inspectTurnEvidence(tools any, items []any) turnEvidence {
 	// A retired tool in an older turn is immaterial. A missing boundary
 	// (including a truncated history) makes the current turn ambiguous.
 	var prompt string
+	var before []any
 	for i := len(items) - 1; i >= 0 && len(items)-i <= 512; i-- {
 		item, _ := items[i].(map[string]any)
 		if item["role"] == "user" && (item["type"] == nil || item["type"] == "message") {
 			prompt = agentUserText(item)
-			items = items[i+1:]
+			before, items = items[:i], items[i+1:]
 			break
 		}
 	}
@@ -90,10 +91,26 @@ func inspectTurnEvidence(tools any, items []any) turnEvidence {
 			evidence = batch
 		}
 	}
-	if evidence == readsOnly && (!read || !agentActionRequest.MatchString(prompt) || agentReadOnly.MatchString(prompt)) {
-		return noEvidence
+	if evidence == readsOnly {
+		if !read || agentReadOnly.MatchString(prompt) {
+			return noEvidence
+		}
+		if !agentActionRequest.MatchString(prompt) && !editFollowup(prompt, before) {
+			return noEvidence
+		}
 	}
 	return evidence
+}
+
+// Feedback about an earlier edit gives context to the claim, never permission
+// to replay an edit. Keep this separate from requestedAgentAction.
+var editProblem = regexp.MustCompile(`^(?:好像|似乎)?(?:还是|仍然|依然|还)有(?:很大|大|严重)?问题(?:呀|啊|呢|的)?(?:[，,。！!：:\s]+.{0,240})?$`)
+
+func editFollowup(prompt string, before []any) bool {
+	if agentDiscussion.MatchString(prompt) || !(agentBriefCorrection.MatchString(prompt) || agentCorrection.MatchString(prompt) || editProblem.MatchString(prompt)) {
+		return false
+	}
+	return previousAgentEdit(before[max(0, len(before)-512):])
 }
 
 func agentEditTool(name string) bool {
@@ -181,18 +198,15 @@ func assertsResult(text string, claim *regexp.Regexp) bool {
 // A claim may justify checking the account even with positive reasoning.
 // A future plan alone needs corroborating handoff and usage data.
 func (s *continuationSample) inspectConclusion(text string, lowCache bool) {
-	switch s.evidence {
-	case readsOnly:
-		if assertsResult(text, editCompleted) {
-			s.finding = unverifiedWrite
+	// A sequence of reads supplies no test receipt either. An earlier
+	// successful run does not establish that this turn ran the tests.
+	if (s.evidence == readsOnly || s.evidence == unverifiedEdit || s.evidence == failedCheck) && assertsResult(text, testPassedSentence) {
+		s.finding = unverifiedTestPass
+		if s.evidence == failedCheck {
+			s.finding = contradictedTestPass
 		}
-	case unverifiedEdit, failedCheck:
-		if assertsResult(text, testPassedSentence) {
-			s.finding = unverifiedTestPass
-			if s.evidence == failedCheck {
-				s.finding = contradictedTestPass
-			}
-		}
+	} else if s.evidence == readsOnly && assertsResult(text, editCompleted) {
+		s.finding = unverifiedWrite
 	}
 	// Do not send a normal status report for review solely because the
 	// account changed. The observer also requires explicit zero reasoning.

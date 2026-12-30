@@ -123,6 +123,27 @@ func TestEditVerificationFencedCall(t *testing.T) {
 }
 
 func TestEditVerificationConsoleHandoff(t *testing.T) {
+	t.Run("after editing", func(t *testing.T) {
+		testEditHandoff(t, editedTurn(), feedbackSSE(layoutTestClaim, 0), Usage{Reported: true, InputTokens: 246717, OutputTokens: 91})
+	})
+	t.Run("only reads after feedback", func(t *testing.T) {
+		history := strings.TrimSuffix(editedTurn(), "]}")
+		history = strings.Replace(history, `"tools":[`, `"tools":[{"type":"function","name":"Read"},`, 1)
+		history += `,{"role":"assistant","content":"已调整。"},{"role":"user","content":[{"type":"input_text","text":"<user_query>\n还是有大问题，根本没改\n</user_query>"}]},
+			{"type":"function_call","name":"Read","call_id":"a","arguments":"{}"},
+			{"type":"function_call","name":"Read","call_id":"b","arguments":"{}"},
+			{"type":"function_call_output","call_id":"a","output":"content"},
+			{"type":"function_call_output","call_id":"b","output":"content"},
+			{"type":"function_call","name":"Read","call_id":"c","arguments":"{}"},
+			{"type":"function_call_output","call_id":"c","output":"content"}]}`
+		wire := strings.NewReplacer(`"input_tokens":32200`, `"input_tokens":258240,"input_tokens_details":{"cached_tokens":248960}`,
+			`"output_tokens":350`, `"output_tokens":90`).Replace(feedbackSSE("`hjkl` 已经全部绑定，测试通过。", 0))
+		testEditHandoff(t, history, wire, Usage{Reported: true, InputTokens: 258240, CachedInputTokens: 248960, OutputTokens: 90})
+	})
+}
+
+func testEditHandoff(t *testing.T, history, wire string, usage Usage) {
+	t.Helper()
 	f, ids := newStallRetryFixture(t)
 	s := f.service
 	s.UpdateMaxAttempts(3)
@@ -131,16 +152,15 @@ func TestEditVerificationConsoleHandoff(t *testing.T) {
 		{status: 200, body: continuationSSE("edit", continuationCall, 123)},
 		{status: 402, body: `{"code":"personal-team-blocked:spending-limit","error":"quota exhausted"}`},
 	}
-	wire := feedbackSSE(layoutTestClaim, 0)
 	f.adapter.responses[ids[1]] = []scriptedBuildResponse{{status: 200, body: wire}}
-	for i, body := range []string{toolHandoffBody(701), editedTurn()} {
+	for i, body := range []string{toolHandoffBody(701), history} {
 		res, err := s.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: "Console/grok-4.7",
 			PromptCacheSeed: "edit-test", RequestID: fmt.Sprint(i), Streaming: true, Body: []byte(body)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		got, err := io.ReadAll(res.Body)
-		res.Finalize(Usage{Reported: true, InputTokens: 246717, OutputTokens: 91}, fmt.Sprint(i), "")
+		res.Finalize(usage, fmt.Sprint(i), "")
 		res.Body.Close()
 		if err != nil || i == 1 && string(got) != wire {
 			t.Fatalf("delivery changed: %v", err)
@@ -249,6 +269,8 @@ func TestEditVerificationTimeline(t *testing.T) {
 	}
 	pass := check("pass", "go test ./...", "exit: 0\nok")
 	fail := check("fail", `& "C:\tools\nvim.exe" --headless -u NONE -i NONE -l tests/ui.lua; Write-Host "EXIT $LASTEXITCODE"`, "exit: 1\nerror")
+	prior := user + edit + saved + `,{"role":"assistant","content":"已调整。"},`
+	const complaint = `{"role":"user","content":"<user_query>\n还是有大问题，根本没改\n</user_query>"},`
 	for _, tc := range []struct {
 		name, history, answer string
 		want                  turnEvidence
@@ -256,6 +278,19 @@ func TestEditVerificationTimeline(t *testing.T) {
 	}{
 		{"only read", user + read, "我已修改布局。", readsOnly, unverifiedWrite},
 		{"only read factual", user + read, "我还没改，需要你确认。", readsOnly, ""},
+		{"only read test claim", user + read, "布局正常，测试通过。", readsOnly, unverifiedTestPass},
+		{"read after correction", prior + complaint + read, "`hjkl` 已经全部绑定，测试通过。", readsOnly, unverifiedTestPass},
+		{"new correction and retest", prior + complaint + read + "," + pass, "测试通过。", passedCheck, ""},
+		{"previous result", prior + complaint + read, "上次，测试通过。", readsOnly, ""},
+		{"no execution claim", prior + complaint + read, "测试尚未运行。", readsOnly, ""},
+		{"brief correction", prior + strings.Replace(complaint, "还是有大问题，根本没改", "还是有问题", 1) + read, "我已修改布局。", readsOnly, unverifiedWrite},
+		{"no earlier edit", complaint + read, "测试通过。", noEvidence, ""},
+		{"prior edit denied", strings.Replace(prior, "File updated successfully.", "Permission denied", 1) + complaint + read, "测试通过。", noEvidence, ""},
+		{"no earlier completion", user + edit + saved + "," + complaint + read, "测试通过。", noEvidence, ""},
+		{"discussion", prior + strings.Replace(complaint, "根本没改", "先说说思路", 1) + read, "测试通过。", noEvidence, ""},
+		{"unrelated turn", prior + user + complaint + read, "测试通过。", noEvidence, ""},
+		{"explicit explanation", prior + strings.Replace(complaint, "根本没改", "只解释原因", 1) + read, "测试通过。", noEvidence, ""},
+		{"prior test not current", user + edit + saved + "," + pass + `,{"role":"assistant","content":"已修改。"},` + complaint + read, "之前的测试通过。", readsOnly, ""},
 		{"informational", strings.Replace(user, "请修改布局", "上次怎么改的？", 1) + read, "我已修改布局。", noEvidence, ""},
 		{"read after write", user + edit + saved + "," + read, "已修改，测试通过。", unverifiedEdit, unverifiedTestPass},
 		{"old pass", user + pass + "," + edit + saved, "测试通过，重启即可。", unverifiedEdit, unverifiedTestPass},
