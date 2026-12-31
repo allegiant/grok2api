@@ -2016,6 +2016,15 @@ attemptLoop:
 					handoff = toolHandoff("blocked")
 				}
 				lastFailure = agent.failure(credential)
+				// Console can persist the first key during this very call. Recheck
+				// the local cache before deciding whether a single-attempt retry
+				// is possible. Never provision a key or switch sessions here.
+				if agent.retrySafe && !lease.QuotaProbe && credential.Provider == accountdomain.ProviderConsole && credential.ConsoleAPIKeyID == "" {
+					material, loadErr := s.selector.accounts.GetCredentialMaterial(ctx, credential.ID, credential.Provider)
+					if current, ok := material.ApplyTo(credential); loadErr == nil && ok && current.EncryptedAccessToken == credential.EncryptedAccessToken {
+						credential.ConsoleAPIKeyID = current.ConsoleAPIKeyID
+					}
+				}
 				if s.continuationCheck != nil && continuationAccount(credential) && !lease.QuotaProbe && normalizedMetadata.FilteredReasoning == 0 {
 					target := continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}
 					switch {

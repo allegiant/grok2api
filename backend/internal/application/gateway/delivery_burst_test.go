@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"errors"
 	"io"
 	"slices"
@@ -11,7 +12,70 @@ import (
 
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/domain/model"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
+
+type burstConsoleAdapter struct {
+	guardConsoleAdapter
+	save func(context.Context, uint64, string) error
+}
+
+func (a burstConsoleAdapter) ForwardResponse(ctx context.Context, req provider.ResponseResourceRequest) (*provider.Response, error) {
+	if req.Credential.ConsoleAPIKeyID == "" && !req.SingleAttempt {
+		if err := a.save(ctx, req.Credential.ID, "resolved"); err != nil {
+			return nil, err
+		}
+	}
+	return a.guardConsoleAdapter.ForwardResponse(ctx, req)
+}
+
+func TestBurstConsoleKeyResolvedDuringFirstAttempt(t *testing.T) {
+	for _, tc := range []string{"switch", "same", "not saved"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := t.Context()
+			f, ids, a := deliveryFixture(t, "Console")
+			f.service.ConfigureZeroReasoningBlock(false)
+			f.service.ConfigureZeroReasoningBurst(true)
+			if err := f.accounts.UpdateConsoleAPIKeyID(ctx, ids[0], ""); err != nil {
+				t.Fatal(err)
+			}
+			if tc != "not saved" {
+				f.service.providers = provider.NewRegistry(a, burstConsoleAdapter{guardConsoleAdapter{a}, f.accounts.UpdateConsoleAPIKeyID})
+			}
+			bad := scriptedBuildResponse{status: 200, body: agentWire(t, true, "blocked", continuationCall, 0)}
+			good := scriptedBuildResponse{status: 200, body: agentWire(t, true, "accepted", continuationCall, 9)}
+			a.responses[ids[0]] = []scriptedBuildResponse{bad}
+			next := ids[1]
+			if tc == "same" {
+				next = ids[0]
+				for _, id := range ids[1:] {
+					if err := f.accounts.UpdateConsoleAPIKeyID(ctx, id, ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			a.responses[next] = append(a.responses[next], good)
+			body := strings.Replace(agentInput(audit.OperationResponses, "lookup"), "{", `{"reasoning":{"effort":"low"},`, 1)
+			res, err := f.service.CreateResponse(ctx, Input{ClientKey: f.key, PublicModel: "Console/grok-4.7", RequestID: "first-key", Streaming: true, Body: []byte(body)})
+			if tc == "not saved" {
+				var failure *UpstreamFailure
+				if res != nil || !errors.As(err, &failure) || failure.Code != "zero_reasoning_burst" || !slices.Equal(a.Attempts(), ids[:1]) {
+					t.Fatalf("err=%v calls=%v", err, a.Attempts())
+				}
+				return
+			}
+			if err != nil || !slices.Equal(a.Attempts(), []uint64{ids[0], next}) {
+				t.Fatalf("err=%v calls=%v want next=%d", err, a.Attempts(), next)
+			}
+			defer res.Body.Close()
+			got, err := io.ReadAll(res.Body)
+			res.Finalize(Usage{Reported: true, OutputTokens: 350, ReasoningTokens: 9}, "accepted", "")
+			if err != nil || string(got) != good.body || !a.requests[1].SingleAttempt || a.requests[1].Credential.ConsoleAPIKeyID == "" {
+				t.Fatalf("unexpected retry or delivery: %v", err)
+			}
+		})
+	}
+}
 
 func TestBurstRequiresReasoning(t *testing.T) {
 	for _, level := range append(model.ReasoningEffortsExceptNone(), "auto") {
