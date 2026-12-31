@@ -1102,15 +1102,20 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		(route.Provider == accountdomain.ProviderBuild || route.Provider == accountdomain.ProviderConsole) &&
 		path == "/responses" && operation != audit.OperationCompaction && !input.skipQualityHold &&
 		!input.ThinkingRecovery && input.ForcedAccountID == 0 && input.ForcedEgressNodeID == 0
-	inspectAgent := s.continuationCheck != nil && !qualityHoldEnabled && !input.skipQualityHold &&
-		qualityInput.compatTools &&
+	observeCompat := s.continuationCheck != nil && !qualityHoldEnabled && !input.skipQualityHold &&
+		(operation == audit.OperationChat || operation == audit.OperationMessages) &&
 		route.UpstreamModel == thinkingRecoveryModel &&
-		operation != audit.OperationCompaction && path == "/responses" && !input.ThinkingRecovery &&
+		path == "/responses" && !input.ThinkingRecovery &&
 		input.ForcedAccountID == 0 && input.ForcedEgressNodeID == 0 && input.PreviousResponseID == "" &&
 		!qualityInput.store && qualityCrossAccountReplay
-	reasoningDisabled := (inspectAgent || blockZero) && qualityRequestDisablesReasoning(input.Body)
+	// Full-turn buffering collapses the gap between text and completion on replay.
+	watchShortText := (observeSummaries || observeCompat) && input.Streaming && !s.blockZeroReasoning && qualityInput.wantsReasoning &&
+		!qualityInput.store && qualityCrossAccountReplay && input.PreviousResponseID == ""
+	inspectAgent := observeCompat && (qualityInput.compatTools || watchShortText)
+	reasoningDisabled := (inspectAgent || blockZero || watchShortText) && qualityRequestDisablesReasoning(input.Body)
 	blockZero = blockZero && !reasoningDisabled
 	inspectAgent = inspectAgent && !reasoningDisabled
+	watchShortText = watchShortText && !reasoningDisabled
 	var agent *agentInspection
 	var deliveryPlan deliveryRetryPlan
 	var idleRetryFrom uint64
@@ -1122,7 +1127,8 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		// An account switch and a short answer alone do not establish
 		// that a coding task stopped prematurely.
 		return continuationSample{firstTurn: !qualityInput.afterToolResult,
-			shortFollowup: qualityInput.shortFollowup || qualityInput.handoffFollowup && switched && !qualityInput.coding}
+			watchShortText: watchShortText && !lease.QuotaProbe,
+			shortFollowup:  qualityInput.shortFollowup || qualityInput.handoffFollowup && switched && !qualityInput.coding}
 	}
 	protocolCooldown := route.Provider == accountdomain.ProviderBuild && input.ForcedEgressNodeID == 0 && !input.ThinkingRecovery
 	guardSummaryOnly := operation == audit.OperationResponses && path == "/responses" &&
@@ -1154,13 +1160,15 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		inspectTurn := inspectAgent && !lease.QuotaProbe && continuationAccount(credential)
 		if inspectTurn || blockZero {
 			sample := newSample(lease)
+			// Ordinary Chat and Messages turns only opt into short text observation.
+			sample.requiredOnly = !qualityInput.compatTools
 			agent = &agentInspection{ctx: ctx, stream: input.Streaming,
 				blockZero: blockZero, burstOnly: burstOnly, guardOnly: !inspectTurn,
 				localShell: qualityInput.localShell && !qualityInput.hostedShell,
 				heartbeat:  input.GuardHeartbeat,
 				sample:     sample,
 			}
-			if operation != audit.OperationResponses && (qualityInput.compatTools || blockZero) {
+			if operation != audit.OperationResponses {
 				inspect = func(body io.ReadCloser, recovered bool) (io.ReadCloser, bool) {
 					agent.blockZero = blockZero && normalizedMetadata.ReasoningEffort != modeldomain.ReasoningEffortNone
 					if recovered {
@@ -1272,7 +1280,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		buildRequired := credential.Provider == accountdomain.ProviderBuild && qualityInput.explicitFunction
 		if agent != nil && agent.monitor != nil && response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
 			monitor = agent.monitor
-		} else if observeSummaries && (checkSummary || qualityInput.explicitFunction) &&
+		} else if observeSummaries && (checkSummary || qualityInput.explicitFunction || watchShortText && !lease.QuotaProbe) &&
 			continuationAccount(credential) &&
 			response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
 			sample := newSample(lease)

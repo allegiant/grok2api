@@ -8,10 +8,31 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/repository"
 )
 
-func (s *Service) coolContinuation(ctx context.Context, t continuationTarget) {
+const continuationRecheckDelay = 15 * time.Minute
+
+func continuationFailureDelay(failures int) time.Duration {
+	switch failures {
+	case 1:
+		return time.Hour
+	case 2:
+		return 6 * time.Hour
+	default:
+		return 24 * time.Hour
+	}
+}
+
+func (s *Service) holdContinuation(ctx context.Context, t continuationTarget, reason probeOutcome) {
+	now := time.Now().UTC()
 	h := account.ContinuationRecovery{
 		AccountID: t.id, Provider: t.provider, UpstreamModel: thinkingRecoveryModel,
-		Failures: 1, NextProbeAt: time.Now().UTC().Add(time.Hour),
+	}
+	switch reason {
+	case probeWrongTool:
+		h.Failures, h.NextProbeAt = 1, now.Add(continuationFailureDelay(1))
+	case probeReviewTimeout:
+		h.PendingReview, h.NextProbeAt = true, now.Add(continuationRecheckDelay)
+	default:
+		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, finalizationTimeout)
 	defer cancel()
@@ -22,7 +43,7 @@ func (s *Service) coolContinuation(ctx context.Context, t continuationTarget) {
 	}
 	if changed {
 		s.invalidateContinuation(h)
-		s.logger.Warn("continuation_cooldown", "account_id", t.id, "provider", t.provider, "model", h.UpstreamModel, "stage", 1, "until", h.NextProbeAt)
+		s.logger.Warn("continuation_cooldown", "account_id", t.id, "provider", t.provider, "model", h.UpstreamModel, "reason", reason, "stage", h.Failures, "until", h.NextProbeAt)
 	}
 }
 
@@ -178,7 +199,7 @@ const (
 func (s *Service) finishContinuationRecovery(ctx context.Context, h account.ContinuationRecovery, result continuationResult, attempts int, now time.Time) {
 	outcome, usage := result.outcome, result.usage
 	stage := h.Failures
-	next := now.Add(15 * time.Minute)
+	next := now.Add(continuationRecheckDelay)
 	switch outcome {
 	case probeRecoveryLimited, probeRecoveryPayment:
 		next = now.Add(time.Hour)
@@ -199,10 +220,7 @@ func (s *Service) finishContinuationRecovery(ctx context.Context, h account.Cont
 		stage, next = 0, time.Time{}
 	case probeWrongTool:
 		stage = min(stage+1, 3)
-		next = now.Add(6 * time.Hour)
-		if stage == 3 {
-			next = now.Add(24 * time.Hour)
-		}
+		next = now.Add(continuationFailureDelay(stage))
 	}
 	ctx, cancel := context.WithTimeout(ctx, finalizationTimeout)
 	defer cancel()

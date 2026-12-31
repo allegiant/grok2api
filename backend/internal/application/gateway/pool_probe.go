@@ -160,7 +160,7 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 				"reasoning_tokens_reported", usage.ReasoningTokensReported, probeCost(usage))
 		}
 		if !coding && !opts.firstTool && changed && ctx.Err() == nil && m.cooldown && confirmFailure && outcome == probeWrongTool {
-			s.coolContinuation(final, t)
+			s.holdContinuation(final, t, outcome)
 		}
 	}()
 	if ctx.Err() != nil || !p.canStart(cfg) || (coding || opts.firstTool) && p.load() != 0 {

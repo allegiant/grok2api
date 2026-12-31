@@ -493,6 +493,8 @@ type ContinuationRecovery struct {
 	Provider      Provider
 	UpstreamModel string
 	Failures      int
+	// PendingReview starts a hold at zero confirmed tool failures.
+	PendingReview bool
 	NextProbeAt   time.Time
 	ClaimID       string
 }

@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"math/rand/v2"
@@ -14,18 +15,23 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/domain/clientkey"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
+	"github.com/chenyme/grok2api/backend/internal/pkg/neterror"
 	"github.com/chenyme/grok2api/backend/internal/pkg/resultcache"
 )
 
 const (
 	continuationWindow = 15 * time.Minute
 	consoleReviewIdle  = time.Minute
+	shortTextWindow    = 200 * time.Millisecond
+	shortTextMinOutput = 800
+	shortTextMaxTokens = 16
 )
 
 type continuationSample struct {
 	invalid, tool, incomplete, firstTurn     bool
 	metered, streamedSummary, shortFollowup  bool
 	buildRequired, requiredOnly, outputLimit bool
+	watchShortText, shortReasonedText        bool
 	textRunes                                int
 	finalInputTokens                         int64
 }
@@ -43,10 +49,11 @@ const (
 	textWithoutSummary     continuationSignal = "text_no_summary"
 	textWithSummary        continuationSignal = "text_summary"
 	repeatedMissingSummary continuationSignal = "repeated_missing_summary"
+	shortReasonedText      continuationSignal = "short_reasoned_text"
 )
 
 func (signal continuationSignal) needsCorroboration() bool {
-	return signal == repeatedMissingSummary || signal.stoppedTurn()
+	return signal == repeatedMissingSummary || signal == shortReasonedText || signal.stoppedTurn()
 }
 
 func (signal continuationSignal) stoppedTurn() bool {
@@ -64,6 +71,8 @@ type continuationHistory struct {
 	responseID string
 	textAt     time.Time
 	textID     string
+	shortAt    time.Time
+	shortID    string
 	retryAt    time.Time
 	pending    *continuationJob
 	handoff    *handoffEvidence
@@ -211,7 +220,15 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		!st.toolCall && !st.clientToolOutput && !st.nonTextOutput:
 		// An explicit function requirement is independent of reasoning evidence.
 		signal = missingFunction
+	case st.continuation.shortReasonedText && !st.awaitToolChoice && !st.toolCall && !st.clientToolOutput &&
+		!st.nonTextOutput && !st.otherOutput && !st.hasReasoningDelta && !st.hasReasoningSnapshot:
+		signal = shortReasonedText
 	case st.continuation.requiredOnly:
+		// A summary on a turn observed only for short answers must not
+		// clear unrelated tool checks.
+		if st.continuation.watchShortText && st.continuation.streamedSummary {
+			s.continuationCheck.clearShortText(c.ID)
+		}
 		return
 	case st.continuation.shortFollowup && st.continuation.textRunes > 0 && st.continuation.textRunes < 256 &&
 		zero && !st.nonTextOutput && !st.toolCall && !st.clientToolOutput && !st.awaitToolChoice:
@@ -246,6 +263,20 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 	s.noteContinuation(target, st.responseID, signal)
 }
 
+func (m *continuationMonitor) clearShortText(id uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h, ok := m.history[id]
+	if !ok {
+		return
+	}
+	h.shortAt, h.shortID = time.Time{}, ""
+	if h.pending != nil && h.pending.signal == shortReasonedText {
+		h.pending = nil
+	}
+	m.history[id] = h
+}
+
 func (s *Service) noteContinuation(target continuationTarget, responseID string, signal continuationSignal) {
 	if s.continuationCheck.observe(time.Now(), target, responseID, signal) {
 		s.pool.pendingReview(target.id)
@@ -276,7 +307,7 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 	if !exists && len(m.history) >= 4096 {
 		return false
 	}
-	if h.responseID == responseID || h.textID == responseID {
+	if h.responseID == responseID || h.textID == responseID || h.shortID == responseID {
 		return false
 	}
 	repeat := !h.last.IsZero() && now.Sub(h.last) <= continuationWindow
@@ -296,7 +327,16 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 		}
 		return false
 	}
-	if signal == textWithoutSummary {
+	if signal == shortReasonedText {
+		// A concise answer may be exactly what the client requested. Never
+		// combine this weak observation with a different kind of evidence.
+		repeated := !h.shortAt.IsZero() && now.Sub(h.shortAt) <= continuationWindow
+		h.shortAt, h.shortID = now, responseID
+		if !repeated {
+			m.history[t.id] = h
+			return false
+		}
+	} else if signal == textWithoutSummary {
 		repeat = !h.textAt.IsZero() && now.Sub(h.textAt) <= continuationWindow
 		h.textAt, h.textID = now, responseID
 	} else {
@@ -397,7 +437,8 @@ func (s *Service) RunContinuationCheck(ctx context.Context) error {
 		case now := <-ticker.C:
 			m.mu.Lock()
 			for id, h := range m.history {
-				if !now.Before(h.retryAt) && now.Sub(h.last) > continuationWindow && now.Sub(h.textAt) > continuationWindow &&
+				if !now.Before(h.retryAt) && now.Sub(h.last) > continuationWindow &&
+					now.Sub(h.textAt) > continuationWindow && now.Sub(h.shortAt) > continuationWindow &&
 					(h.handoff == nil || now.Sub(h.handoff.at) > continuationWindow) {
 					delete(m.history, id)
 				}
@@ -444,8 +485,8 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 		"signal", j.signal, "outcome", result, "attempts", attempts, "current", current, "queue_wait_ms", queueWait.Milliseconds(),
 		"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens,
 		"reasoning_tokens_reported", usage.ReasoningTokensReported, probeCost(usage))
-	if current && ctx.Err() == nil && m.cooldown && result == probeWrongTool {
-		s.coolContinuation(ctx, j.target)
+	if current && ctx.Err() == nil && m.cooldown {
+		s.holdContinuation(ctx, j.target, result)
 	}
 }
 
@@ -461,6 +502,10 @@ type continuationResult struct {
 	usage   Usage
 	retryAt time.Time
 }
+
+// A timed-out background request is not a wrong answer. Keep it separate
+// from unavailable leases, shutdown, quota errors and ungradable replies.
+const probeReviewTimeout probeOutcome = "review_timeout"
 
 // A nil job denotes a claimed, persisted recovery. Each question gets its
 // own timeout. Shutdown and any shorter caller deadline still apply to both.
@@ -488,8 +533,8 @@ func (s *Service) verifyContinuation(ctx context.Context, t continuationTarget, 
 
 // Dedicated selector lease, no client data, no fallback account or replay.
 // The probe consumes upstream quota, never the triggering client's balance.
-func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, mode pinnedMode, signal continuationSignal) (continuationResult, bool) {
-	ctx, cancel := context.WithTimeout(ctx, thinkingRecoveryTimeout)
+func (s *Service) probeContinuation(parent context.Context, t continuationTarget, mode pinnedMode, signal continuationSignal) (continuationResult, bool) {
+	ctx, cancel := context.WithTimeout(parent, thinkingRecoveryTimeout)
 	defer cancel()
 	fail := continuationResult{outcome: probeInconclusive}
 	adapter, ok := s.providers.Responses(t.provider)
@@ -527,6 +572,10 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 	if resp != nil && resp.Body != nil {
 		defer resp.Body.Close()
 	}
+	timedOut := func(err error) bool {
+		return parent.Err() == nil && (ctx.Err() == context.DeadlineExceeded ||
+			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, neterror.ErrUpstreamStreamIdleTimeout))
+	}
 	limitResult := func(limits inspectionBackoff) continuationResult {
 		if !limits.pauseUntil.IsZero() {
 			s.pauseInspectionOnRecoveryLimit(ctx, limits.pauseUntil)
@@ -539,6 +588,9 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 		}
 	}
 	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode != http.StatusOK || resp.RecoveredPrimaryFailure != nil || len(resp.RecoveredAttempts) > 0 {
+		if timedOut(err) && resp == nil && provider.ErrorHTTPStatusOrZero(err) == 0 {
+			fail.outcome = probeReviewTimeout
+		}
 		return fail, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, qualityProbeMaxStreamBytes+1))
@@ -548,6 +600,16 @@ func (s *Service) probeContinuation(ctx context.Context, t continuationTarget, m
 		}
 	}
 	if err != nil || len(raw) > qualityProbeMaxStreamBytes || ctx.Err() != nil {
+		if timedOut(err) && len(raw) <= qualityProbeMaxStreamBytes {
+			// A slow close after a terminal frame (including an upstream
+			// error) does not indicate a stalled review.
+			st := qualityScanState{protocol: qualityProtocolResponses}
+			ObserveQualityChunk(&st, raw)
+			ObserveQualityChunk(&st, []byte{'\n'})
+			if !st.terminal && inspectionStreamLimit(raw, resp.Header).outcome() == "" {
+				fail.outcome = probeReviewTimeout
+			}
+		}
 		return fail, false
 	}
 	sample := &continuationSample{}

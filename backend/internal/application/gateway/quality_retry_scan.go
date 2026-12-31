@@ -729,6 +729,13 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 				}
 			}
 			if sample.metered && u.OutputTokensDetails.ReasoningTokens != nil && *u.OutputTokensDetails.ReasoningTokens >= 0 {
+				// Use final counters only. A terminal-only message has no
+				// earlier visible delta. Measure here, before client finalization.
+				if sample.watchShortText && sample.textRunes > 0 && u.OutputTokens >= shortTextMinOutput {
+					visible := u.OutputTokens - *u.OutputTokensDetails.ReasoningTokens
+					sample.shortReasonedText = visible > 0 && visible <= shortTextMaxTokens &&
+						(state.firstVisibleAt.IsZero() || time.Since(state.firstVisibleAt) <= shortTextWindow)
+				}
 				for _, item := range event.Response.Output {
 					if item.Type == "function_call" && item.CallID != "" && item.Name != "" &&
 						item.Arguments != nil && (item.Status == "" || item.Status == "completed") {

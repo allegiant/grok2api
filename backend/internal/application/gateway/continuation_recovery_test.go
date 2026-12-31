@@ -18,7 +18,7 @@ func TestContinuationRecoveryProgression(t *testing.T) {
 	s.ConfigureContinuationCheck("cooldown")
 	target := continuationTarget{id: f.credentials[0].ID, provider: account.ProviderBuild}
 	start := time.Now().UTC()
-	s.coolContinuation(ctx, target)
+	s.holdContinuation(ctx, target, probeWrongTool)
 	claim := func(now time.Time, want int) account.ContinuationRecovery {
 		t.Helper()
 		h, got, err := f.accounts.ClaimContinuationRecovery(ctx, thinkingRecoveryModel, now, now.Add(2*time.Minute))
@@ -60,7 +60,9 @@ func TestContinuationRecoveryProgression(t *testing.T) {
 		{probeWrongTool, 3, 24 * time.Hour},
 	} {
 		s.finishContinuationRecovery(ctx, h, continuationResult{outcome: step.outcome}, 1, now)
-		s.coolContinuation(ctx, target) // delayed duplicate must not reset stage or deadline
+		// Delayed diagnostics must not reset the stage or deadline.
+		s.holdContinuation(ctx, target, probeWrongTool)
+		s.holdContinuation(ctx, target, probeReviewTimeout)
 		now = now.Add(step.delay)
 		claim(now.Add(-time.Second), 0)
 		h = claim(now, step.stage)
@@ -69,7 +71,7 @@ func TestContinuationRecoveryProgression(t *testing.T) {
 	s.finishContinuationRecovery(ctx, h, continuationResult{outcome: probePassed}, 1, now)
 	checkRoute(false)
 	claim(now.Add(48*time.Hour), 0)
-	s.coolContinuation(ctx, target)
+	s.holdContinuation(ctx, target, probeWrongTool)
 	claim(time.Now().UTC().Add(61*time.Minute), 1)
 }
 

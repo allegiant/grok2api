@@ -42,6 +42,9 @@ func (r *AccountRepository) StartContinuationRecovery(ctx context.Context, h acc
 	}
 	// A delayed, duplicate diagnostic must not reset an existing failure streak.
 	row := continuationRecoveryModel{AccountID: h.AccountID, UpstreamModel: h.UpstreamModel, Failures: 1, NextProbeAt: h.NextProbeAt.UTC()}
+	if h.PendingReview {
+		row.Failures = 0
+	}
 	return r.changeContinuation(ctx, h, func(tx *gorm.DB) *gorm.DB {
 		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
 	})
@@ -126,6 +129,7 @@ func (r *AccountRepository) claimContinuationRecovery(ctx context.Context, model
 		if err != nil {
 			return err
 		}
+		h.PendingReview = h.Failures == 0
 		h.ClaimID = uuid.NewString()
 		if sharedParallel > 0 {
 			h.ClaimID = sharedRecoveryPrefix + h.ClaimID
@@ -139,15 +143,16 @@ func (r *AccountRepository) claimContinuationRecovery(ctx context.Context, model
 	return h, claimed && err == nil, err
 }
 
-// Only the current claimant may remove a hold (failures == 0) or reschedule it.
+// Only a pass (zero failures AND no next probe) removes a hold. An
+// inconclusive recheck may leave an unconfirmed hold at zero failures.
 func (r *AccountRepository) FinishContinuationRecovery(ctx context.Context, h account.ContinuationRecovery, failures int, next time.Time) (bool, error) {
-	if h.ClaimID == "" || failures < 0 || (failures > 0 && next.IsZero()) {
+	if h.ClaimID == "" || failures < 0 || (failures > 0 && next.IsZero()) || (failures == 0 && !next.IsZero() && !h.PendingReview) {
 		return false, repository.ErrConflict
 	}
 	return r.changeContinuation(ctx, h, func(tx *gorm.DB) *gorm.DB {
 		q := tx.Model(&continuationRecoveryModel{}).
 			Where("account_id = ? AND upstream_model = ? AND claim_id = ?", h.AccountID, h.UpstreamModel, h.ClaimID)
-		if failures == 0 {
+		if next.IsZero() {
 			return q.Delete(&continuationRecoveryModel{})
 		}
 		return q.Updates(map[string]any{"failures": failures, "next_probe_at": next.UTC(), "claim_id": ""})
