@@ -367,6 +367,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 	gatewayService.UpdateQualityRetry(qualityRetryRuntime(cfg.QualityGuard))
 	gatewayService.ConfigureContinuationCheck(cfg.ContinuationCheck)
 	gatewayService.ConfigureZeroReasoningBlock(cfg.BlockZeroReasoningEnabled())
+	gatewayService.ConfigureZeroReasoningBurst(cfg.BlockZeroBurst)
 	if qualityGuardIdentity.Enabled {
 		gatewayService.SetThinkingRecoveryKey(qualityGuardIdentity.ID)
 	}

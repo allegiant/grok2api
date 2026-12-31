@@ -469,6 +469,7 @@ type qualityRequest struct {
 	lastReasoning    [32]byte
 	standalone       bool
 	firstAutoTool    bool
+	wantsReasoning   bool
 	store            bool
 	checkSummary     bool
 	defaultSummary   bool
@@ -504,6 +505,7 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 		return request
 	}
 	request.store, _ = payload["store"].(bool)
+	request.wantsReasoning = wantsReasoning(payload)
 	request.standalone = standaloneUserPrompt(payload)
 	if raw, exists := payload["web_search_options"]; exists && raw != nil {
 		request.hosted = true
@@ -716,6 +718,33 @@ func (tools *qualityRequest) observeTools(value any) {
 func jsonNodeString(value any) string {
 	text, _ := value.(string)
 	return strings.ToLower(strings.TrimSpace(text))
+}
+
+// Use the original client fields, including a resolved model alias. A
+// provider default, historical thinking block or tool argument is not a
+// request to reason. Explicit opt-outs are checked separately and win.
+func wantsReasoning(payload map[string]any) bool {
+	effort := func(v any) bool {
+		e := audit.NormalizeReasoningEffort(jsonNodeString(v))
+		return e != "" && e != modeldomain.ReasoningEffortNone
+	}
+	if effort(payload["reasoning_effort"]) {
+		return true
+	}
+	for _, key := range []string{"reasoning", "output_config", "thinking"} {
+		obj, _ := payload[key].(map[string]any)
+		if effort(obj["effort"]) {
+			return true
+		}
+		if key != "output_config" {
+			kind := jsonNodeString(obj["type"])
+			budget, _ := obj["budget_tokens"].(float64)
+			if kind == "enabled" || kind == "adaptive" || budget > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func qualityRequestDisablesReasoning(body []byte) bool {

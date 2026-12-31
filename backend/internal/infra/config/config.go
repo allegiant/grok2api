@@ -70,6 +70,7 @@ type Config struct {
 	QualityGuard       QualityGuardConfig      `yaml:"qualityGuard"`
 	ContinuationCheck  string                  `yaml:"continuationCheck,omitempty"`
 	BlockZeroReasoning *bool                   `yaml:"blockZeroReasoning,omitempty"`
+	BlockZeroBurst     bool                    `yaml:"blockZeroReasoningBurst,omitempty"`
 	PoolInspection     PoolInspectionConfig    `yaml:"poolInspection"`
 	ClientKeyDefaults  ClientKeyDefaultsConfig `yaml:"clientKeyDefaults"`
 	Accounts           AccountsConfig          `yaml:"-"`

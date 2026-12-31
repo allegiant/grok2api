@@ -254,6 +254,7 @@ type Service struct {
 	thinkingRecoveryKey         atomic.Uint64
 	continuationCheck           *continuationMonitor
 	blockZeroReasoning          bool
+	blockZeroBurst              bool
 	pool                        *poolInspector
 }
 
@@ -1094,7 +1095,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	pendingToolTurn := qualityHoldEnabled && qualityInput.toolRetryChoice != "" && qualityCrossAccountReplay &&
 		operation == audit.OperationResponses && route.Provider == accountdomain.ProviderBuild &&
 		input.ForcedAccountID == 0 && !input.ThinkingRecovery && holdCfg.MaxAttempts > 1 && attemptPolicy.hasNext(0)
-	blockZero := s.blockZeroReasoning && route.UpstreamModel == thinkingRecoveryModel &&
+	// The narrow stream check needs an explicit request at any reasoning
+	// level. The full usage guard remains a separate, opt-in policy.
+	burstOnly := s.blockZeroBurst && !s.blockZeroReasoning && input.Streaming && qualityInput.wantsReasoning
+	blockZero := (s.blockZeroReasoning || burstOnly) && route.UpstreamModel == thinkingRecoveryModel &&
 		(route.Provider == accountdomain.ProviderBuild || route.Provider == accountdomain.ProviderConsole) &&
 		path == "/responses" && operation != audit.OperationCompaction && !input.skipQualityHold &&
 		!input.ThinkingRecovery && input.ForcedAccountID == 0 && input.ForcedEgressNodeID == 0
@@ -1151,7 +1155,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		if inspectTurn || blockZero {
 			sample := newSample(lease)
 			agent = &agentInspection{ctx: ctx, stream: input.Streaming,
-				blockZero: blockZero, guardOnly: !inspectTurn,
+				blockZero: blockZero, burstOnly: burstOnly, guardOnly: !inspectTurn,
 				localShell: qualityInput.localShell && !qualityInput.hostedShell,
 				heartbeat:  input.GuardHeartbeat,
 				sample:     sample,
@@ -1970,7 +1974,8 @@ attemptLoop:
 			// event or a request with hosted tools or retained account state.
 			if guardSummaryOnly && qualityInput.handoffFollowup && qualityCrossAccountReplay && !qualityInput.store &&
 				credential.Provider == accountdomain.ProviderBuild && continuationAccount(credential) &&
-				!blockZero && !lease.QuotaProbe && deliveryPlan.used == 0 && attemptPolicy.hasNext(attempt) &&
+				(!blockZero || burstOnly && agent != nil && agent.blocked == "") &&
+				!lease.QuotaProbe && deliveryPlan.used == 0 && attemptPolicy.hasNext(attempt) &&
 				normalizedMetadata.FilteredToolReasoning > 0 && normalizedMetadata.FilteredToolReasoning == normalizedMetadata.FilteredReasoning {
 				next, key := s.reserveIdleResume(ctx, input, qualityInput, selection, excluded, response, normalizedMetadata.FilteredToolReasoning)
 				if next != nil {

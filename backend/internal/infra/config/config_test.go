@@ -210,8 +210,15 @@ func TestContinuationCheckConfig(t *testing.T) {
 		if err != nil || cfg.ContinuationCheck != mode || cfg.QualityGuard.Enabled || cfg.QualityGuard.RequestRetry.Enabled {
 			t.Fatalf("mode %q changed unrelated guard settings or failed to load: %v", mode, err)
 		}
-		if cfg.BlockZeroReasoningEnabled() {
+		if cfg.BlockZeroReasoningEnabled() || cfg.BlockZeroBurst {
 			t.Fatalf("mode %q enabled strict zero reasoning rejection without an explicit opt-in", mode)
+		}
+		if err := os.WriteFile(path, []byte(data+"blockZeroReasoningBurst: true\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err = Load(path)
+		if err != nil || !cfg.BlockZeroBurst || cfg.BlockZeroReasoningEnabled() {
+			t.Fatalf("burst-only guard in mode %q: %v", mode, err)
 		}
 		for _, explicit := range []bool{true, false} {
 			if err := os.WriteFile(path, []byte(data+"blockZeroReasoning: "+strconv.FormatBool(explicit)+"\n"), 0600); err != nil {

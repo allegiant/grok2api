@@ -156,6 +156,11 @@ continuationCheck: "off"
 # 工具回执前已全部过滤的加密推理项不限制换号。仍依赖加密历史、引用文件或没有新账号时在当前账号补试。
 # blockZeroReasoning: false
 
+# 可选的流式拦截。仅针对明确要求推理的 Build / Console grok-4.7 请求，覆盖全部推理档位。
+# 正文或工具调用与完成事件在 1 毫秒内到达，且最终用量明确报告零推理时，拦截并按安全规则补试。
+# 不依赖 continuationCheck。若同时开启 blockZeroReasoning，则使用更严格的整轮检查。
+# blockZeroReasoningBurst: false
+
 # [按需启用] 账号池主动巡检会额外消耗上游额度，要求 continuationCheck 为 verify 或 cooldown。
 # 管理端可在线调整。数据库已有巡检设置时，优先使用保存的设置。
 poolInspection:

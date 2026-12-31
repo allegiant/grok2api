@@ -13,6 +13,7 @@ type agentInspection struct {
 	ctx          context.Context
 	stream       bool
 	blockZero    bool
+	burstOnly    bool
 	guardOnly    bool
 	localShell   bool
 	heartbeat    func() error
@@ -38,7 +39,9 @@ func (a *agentInspection) wrap(body io.ReadCloser) io.ReadCloser {
 	}
 	state := a.scan()
 	state.strictUsage = a.blockZero
-	if a.blockZero || !a.stream {
+	if a.blockZero && a.burstOnly && a.stream {
+		body = a.inspectBurst(body, state)
+	} else if a.blockZero || !a.stream {
 		body = a.inspect(body, state)
 	}
 	if a.guardOnly || a.blocked != "" {

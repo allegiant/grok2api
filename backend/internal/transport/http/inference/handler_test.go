@@ -397,7 +397,7 @@ func TestGuardHeartbeatThenRejection(t *testing.T) {
 func TestGatewayErrorDeliveryGuard(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, write := range []func(*gin.Context, error){writeGatewayError, writeGatewayAnthropicError} {
-		for _, code := range []string{"zero_reasoning", "response_guard_limit"} {
+		for _, code := range []string{"zero_reasoning", "zero_reasoning_burst", "response_guard_limit"} {
 			rec := httptest.NewRecorder()
 			ctx, _ := gin.CreateTestContext(rec)
 			write(ctx, &gateway.UpstreamFailure{HTTPStatus: http.StatusUnprocessableEntity, Code: code, PublicMessage: "响应已拦截", AccountName: "private-account"})
