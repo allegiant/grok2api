@@ -130,6 +130,21 @@ func continuationAccount(c account.Credential) bool {
 	return false
 }
 
+// Console may save its first key during ForwardResponse. Only use a key
+// persisted for the same credential. Never provision a key from the monitor.
+func (s *Service) withCachedConsoleKey(ctx context.Context, c account.Credential) account.Credential {
+	if c.Provider != account.ProviderConsole || c.ConsoleAPIKeyID != "" {
+		return c
+	}
+	material, err := s.selector.accounts.GetCredentialMaterial(ctx, c.ID, c.Provider)
+	if err == nil {
+		if current, ok := material.ApplyTo(c); ok && current.EncryptedAccessToken == c.EncryptedAccessToken {
+			c.ConsoleAPIKeyID = current.ConsoleAPIKeyID
+		}
+	}
+	return c
+}
+
 // An incomplete answer cannot be graded. Only recheck when Build spent
 // substantial output on text despite an explicit client function choice.
 // Never count partial arguments, refusals or transport errors as tool misses.

@@ -15,6 +15,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/domain/clientkey"
 	"github.com/chenyme/grok2api/backend/internal/infra/persistence/relational"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
 
 func TestContinuationReviewTimeout(t *testing.T) {
@@ -234,5 +235,53 @@ func TestShortReasonedTextWindow(t *testing.T) {
 	}
 	if m.history[a.id].pending != nil || m.history[b.id].pending == nil {
 		t.Fatal("new summary should cancel only the short text review")
+	}
+}
+
+func TestShortReasonedTextConsoleFirstKey(t *testing.T) {
+	for _, op := range []audit.Operation{audit.OperationResponses, audit.OperationChat, audit.OperationMessages} {
+		for _, saved := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/saved=%t", op, saved), func(t *testing.T) {
+				f, ids, a := deliveryFixture(t, "Console")
+				ctx, s := t.Context(), f.service
+				s.ConfigureZeroReasoningBlock(false)
+				s.ConfigureZeroReasoningBurst(true)
+				if err := f.accounts.UpdateConsoleAPIKeyID(ctx, ids[0], ""); err != nil {
+					t.Fatal(err)
+				}
+				if saved {
+					s.providers = provider.NewRegistry(a, burstConsoleAdapter{guardConsoleAdapter{a}, f.accounts.UpdateConsoleAPIKeyID})
+				}
+				call, field := s.CreateResponse, `"input":"answer"`
+				if op != audit.OperationResponses {
+					call, field = s.CreateChatCompletion, `"messages":[{"role":"user","content":"answer"}]`
+					if op == audit.OperationMessages {
+						call = s.CreateMessage
+					}
+				}
+				body := []byte(`{"model":"grok-4.7","stream":true,"reasoning":{"effort":"xhigh","summary":"concise"},` + field + `}`)
+				for i, n := range []int{855, 900} {
+					id := fmt.Sprintf("first-key-%d", i)
+					wire := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n" + tinyTextSSE(id, n, n-1)
+					a.responses[ids[0]] = []scriptedBuildResponse{{status: 200, body: wire}}
+					res, err := call(ctx, Input{ClientKey: f.key, PublicModel: "Console/grok-4.7", RequestID: id, Streaming: true, Body: body, PromptCacheSeed: "first-key"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					data, err := io.ReadAll(res.Body)
+					res.Finalize(Usage{Reported: true, InputTokens: 32200, OutputTokens: int64(n), ReasoningTokens: int64(n - 1)}, id, "")
+					res.Body.Close()
+					m := s.continuationCheck
+					wantID, wantJobs := "", 0
+					if saved {
+						wantID, wantJobs = id, i
+					}
+					if err != nil || !strings.Contains(string(data), "done") || len(a.Attempts()) != i+1 || a.Attempts()[i] != ids[0] ||
+						m.history[ids[0]].shortID != wantID || len(m.queue) != wantJobs {
+						t.Fatalf("turn %d: err=%v calls=%v recorded=%q queued=%d", i, err, a.Attempts(), m.history[ids[0]].shortID, len(m.queue))
+					}
+				}
+			})
+		}
 	}
 }

@@ -1157,7 +1157,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		guarded := guardSummaryOnly && continuationAccount(credential)
 		var inspect func(io.ReadCloser, bool) (io.ReadCloser, bool)
 		agent = nil
-		inspectTurn := inspectAgent && !lease.QuotaProbe && continuationAccount(credential)
+		// Compatibility streams must be observed before conversion. Confirm
+		// the first Console key at handoff before attributing any evidence.
+		inspectTurn := inspectAgent && !lease.QuotaProbe && (continuationAccount(credential) ||
+			watchShortText && credential.Provider == accountdomain.ProviderConsole)
 		if inspectTurn || blockZero {
 			sample := newSample(lease)
 			// Ordinary Chat and Messages turns only opt into short text observation.
@@ -1278,7 +1281,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		historyLoss := normalizedMetadata.FilteredReasoning > 0
 		checkSummary := qualityInput.checkSummary || normalizedMetadata.DefaultedReasoningSummary
 		buildRequired := credential.Provider == accountdomain.ProviderBuild && qualityInput.explicitFunction
-		if agent != nil && agent.monitor != nil && response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
+		if watchShortText && !lease.QuotaProbe && !historyLoss && response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
+			credential = s.withCachedConsoleKey(ctx, credential)
+		}
+		if agent != nil && agent.monitor != nil && continuationAccount(credential) && response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
 			monitor = agent.monitor
 		} else if observeSummaries && (checkSummary || qualityInput.explicitFunction || watchShortText && !lease.QuotaProbe) &&
 			continuationAccount(credential) &&
@@ -2027,11 +2033,8 @@ attemptLoop:
 				// Console can persist the first key during this very call. Recheck
 				// the local cache before deciding whether a single-attempt retry
 				// is possible. Never provision a key or switch sessions here.
-				if agent.retrySafe && !lease.QuotaProbe && credential.Provider == accountdomain.ProviderConsole && credential.ConsoleAPIKeyID == "" {
-					material, loadErr := s.selector.accounts.GetCredentialMaterial(ctx, credential.ID, credential.Provider)
-					if current, ok := material.ApplyTo(credential); loadErr == nil && ok && current.EncryptedAccessToken == credential.EncryptedAccessToken {
-						credential.ConsoleAPIKeyID = current.ConsoleAPIKeyID
-					}
+				if agent.retrySafe && !lease.QuotaProbe {
+					credential = s.withCachedConsoleKey(ctx, credential)
 				}
 				if s.continuationCheck != nil && continuationAccount(credential) && !lease.QuotaProbe && normalizedMetadata.FilteredReasoning == 0 {
 					target := continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}
