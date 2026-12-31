@@ -1338,6 +1338,11 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					s.pool.flagStalledTurn(credential.ID, time.Now())
 					s.noteContinuation(continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}, eventID, reasoningStall)
 				}
+				if monitor != nil && successful && historyLoss && observeSummaries && trackOrigin && checkSummary &&
+					!lease.QuotaProbe && qualityInput.handoffFollowup && normalizedMetadata.FilteredToolReasoning == normalizedMetadata.FilteredReasoning {
+					s.observeFilteredHandoff(monitor, continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope},
+						reasoningRouteKey{input.ClientKey.ID, qualityInput.lastReasoning}, qualityInput.toolResults)
+				}
 				if monitor != nil && !historyLoss {
 					if successful {
 						s.observeContinuation(monitor, credential, route.ID, quotaMode, accountScope)

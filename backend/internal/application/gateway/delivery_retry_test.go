@@ -426,6 +426,118 @@ func TestFilteredHistoryDelivery(t *testing.T) {
 	}
 }
 
+func TestFilteredToolHandoffReview(t *testing.T) {
+	for _, route := range []string{"Build", "Console"} {
+		t.Run(route, func(t *testing.T) {
+			f, ids, a := deliveryFixture(t, route)
+			s := f.service
+			s.ConfigureZeroReasoningBlock(false)
+			p := account.ProviderBuild
+			if route == "Console" {
+				p = account.ProviderConsole
+			}
+			s.providers = provider.NewRegistry(filteredDeliveryAdapter{a, p})
+			m := s.continuationCheck
+			const lost = `{"type":"reasoning","encrypted_content":"prior-owner"},`
+			body := func(n int) string {
+				return strings.Replace(toolHandoffBody(n), `"input":[`, `"input":[`+lost, 1)
+			}
+			key := reasoningRouteKey{f.key.ID, inspectQualityRequest([]byte(body(1)), 8).lastReasoning}
+			s.reasoningRoutes.Set(key, ids[1], time.Now())
+			if err := s.selector.MarkModelAccessDenied(t.Context(), account.Credential{ID: ids[1], Provider: p}, thinkingRecoveryModel, time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			run := func(n int, id string, tokens int, pending int) {
+				t.Helper()
+				wire := continuationSSE(id, continuationCall, tokens)
+				a.responses[ids[0]] = []scriptedBuildResponse{{status: 200, body: wire}}
+				before := len(a.requests)
+				res, err := s.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: route + "/grok-4.7",
+					Streaming: true, RequestID: "same-request", PromptCacheSeed: "session", Body: []byte(body(n))})
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := io.ReadAll(res.Body)
+				res.Finalize(Usage{Reported: true, InputTokens: 32200, OutputTokens: 350, ReasoningTokens: int64(tokens), ReasoningTokensReported: true}, id, "")
+				res.Body.Close()
+				if err != nil || string(data) != wire || len(a.requests) != before+1 || a.requests[before].NormalizedMetadata.FilteredToolReasoning != 1 {
+					t.Fatalf("unexpected delivery or filtering: %v, %v", a.Attempts(), err)
+				}
+				if len(m.queue) != pending {
+					t.Fatalf("%s: got %d reviews, want %d", id, len(m.queue), pending)
+				}
+			}
+			run(228, "r1", 0, 0)
+			run(228, "retry", 0, 0)
+			run(229, "r2", 0, 1)
+			run(230, "r3", 0, 1)
+			job := <-m.queue
+			if job.target.id != ids[0] || job.target.provider != p || s.waitForConsoleIdle(t.Context(), job, time.Now()) != (route == "Console") {
+				t.Fatalf("wrong review target or foreground policy: %+v", job)
+			}
+			run(231, "recovered", 70, 0)
+			if m.current(job, false) {
+				t.Fatal("recovered continuation still scheduled for review")
+			}
+		})
+	}
+}
+
+func TestHandoffReviewIsolation(t *testing.T) {
+	for _, route := range []string{"Build", "Console"} {
+		t.Run(route, func(t *testing.T) {
+			f, ids, a := deliveryFixture(t, route)
+			s := f.service
+			m := s.continuationCheck
+			target := continuationTarget{provider: account.ProviderBuild, id: ids[0]}
+			if route == "Console" {
+				target.provider = account.ProviderConsole
+				target.quota = "console"
+			}
+			key := reasoningRouteKey{client: f.key.ID, item: [32]byte{1}}
+			now := time.Now().Add(-continuationWindow)
+			check := func(k reasoningRouteKey, n int, id string, want bool) {
+				t.Helper()
+				if got := m.observeHandoff(now, target, k, n, id, false); got != want {
+					t.Fatalf("%s queued=%v, want %v", id, got, want)
+				}
+			}
+			check(key, 1, "old", false)
+			now = now.Add(continuationWindow)
+			check(key, 2, "expired", false)
+			key.client++
+			check(key, 3, "other-client", false)
+			key.item[0]++
+			check(key, 4, "other-history", false)
+			check(key, 5, "other-history", false)
+			check(key, 6, "confirmed", true)
+			job := <-m.queue
+			if !m.history[ids[0]].last.IsZero() || len(a.requests) != 0 {
+				t.Fatal("handoff polluted ordinary evidence or ran an inline probe")
+			}
+			a.responses[ids[0]] = []scriptedBuildResponse{{status: 200, body: continuationSSE("probe", continuationText, 81)}}
+			s.runContinuationJob(t.Context(), job)
+			if len(a.requests) != 1 || a.requests[0].Credential.ID != ids[0] || bytes.Contains(a.requests[0].Body, []byte("other-history")) {
+				t.Fatalf("expected an independent pinned check, got %v", a.Attempts())
+			}
+			pinned := func(model string) error {
+				lease, err := s.selector.AcquirePinned(t.Context(), target.provider, ids[0], 0, model, target.quota, true)
+				if lease != nil {
+					lease.Release()
+				}
+				return err
+			}
+			var unavailable *SelectionUnavailableError
+			if err := pinned(thinkingRecoveryModel); !errors.As(err, &unavailable) || unavailable.Reason != SelectionModelCooling {
+				t.Fatalf("wrong answer on independent check did not cool the model: %v", err)
+			}
+			if err := pinned("grok-4.6"); err != nil {
+				t.Fatalf("unrelated model affected: %v", err)
+			}
+		})
+	}
+}
+
 func TestDeliveryRetryFilteredToolHistory(t *testing.T) {
 	const receipts = `{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"received"}`
 	const old = `{"type":"reasoning","encrypted_content":"old"}`

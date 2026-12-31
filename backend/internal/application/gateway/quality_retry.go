@@ -487,6 +487,7 @@ type qualityRequest struct {
 	compatTools      bool
 	hasToolResult    bool
 	afterToolResult  bool
+	toolResults      int
 	previousReply    string
 }
 
@@ -554,6 +555,7 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 		}
 	}
 	request.hasToolResult = results > 0
+	request.toolResults = results
 	if lastReasoning != "" && !request.hosted && !request.store && payload["conversation"] == nil && payload["previous_response_id"] == nil {
 		request.lastReasoning = sha256.Sum256([]byte(lastReasoning))
 	}

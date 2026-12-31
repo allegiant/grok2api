@@ -66,6 +66,17 @@ type continuationHistory struct {
 	textID     string
 	retryAt    time.Time
 	pending    *continuationJob
+	handoff    *handoffEvidence
+}
+
+// Never combine a filtered turn with ordinary account quality signals.
+type handoffEvidence struct {
+	key        reasoningRouteKey
+	route      uint64
+	results    int
+	responseID string
+	at         time.Time
+	job        *continuationJob
 }
 type continuationJob struct {
 	target    continuationTarget
@@ -125,6 +136,65 @@ func (s *Service) observeCappedFunction(t *qualityTail, c account.Credential, ro
 	s.noteContinuation(continuationTarget{c.Provider, c.ID, route, quota, scope}, st.responseID, cappedFunction)
 }
 
+func (st *qualityScanState) zeroWithoutReasoningEvidence() bool {
+	return st.finalZeroReasoningOutput != nil && st.reasoningTokens == 0 && st.encryptedBytes == 0 &&
+		!st.hasReasoningDelta && !st.hasReasoningSnapshot && !st.continuation.streamedSummary
+}
+
+// A prior owner's opaque history can stay in every request until the next
+// reasoned turn. Only a verified change of owner and advancing tool results
+// can request an independent probe. Never retry or grade the client's work.
+func (s *Service) observeFilteredHandoff(t *qualityTail, target continuationTarget, key reasoningRouteKey, results int) {
+	now := time.Now()
+	owner, ok := s.reasoningRoutes.Get(key, now)
+	if !ok || owner == target.id || owner == 0 {
+		return
+	}
+	t.mu.Lock()
+	st := t.state
+	id := st.responseID
+	valid := st.completed && !st.continuation.invalid && st.continuation.metered && id != "" && len(id) <= 256
+	zero := st.continuation.tool && !st.nonTextOutput && st.zeroWithoutReasoningEvidence()
+	recovered := st.reasoningTokens > 0 || st.continuation.streamedSummary
+	t.mu.Unlock()
+	if valid && (zero || recovered) && s.continuationCheck.observeHandoff(now, target, key, results, id, recovered) {
+		s.logger.Info("continuation_check_queued", "account_id", target.id, "provider", target.provider,
+			"signal", zeroTool, "filtered_handoff", true)
+	}
+}
+
+func (m *continuationMonitor) observeHandoff(now time.Time, t continuationTarget, key reasoningRouteKey, results int, id string, recovered bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h, exists := m.history[t.id]
+	e := h.handoff
+	same := e != nil && e.key == key && e.route == t.route
+	if recovered {
+		if same && results > e.results && id != e.responseID {
+			// Never cancel a different check, including an upgraded job.
+			if e.job != nil && h.pending == e.job && e.job.signal == zeroTool {
+				h.pending = nil
+			}
+			h.handoff = nil
+			m.history[t.id] = h
+		}
+		return false
+	}
+	if !exists && len(m.history) >= 4096 || h.pending != nil || now.Before(h.retryAt) {
+		return false
+	}
+	if !same || now.Sub(e.at) >= continuationWindow {
+		h.handoff = &handoffEvidence{key: key, route: t.route, results: results, responseID: id, at: now}
+		m.history[t.id] = h
+		return false
+	}
+	if results <= e.results || id == e.responseID || len(m.queue) >= cap(m.queue)/2 {
+		return false
+	}
+	e.results, e.responseID = results, id
+	return m.enqueueLocked(now, t, zeroTool, &h, e)
+}
+
 func (s *Service) observeContinuation(t *qualityTail, c account.Credential, route uint64, quota string, scope clientkey.AccountScope) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -133,8 +203,7 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		return
 	}
 	signal := withoutSummary
-	zero := st.finalZeroReasoningOutput != nil && st.reasoningTokens == 0 && st.encryptedBytes == 0 &&
-		!st.hasReasoningDelta && !st.hasReasoningSnapshot && !st.continuation.streamedSummary
+	zero := st.zeroWithoutReasoningEvidence()
 	switch {
 	case st.awaitToolChoice && st.completedTextOnly &&
 		!st.toolCall && !st.clientToolOutput && !st.nonTextOutput:
@@ -237,18 +306,25 @@ func (m *continuationMonitor) observe(now time.Time, t continuationTarget, respo
 	// Never borrow a previous turn's evidence from another account.
 	// Reserve half of the bounded queue for explicit failures.
 	if (strong || signal.needsCorroboration() && len(m.queue) < cap(m.queue)/2) && h.pending == nil {
-		j := &continuationJob{target: t, at: now, idleSince: now, signal: signal}
-		select {
-		case m.queue <- j:
-			h.pending = j
-			h.retryAt = now.Add(continuationWindow)
-			m.history[t.id] = h
-			return true
-		default:
-		}
+		return m.enqueueLocked(now, t, signal, &h, nil)
 	}
 	m.history[t.id] = h
 	return false
+}
+
+func (m *continuationMonitor) enqueueLocked(now time.Time, t continuationTarget, signal continuationSignal, h *continuationHistory, handoff *handoffEvidence) bool {
+	j := &continuationJob{target: t, at: now, idleSince: now, signal: signal}
+	select {
+	case m.queue <- j:
+		h.pending, h.handoff = j, handoff
+		if handoff != nil {
+			handoff.job = j
+		}
+		h.retryAt = now.Add(continuationWindow)
+	default:
+	}
+	m.history[t.id] = *h
+	return h.pending == j
 }
 
 func (m *continuationMonitor) current(j *continuationJob, finish bool) bool {
@@ -318,7 +394,8 @@ func (s *Service) RunContinuationCheck(ctx context.Context) error {
 		case now := <-ticker.C:
 			m.mu.Lock()
 			for id, h := range m.history {
-				if !now.Before(h.retryAt) && now.Sub(h.last) > continuationWindow && now.Sub(h.textAt) > continuationWindow {
+				if !now.Before(h.retryAt) && now.Sub(h.last) > continuationWindow && now.Sub(h.textAt) > continuationWindow &&
+					(h.handoff == nil || now.Sub(h.handoff.at) > continuationWindow) {
 					delete(m.history, id)
 				}
 			}
