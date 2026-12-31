@@ -240,7 +240,7 @@ func TestDeliveryGuardToolPending(t *testing.T) {
 			r, w := io.Pipe()
 			defer w.Close()
 			defer r.Close()
-			a := agentInspection{ctx: t.Context(), stream: true, blockZero: true, guardOnly: true, startedAt: time.Now().Add(-time.Hour)}
+			a := agentInspection{ctx: t.Context(), stream: true, blockZero: true, guardOnly: true}
 			ready := make(chan io.ReadCloser, 1)
 			go func() { ready <- a.wrap(r) }()
 			start := referenceDelta + "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"id\",\"delta\":\"secret\"}\n\n"

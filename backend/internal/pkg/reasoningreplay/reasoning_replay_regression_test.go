@@ -94,7 +94,7 @@ func TestReplayChecksEveryParallelCall(t *testing.T) {
 		{"9007199254740992", 0},
 	} {
 		body := []byte(`{"input":[` + first + `,{"type":"function_call","call_id":"b","name":"lookup","arguments":"{ \"row\": 2, \"id\": ` + tc.id + `}"}]}`)
-		got, injected, _ := applyReplayItemsToBody(body, group)
+		got, injected, _ := applyReplayItemsToBody(body, group, true)
 		if injected != tc.want || (tc.want == 0 && !bytes.Equal(got, body)) {
 			t.Fatalf("id %s: injected %d, want %d", tc.id, injected, tc.want)
 		}

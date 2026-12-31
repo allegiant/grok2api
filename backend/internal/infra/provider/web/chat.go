@@ -25,6 +25,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider/conversation"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider/searchresult"
+	"github.com/chenyme/grok2api/backend/internal/pkg/tooljson"
 )
 
 const webResponseTTL = 30 * 24 * time.Hour
@@ -524,9 +525,6 @@ func (a *Adapter) streamOpenAIResponse(ctx context.Context, source io.ReadCloser
 			writeStreamStart(writer, operation, responseID, model, parsed.InputTokens)
 		}
 		err := consumeUpstreamInto(source, parsed, func(kind, delta string) error {
-			if len(parsed.ToolCalls) > 0 && kind != "reasoning" {
-				return flushSideChannel()
-			}
 			if kind == "image" {
 				rawURL := delta
 				item, imageErr := a.imageDataItem(ctx, credential, imagineImageValue{URL: delta}, "url")
@@ -542,25 +540,7 @@ func (a *Adapter) streamOpenAIResponse(ctx context.Context, source io.ReadCloser
 				kind = "text"
 			}
 			if kind == "text" && sieve != nil {
-				result := sieve.Feed(delta)
-				if result.SafeText != "" {
-					clientText.WriteString(result.SafeText)
-					if err := writeDelta(kind, result.SafeText); err != nil {
-						return err
-					}
-				}
-				if result.Complete {
-					if len(result.Calls) == 0 {
-						clientText.WriteString(result.Raw)
-						if err := writeDelta(kind, result.Raw); err != nil {
-							return err
-						}
-						return flushSideChannel()
-					}
-					parsed.ToolCalls = result.Calls
-					return writeToolCalls(result.Calls)
-				}
-				return flushSideChannel()
+				delta = sieve.Feed(delta).SafeText
 			}
 			if kind == "text" {
 				if delta != "" {
@@ -1347,13 +1327,10 @@ func applyParsedToolCalls(parsed *parsedChat, configuration toolConfiguration) {
 	if len(configuration.Functions) == 0 || configuration.Choice == "none" {
 		return
 	}
-	result := parseToolCalls(parsed.Text.String(), configuration.available)
-	if len(result.Calls) == 0 {
-		return
+	if calls := parseToolCalls(parsed.Text.String(), configuration.available); len(calls) > 0 {
+		parsed.resetText("")
+		parsed.ToolCalls = calls
 	}
-	cleaned := removeToolSyntax(parsed.Text.String(), result)
-	parsed.resetText(cleaned)
-	parsed.ToolCalls = result.Calls
 }
 
 func (a *Adapter) archiveChatImages(ctx context.Context, credential account.Credential, parsed *parsedChat) error {
@@ -1837,14 +1814,15 @@ func buildOpenAIResult(operation, responseID, model string, parsed parsedChat, s
 			content = append(content, map[string]any{"type": "thinking", "thinking": parsed.Reasoning.String()})
 		}
 		if emitWebSearch {
-			content = append(content, webMessagesSearchBlocks(newWebID("srvtoolu"), parsed, options)...)
+			use, result := webMessagesSearchBlocks(newWebID("srvtoolu"), parsed)
+			content = append(content, use, result)
 		}
 		if visibleText != "" || len(parsed.ToolCalls) == 0 {
 			content = append(content, map[string]any{"type": "text", "text": visibleText})
 		}
 		for _, call := range parsed.ToolCalls {
 			var input any = map[string]any{}
-			if json.Unmarshal([]byte(call.Arguments), &input) != nil {
+			if tooljson.Decode([]byte(call.Arguments), &input) != nil {
 				input = map[string]any{}
 			}
 			content = append(content, map[string]any{"type": "tool_use", "id": webAnthropicToolID(call.ID), "name": call.Name, "input": input})
@@ -1949,10 +1927,22 @@ func webAnthropicToolID(value string) string {
 	return "toolu_" + value
 }
 
-func webMessagesSearchBlocks(id string, parsed parsedChat, options conversation.ResponseOptions) []any {
+// The Messages adapter aggregates hosted search hits into a single block.
+// An absent upstream query must stay unknown, even when search was required.
+func webMessagesSearchBlocks(id string, parsed parsedChat) (map[string]any, map[string]any) {
+	query := ""
+	for _, call := range parsed.HostedSearchCalls {
+		if call.Kind == "web_search" && strings.TrimSpace(call.Query) != "" {
+			query = strings.TrimSpace(call.Query)
+			if utf8.RuneCountInString(query) > 4096 {
+				query = string([]rune(query)[:4096])
+			}
+			break
+		}
+	}
 	use := map[string]any{
 		"type": "server_tool_use", "id": id, "name": "web_search",
-		"input": map[string]any{"query": options.AnthropicWebSearchQuery},
+		"input": map[string]any{"query": query},
 	}
 	hits := make([]any, 0, searchresult.MaxResults)
 	seen := make(map[string]struct{}, searchresult.MaxResults)
@@ -1978,7 +1968,7 @@ func webMessagesSearchBlocks(id string, parsed parsedChat, options conversation.
 		content = map[string]any{"type": "web_search_tool_result_error", "error_code": "unavailable"}
 	}
 	result := map[string]any{"type": "web_search_tool_result", "tool_use_id": id, "content": content}
-	return []any{use, result}
+	return use, result
 }
 
 func shouldEmitWebMessagesSearch(parsed parsedChat, options conversation.ResponseOptions) bool {
@@ -2142,8 +2132,6 @@ type webMessagesStream struct {
 	textIndex       int
 	nextIndex       int
 	hasTools        bool
-	webSearchID     string
-	webSearchUse    bool
 	pendingText     strings.Builder
 	stopSequence    string
 	stopFilter      *webStopFilter
@@ -2169,9 +2157,6 @@ func (s *webMessagesStream) Start() error {
 		},
 	}); err != nil {
 		return err
-	}
-	if s.options.AnthropicWebSearchRequired && !s.options.AnthropicThinking {
-		return s.startWebSearch()
 	}
 	return nil
 }
@@ -2209,11 +2194,6 @@ func (s *webMessagesStream) Delta(kind, delta string) error {
 	if s.options.AnthropicWebSearch {
 		if err := s.closeThinking(); err != nil {
 			return err
-		}
-		if s.options.AnthropicWebSearchRequired {
-			if err := s.startWebSearch(); err != nil {
-				return err
-			}
 		}
 		return s.bufferSearchText(delta)
 	}
@@ -2300,44 +2280,34 @@ func (s *webMessagesStream) Tools(calls []parsedToolCall) error {
 	return nil
 }
 
-func (s *webMessagesStream) startWebSearch() error {
-	if s.webSearchUse {
-		return nil
-	}
-	s.webSearchUse = true
-	if s.webSearchID == "" {
-		s.webSearchID = newWebID("srvtoolu")
-	}
-	index := s.nextIndex
-	s.nextIndex++
-	if err := writeSSE(s.writer, "content_block_start", map[string]any{
-		"type": "content_block_start", "index": index,
-		"content_block": map[string]any{"type": "server_tool_use", "id": s.webSearchID, "name": "web_search", "input": map[string]any{}},
-	}); err != nil {
-		return err
-	}
-	if query := s.options.AnthropicWebSearchQuery; query != "" {
-		encoded, _ := json.Marshal(map[string]string{"query": query})
-		if err := writeSSE(s.writer, "content_block_delta", map[string]any{
-			"type": "content_block_delta", "index": index,
-			"delta": map[string]any{"type": "input_json_delta", "partial_json": string(encoded)},
-		}); err != nil {
-			return err
-		}
-	}
-	return writeSSE(s.writer, "content_block_stop", map[string]any{"type": "content_block_stop", "index": index})
-}
-
 func (s *webMessagesStream) finishWebSearch(parsed parsedChat) error {
 	if !shouldEmitWebMessagesSearch(parsed, s.options) {
 		return nil
 	}
-	if err := s.startWebSearch(); err != nil {
+	id := newWebID("srvtoolu")
+	use, result := webMessagesSearchBlocks(id, parsed)
+	index := s.nextIndex
+	s.nextIndex++
+	if err := writeSSE(s.writer, "content_block_start", map[string]any{
+		"type": "content_block_start", "index": index,
+		"content_block": map[string]any{"type": "server_tool_use", "id": id, "name": "web_search", "input": map[string]any{}},
+	}); err != nil {
 		return err
 	}
-	blocks := webMessagesSearchBlocks(s.webSearchID, parsed, s.options)
-	result := blocks[1]
-	index := s.nextIndex
+	encoded, err := json.Marshal(use["input"])
+	if err != nil {
+		return err
+	}
+	if err := writeSSE(s.writer, "content_block_delta", map[string]any{
+		"type": "content_block_delta", "index": index,
+		"delta": map[string]any{"type": "input_json_delta", "partial_json": string(encoded)},
+	}); err != nil {
+		return err
+	}
+	if err := writeSSE(s.writer, "content_block_stop", map[string]any{"type": "content_block_stop", "index": index}); err != nil {
+		return err
+	}
+	index = s.nextIndex
 	s.nextIndex++
 	if err := writeSSE(s.writer, "content_block_start", map[string]any{
 		"type": "content_block_start", "index": index, "content_block": result,

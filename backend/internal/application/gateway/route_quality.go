@@ -123,7 +123,7 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 		}
 		if operation == audit.OperationResponses && input.Streaming && !request.hosted && !request.store &&
 			input.PreviousResponseID == "" && route.UpstreamModel == thinkingRecoveryModel {
-			if turn, bound := s.matchingStall(ctx, session, input.Body, request.preferToolBudget && request.hasToolResult); bound != 0 {
+			if turn, bound := s.matchingStall(ctx, session, input.Body); bound != 0 {
 				if shared && route.Provider == account.ProviderConsole && len(ranks) > 0 && portableStalledMessages(input.Body) {
 					if alt, lease := s.reserveBuildAfterConsoleStall(ctx, input, routes, affinityKey, turn, bound); lease != nil {
 						return alt.route, alt.session, lease, nil

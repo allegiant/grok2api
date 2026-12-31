@@ -23,44 +23,24 @@ const (
 const maxZeroReasoningRetries = 4
 
 type deliveryRetryPlan struct {
-	scope              deliveryRetry
-	used, filtered     int
-	zeroOnly, switched bool
+	scope          deliveryRetry
+	used, filtered int
+	switched       bool
 }
 
-func (p *deliveryRetryPlan) next(input Input, q qualityRequest, signal continuationSignal, remaining, filtered int) deliveryRetry {
+func (p *deliveryRetryPlan) next(input Input, q qualityRequest, remaining, filtered int) deliveryRetry {
 	remaining = min(remaining, maxZeroReasoningRetries-p.used)
 	if remaining <= 0 {
 		return noDeliveryRetry
 	}
 	if p.used == 0 {
-		p.zeroOnly = signal == blockedZeroReasoning
-		if p.zeroOnly {
-			p.filtered = filtered
-		}
-		p.scope = deliveryRetryScope(input, q, p.filtered)
+		p.filtered = filtered
+		p.scope = deliveryRetryScope(input, q, filtered)
+	} else if p.scope == retryOtherAccount && p.filtered != filtered {
+		// Another account may own an item the previous one dropped.
+		p.scope = retrySameAccount
 	}
-	if p.scope == noDeliveryRetry {
-		return noDeliveryRetry
-	}
-	p.zeroOnly = p.zeroOnly && signal == blockedZeroReasoning
-	if p.zeroOnly {
-		// The next account may own an item the previous one dropped. Check
-		// the actual filter result again before authorizing another switch.
-		if p.filtered != filtered {
-			p.scope = retrySameAccount
-		}
-		return p.scope
-	}
-	// An unsupported execution report retains its single local retry and
-	// at most one portable failover, including mixed sequences.
-	if p.used == 0 {
-		return retrySameAccount
-	}
-	if p.used == 1 && p.scope == retryOtherAccount && p.filtered == 0 && !p.switched {
-		return retryOtherAccount
-	}
-	return noDeliveryRetry
+	return p.scope
 }
 
 // Only inspect a request again after a block. Do not search user text, tool

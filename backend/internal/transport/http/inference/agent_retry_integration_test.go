@@ -35,19 +35,29 @@ import (
 
 // Only the upstream HTTP server is scripted. Drive the normal transport,
 // adapters, SQLite audit and continuation worker on disposable accounts.
-func TestAgentRetryHTTP(t *testing.T) {
+func TestAgentPassthroughHTTP(t *testing.T) {
 	for _, p := range []account.Provider{account.ProviderBuild, account.ProviderConsole} {
 		for _, path := range []string{"/responses", "/chat/completions", "/messages"} {
 			for _, stream := range []bool{true, false} {
-				t.Run(fmt.Sprintf("%s%s/stream=%t", p, path, stream), func(t *testing.T) {
-					testAgentRetryHTTP(t, p, path, stream)
-				})
+				for _, tool := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s%s/stream=%t/tool=%t", p, path, stream, tool), func(t *testing.T) {
+						testAgentPassthroughHTTP(t, p, path, stream, tool, false)
+					})
+				}
 			}
 		}
 	}
 }
 
-func testAgentRetryHTTP(t *testing.T, p account.Provider, path string, stream bool) {
+func TestRequiredFunctionReviewHTTP(t *testing.T) {
+	for _, p := range []account.Provider{account.ProviderBuild, account.ProviderConsole} {
+		t.Run(string(p), func(t *testing.T) {
+			testAgentPassthroughHTTP(t, p, "/responses", true, false, true)
+		})
+	}
+}
+
+func testAgentPassthroughHTTP(t *testing.T, p account.Provider, path string, stream, tool, required bool) {
 	ctx := t.Context()
 	must := func(err error) {
 		t.Helper()
@@ -107,7 +117,11 @@ func testAgentRetryHTTP(t *testing.T, p account.Provider, path string, stream bo
 		if !bytes.Contains(raw, []byte("模拟界面")) || !bytes.Contains(raw, []byte("apply_layout")) {
 			t.Error("changed request")
 		}
-		agentTestReply(w, stream, calls.Add(1) == 2, path == "/chat/completions")
+		calls.Add(1)
+		if bytes.Contains(raw, []byte(`"tool_choice":"required"`)) != required {
+			t.Error("gateway changed the tool requirement")
+		}
+		agentTestReply(w, stream, tool, path == "/chat/completions")
 	}))
 	defer upstream.Close()
 	var adapter provider.Adapter
@@ -125,7 +139,11 @@ func testAgentRetryHTTP(t *testing.T, p account.Provider, path string, stream bo
 	router := gin.New()
 	router.Use(func(gc *gin.Context) { gc.Set(middleware.ClientKey, key); gc.Set(middleware.RequestIDKey, "turn-1") })
 	NewHandler(g, modelapp.NewService(models, accounts, accountService, registry), 1<<20).Register(router.Group("/v1"))
-	req := httptest.NewRequest(http.MethodPost, "/v1"+path, strings.NewReader(agentTestRequest(p.ModelNamespace()+"/grok-4.7", path, stream)))
+	body := agentTestRequest(p.ModelNamespace()+"/grok-4.7", path, stream)
+	if required {
+		body = strings.TrimSuffix(body, "}") + `,"tool_choice":"required"}`
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1"+path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	if path == "/messages" {
 		req.Header.Set("anthropic-version", "2023-06-01")
@@ -133,38 +151,35 @@ func testAgentRetryHTTP(t *testing.T, p account.Provider, path string, stream bo
 	rr := httptest.NewRecorder()
 	router.ServeHTTP(rr, req)
 	out := rr.Body.String()
-	if rr.Code != 200 || calls.Load() != 2 || !strings.Contains(out, "apply_layout") || !strings.Contains(out, "merge_table_v2") {
+	if rr.Code != 200 || calls.Load() != 1 {
 		t.Fatalf("status=%d calls=%d response=%.580s", rr.Code, calls.Load(), out)
 	}
-	for _, withheld := range []string{"我按官方改成表格", "tool call apply_layout", "apply_layout: merge_table_v2", "已按规范修改"} {
-		if strings.Contains(out, withheld) {
-			t.Fatalf("withheld text reached client: %q", withheld)
+	if tool {
+		if !strings.Contains(out, "apply_layout") || !strings.Contains(out, "merge_table_v2") || !strings.Contains(out, "layout") {
+			t.Fatalf("missing tool arguments: %.580s", out)
+		}
+	} else {
+		want := "我按官方改成表格。"
+		switch {
+		case path == "/chat/completions" && stream:
+			want = "apply_layout: merge_table_v2"
+		case path == "/chat/completions":
+			want = "已按规范修改模拟界面"
+		case !stream:
+			want = "tool call apply_layout with layout is merge_table_v2"
+		}
+		if !strings.Contains(out, want) || strings.Contains(out, `"type":"function_call"`) || strings.Contains(out, `"type":"tool_use"`) || strings.Contains(out, `"finish_reason":"tool_calls"`) {
+			t.Fatalf("prose lost or turned into a tool call: %.580s", out)
 		}
 	}
 	rows, n, err := audits.List(ctx, 0, 10)
 	must(err)
-	if n != 2 {
+	if n != 1 || len(rows) != 1 {
 		t.Fatalf("audits=%d", n)
 	}
-	var held, delivered int
-	for _, r := range rows {
-		if r.RequestID != "turn-1" || r.AccountID == nil || *r.AccountID != c.ID || r.StatusCode != 200 {
-			t.Fatalf("wrong retry ownership %s %v", r.RequestID, r.StatusCode)
-		}
-		switch r.ErrorCode {
-		case "agent_turn_retry":
-			if r.InputTokens != 32500 || r.OutputTokens-r.ReasoningTokens != 22 || r.EstimatedCostInUSDTicks != 0 {
-				t.Errorf("withheld usage: input=%d output=%d charged=%d", r.InputTokens, r.OutputTokens, r.EstimatedCostInUSDTicks)
-			}
-			held++
-		case "":
-			delivered++
-		default:
-			t.Errorf("audit error %s", r.ErrorCode)
-		}
-	}
-	if held != 1 || delivered != 1 {
-		t.Fatal("missing retry audit")
+	r := rows[0]
+	if r.RequestID != "turn-1" || r.AccountID == nil || *r.AccountID != c.ID || r.StatusCode != 200 || r.ErrorCode != "" || r.InputTokens != 32500 || r.OutputTokens-r.ReasoningTokens != 22 {
+		t.Fatalf("unexpected delivery audit: %s %d %s %d/%d", r.RequestID, r.StatusCode, r.ErrorCode, r.InputTokens, r.OutputTokens)
 	}
 	// Start the worker after delivery, so cooling can only follow the separate check.
 	pending := func() int {
@@ -179,11 +194,22 @@ func testAgentRetryHTTP(t *testing.T, p account.Provider, path string, stream bo
 	done := make(chan struct{})
 	go func() { defer close(done); _ = g.RunContinuationCheck(worker) }()
 	defer func() { cancel(); <-done }()
+	if !required {
+		select {
+		case <-time.After(75 * time.Millisecond):
+		case <-done:
+			t.Fatal("worker stopped early")
+		}
+		if checks.Load() != 0 || calls.Load() != 1 || pending() != 0 {
+			t.Fatalf("unexpected retry, review or cooldown: calls=%d checks=%d pending=%d", calls.Load(), checks.Load(), pending())
+		}
+		return
+	}
 	until := time.Now().Add(2 * time.Second)
 	for pending() == 0 && time.Now().Before(until) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if checks.Load() != 1 || calls.Load() != 2 || pending() != 1 {
+	if checks.Load() != 1 || calls.Load() != 1 || pending() != 1 {
 		t.Fatalf("calls=%d checks=%d pending=%d", calls.Load(), checks.Load(), pending())
 	}
 }
@@ -244,6 +270,7 @@ func agentTestReply(w http.ResponseWriter, stream, tool, chat bool) {
 	id := "miss"
 	item := fmt.Sprintf(`{"id":"msg","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":%q}]}`, promise)
 	if tool {
+		reasoning = 230
 		id = "ok"
 		item = fmt.Sprintf(`{"type":"function_call","name":"apply_layout","call_id":"c","id":"fc","status":"completed","arguments":%q}`, args)
 	}

@@ -11,23 +11,27 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/infra/config"
 )
 
+func localToolHistory(n int) string {
+	return strings.Replace(toolFollowupBody(n), `"tools":[`, `"tools":[{"type":"local_shell"},`, 1)
+}
+
 func TestCodingRequestScope(t *testing.T) {
 	for _, tc := range []struct {
 		op   audit.Operation
 		raw  string
 		want bool
 	}{
-		{audit.OperationResponses, `{"tools":[{"type":"function","name":"StrReplace"}]}`, true},
+		{audit.OperationResponses, `{"tools":[{"type":"function","name":"StrReplace"}]}`, false},
 		{audit.OperationResponses, `{"tools":[{"type":"apply_patch"}]}`, true},
-		{audit.OperationResponses, `{"tools":[{"type":"namespace","tools":[{"type":"function","name":"exec_command"}]}]}`, true},
-		{audit.OperationResponses, `{"input":[{"type":"additional_tools","tools":[{"type":"custom","name":"apply_patch"}]}]}`, true},
-		{audit.OperationChat, `{"model":"grok-4.7","messages":[{"role":"user","content":"fix"}],"tools":[{"type":"function","function":{"name":"Edit","parameters":{"type":"object"}}}]}`, true},
-		{audit.OperationMessages, `{"model":"grok-4.7","max_tokens":1000,"messages":[{"role":"user","content":"fix"}],"tools":[{"name":"Bash","input_schema":{"type":"object"}}]}`, true},
+		{audit.OperationResponses, `{"tools":[{"type":"namespace","tools":[{"type":"function","name":"exec_command"}]}]}`, false},
+		{audit.OperationResponses, `{"input":[{"type":"additional_tools","tools":[{"type":"custom","name":"apply_patch"}]}]}`, false},
+		{audit.OperationChat, `{"model":"grok-4.7","messages":[{"role":"user","content":"fix"}],"tools":[{"type":"function","function":{"name":"Edit","parameters":{"type":"object"}}}]}`, false},
+		{audit.OperationMessages, `{"model":"grok-4.7","max_tokens":1000,"messages":[{"role":"user","content":"fix"}],"tools":[{"name":"Bash","input_schema":{"type":"object"}}]}`, false},
 		{audit.OperationResponses, `{"tools":[{"type":"function","name":"lookup","description":"StrReplace"}],"input":"use apply_patch"}`, false},
-		{audit.OperationResponses, `{"tools":[{"type":"function","name":"StrReplace"}],"store":true}`, false},
-		{audit.OperationResponses, `{"tools":[{"type":"function","name":"StrReplace"}],"tool_choice":"none"}`, false},
-		{audit.OperationResponses, `{"tools":[{"type":"function","name":"StrReplace"}],"previous_response_id":"id"}`, false},
-		{audit.OperationResponses, `{"tools":[{"type":"function","name":"StrReplace"},{"type":"web_search"}]}`, false},
+		{audit.OperationResponses, `{"tools":[{"type":"local_shell"}],"store":true}`, false},
+		{audit.OperationResponses, `{"tools":[{"type":"local_shell"}],"tool_choice":"none"}`, false},
+		{audit.OperationResponses, `{"tools":[{"type":"local_shell"}],"previous_response_id":"id"}`, false},
+		{audit.OperationResponses, `{"tools":[{"type":"local_shell"},{"type":"web_search"}]}`, false},
 	} {
 		if q := inspectConversationQuality([]byte(tc.raw), tc.op, thinkingRecoveryModel, 64); q.coding != tc.want {
 			t.Errorf("%s %s: coding=%v", tc.op, tc.raw, q.coding)
@@ -65,7 +69,7 @@ func TestCodingRankingAndReserve(t *testing.T) {
 	records := []account.PoolInspection{{AccountID: 1, Passes: 8, CodingProbeAt: now.Add(-5 * time.Minute)}, {AccountID: 2, Passes: 1}}
 	p.historyRanks = p.ranks.forToolHistory(records)
 	p.coding = codingPlan(cfg, now, records, p.ranks, &p.status)
-	long := inspectQualityRequest([]byte(strings.ReplaceAll(toolFollowupBody(664), "lookup", "StrReplace")), 64)
+	long := inspectQualityRequest([]byte(localToolHistory(664)), 64)
 	if !long.coding || !long.longToolHistory {
 		t.Fatal("missed editor tool or deep history")
 	}

@@ -8,6 +8,8 @@ import (
 	"html"
 	"regexp"
 	"strings"
+
+	"github.com/chenyme/grok2api/backend/internal/pkg/tooljson"
 )
 
 const (
@@ -17,15 +19,10 @@ const (
 
 var (
 	toolNamePattern      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-	toolSyntaxPattern    = regexp.MustCompile(`(?i)<tool_calls|<tool_call|<function_call|<invoke\s|"tool_calls"\s*:`)
-	toolCallsRootPattern = regexp.MustCompile(`(?is)<tool_calls\s*>(.*?)</tool_calls\s*>`)
-	toolCallPattern      = regexp.MustCompile(`(?is)<tool_call\s*>(.*?)</tool_call\s*>`)
-	toolNameTagPattern   = regexp.MustCompile(`(?is)<tool_name\s*>(.*?)</tool_name\s*>`)
-	toolParamsTagPattern = regexp.MustCompile(`(?is)<parameters\s*>(.*?)</parameters\s*>`)
-	functionCallPattern  = regexp.MustCompile(`(?is)<function_call\s*>(.*?)</function_call\s*>`)
-	functionNamePattern  = regexp.MustCompile(`(?is)<name\s*>(.*?)</name\s*>`)
-	functionArgsPattern  = regexp.MustCompile(`(?is)<arguments\s*>(.*?)</arguments\s*>`)
-	invokePattern        = regexp.MustCompile(`(?is)<invoke\s+name=["']?([A-Za-z0-9_-]+)["']?\s*>(.*?)</invoke\s*>`)
+	toolCallsRootPattern = regexp.MustCompile(`(?is)^<tool_calls\s*>(.*?)</tool_calls\s*>$`)
+	toolCallPattern      = regexp.MustCompile(`(?is)^<tool_call\s*>\s*<tool_name\s*>([^<>]+)</tool_name\s*>\s*(?:<parameters\s*>(.*?)</parameters\s*>\s*)?</tool_call\s*>`)
+	functionCallPattern  = regexp.MustCompile(`(?is)^<function_call\s*>\s*<name\s*>([^<>]+)</name\s*>\s*(?:<arguments\s*>(.*?)</arguments\s*>\s*)?</function_call\s*>$`)
+	invokePattern        = regexp.MustCompile(`(?is)^<invoke\s+name=["']?([A-Za-z0-9_-]+)["']?\s*>(.*?)</invoke\s*>$`)
 )
 
 type functionTool struct {
@@ -50,23 +47,14 @@ type parsedToolCall struct {
 	Arguments string
 }
 
-type toolParseResult struct {
-	Calls     []parsedToolCall
-	SawSyntax bool
-	Start     int
-	End       int
-}
-
 type toolStreamResult struct {
 	SafeText string
 	Calls    []parsedToolCall
-	Complete bool
-	Raw      string
 }
 
 type toolStreamSieve struct {
 	available map[string]struct{}
-	buffer    string
+	buffer    strings.Builder
 	capturing bool
 	done      bool
 }
@@ -272,64 +260,39 @@ func toolCallsToXML(raw json.RawMessage) string {
 	return builder.String()
 }
 
-// parseToolCalls 解析模型输出，并仅保留请求中声明过的函数名。
-func parseToolCalls(text string, available map[string]struct{}) toolParseResult {
-	result := toolParseResult{SawSyntax: toolSyntaxPattern.MatchString(text), Start: -1, End: -1}
-	if !result.SawSyntax {
-		return result
-	}
-	if match := toolCallsRootPattern.FindStringSubmatchIndex(text); match != nil {
-		result.Start, result.End = match[0], match[1]
-		root := text[match[2]:match[3]]
-		for _, raw := range toolCallPattern.FindAllStringSubmatch(root, -1) {
-			nameMatch := toolNameTagPattern.FindStringSubmatch(raw[1])
-			if len(nameMatch) == 0 {
-				continue
+// Grok Web uses a standalone tool envelope. Examples embedded in prose are
+// ordinary text. Reject the entire batch if any call cannot be validated.
+func parseToolCalls(text string, available map[string]struct{}) []parsedToolCall {
+	text = strings.TrimSpace(text)
+	var calls []parsedToolCall
+	if root := toolCallsRootPattern.FindStringSubmatch(text); root != nil {
+		for rest := strings.TrimSpace(root[1]); rest != ""; {
+			match := toolCallPattern.FindStringSubmatch(rest)
+			if match == nil || !appendParsedToolCall(&calls, strings.TrimSpace(match[1]), html.UnescapeString(match[2]), available) {
+				return nil
 			}
-			arguments := "{}"
-			if paramsMatch := toolParamsTagPattern.FindStringSubmatch(raw[1]); len(paramsMatch) > 0 {
-				arguments = paramsMatch[1]
-			}
-			appendParsedToolCall(&result.Calls, html.UnescapeString(strings.TrimSpace(nameMatch[1])), arguments, available)
+			rest = strings.TrimSpace(rest[len(match[0]):])
 		}
-		return result
+		return calls
 	}
-	if match := functionCallPattern.FindStringSubmatchIndex(text); match != nil {
-		result.Start, result.End = match[0], match[1]
-		inner := text[match[2]:match[3]]
-		nameMatch := functionNamePattern.FindStringSubmatch(inner)
-		if len(nameMatch) > 0 {
-			arguments := "{}"
-			if argsMatch := functionArgsPattern.FindStringSubmatch(inner); len(argsMatch) > 0 {
-				arguments = argsMatch[1]
-			}
-			appendParsedToolCall(&result.Calls, html.UnescapeString(strings.TrimSpace(nameMatch[1])), arguments, available)
+	for _, pattern := range []*regexp.Regexp{functionCallPattern, invokePattern} {
+		if match := pattern.FindStringSubmatch(text); match != nil {
+			appendParsedToolCall(&calls, strings.TrimSpace(match[1]), html.UnescapeString(match[2]), available)
+			return calls
 		}
-		return result
 	}
-	if match := invokePattern.FindStringSubmatchIndex(text); match != nil {
-		result.Start, result.End = match[0], match[1]
-		appendParsedToolCall(&result.Calls, text[match[2]:match[3]], text[match[4]:match[5]], available)
-		return result
+	if !strings.HasPrefix(text, "{") {
+		return nil
 	}
-	return parseJSONToolCalls(text, available, result)
-}
-
-func parseJSONToolCalls(text string, available map[string]struct{}, result toolParseResult) toolParseResult {
-	start := strings.IndexByte(text, '{')
-	if start < 0 {
-		return result
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal([]byte(text), &envelope) != nil || len(envelope) != 1 {
+		return nil
 	}
-	decoder := json.NewDecoder(strings.NewReader(text[start:]))
-	var envelope struct {
-		ToolCalls []map[string]any `json:"tool_calls"`
+	var items []map[string]any
+	if tooljson.Decode(envelope["tool_calls"], &items) != nil {
+		return nil
 	}
-	if decoder.Decode(&envelope) != nil || len(envelope.ToolCalls) == 0 {
-		return result
-	}
-	result.Start = start
-	result.End = len(text)
-	for _, value := range envelope.ToolCalls {
+	for _, value := range items {
 		name, _ := value["name"].(string)
 		arguments := value["arguments"]
 		if function, ok := value["function"].(map[string]any); ok {
@@ -349,24 +312,23 @@ func parseJSONToolCalls(text string, available map[string]struct{}, result toolP
 			encoded, _ := json.Marshal(arguments)
 			argumentText = string(encoded)
 		}
-		appendParsedToolCall(&result.Calls, strings.TrimSpace(name), argumentText, available)
+		if !appendParsedToolCall(&calls, strings.TrimSpace(name), argumentText, available) {
+			return nil
+		}
 	}
-	return result
+	return calls
 }
 
-func appendParsedToolCall(calls *[]parsedToolCall, name, arguments string, available map[string]struct{}) {
+func appendParsedToolCall(calls *[]parsedToolCall, name, arguments string, available map[string]struct{}) bool {
 	if _, ok := available[name]; !ok {
-		return
+		return false
 	}
-	arguments = normalizeToolArguments(html.UnescapeString(strings.TrimSpace(arguments)))
-	if !json.Valid([]byte(arguments)) {
-		return
-	}
-	var object map[string]any
-	if json.Unmarshal([]byte(arguments), &object) != nil {
-		return
+	arguments = normalizeToolArguments(arguments)
+	if !strings.HasPrefix(arguments, "{") || !json.Valid([]byte(arguments)) {
+		return false
 	}
 	*calls = append(*calls, parsedToolCall{ID: newWebID("call"), Name: name, Arguments: arguments})
+	return true
 }
 
 func normalizeToolArguments(value string) string {
@@ -375,7 +337,7 @@ func normalizeToolArguments(value string) string {
 		return "{}"
 	}
 	var parsed any
-	if json.Unmarshal([]byte(value), &parsed) != nil {
+	if tooljson.Decode([]byte(value), &parsed) != nil {
 		return value
 	}
 	encoded, err := json.Marshal(parsed)
@@ -385,75 +347,38 @@ func normalizeToolArguments(value string) string {
 	return string(encoded)
 }
 
-func removeToolSyntax(text string, parsed toolParseResult) string {
-	if parsed.Start < 0 || parsed.End <= parsed.Start || parsed.End > len(text) {
-		return text
-	}
-	return strings.TrimSpace(text[:parsed.Start] + text[parsed.End:])
-}
-
 func newToolStreamSieve(available map[string]struct{}) *toolStreamSieve {
 	return &toolStreamSieve{available: available}
 }
 
-// Feed 在流中发现工具 XML 后开始缓存，完整解析前不向客户端泄露内部标记。
+// Only a possible leading tool envelope needs buffering. Wait for the end
+// before dispatch so trailing prose has the same effect at any chunk boundary.
 func (s *toolStreamSieve) Feed(chunk string) toolStreamResult {
 	if s.done || chunk == "" {
 		return toolStreamResult{SafeText: chunk}
 	}
-	combined := s.buffer + chunk
-	s.buffer = ""
+	s.buffer.WriteString(chunk)
 	if !s.capturing {
-		lower := strings.ToLower(combined)
-		index := strings.Index(lower, "<tool_calls")
-		if index < 0 {
-			safe, pending := splitToolPrefix(combined)
-			s.buffer = pending
-			return toolStreamResult{SafeText: safe}
+		const prefix = "<tool_calls"
+		text := strings.TrimSpace(s.buffer.String())
+		n := min(len(text), len(prefix))
+		if !strings.EqualFold(text[:n], prefix[:n]) || len(text) > n && !strings.ContainsAny(text[n:n+1], " \t\r\n>") {
+			s.done = true
+			raw := s.buffer.String()
+			s.buffer.Reset()
+			return toolStreamResult{SafeText: raw}
 		}
-		s.capturing = true
-		s.buffer = combined[index:]
-		combined = combined[:index]
+		s.capturing = len(text) > n
 	}
-	lower := strings.ToLower(s.buffer)
-	endIndex := strings.Index(lower, "</tool_calls>")
-	if endIndex < 0 {
-		return toolStreamResult{SafeText: combined}
-	}
-	endIndex += len("</tool_calls>")
-	raw := s.buffer[:endIndex]
-	remainder := s.buffer[endIndex:]
-	parsed := parseToolCalls(raw, s.available)
-	s.buffer = ""
-	s.capturing = false
-	s.done = len(parsed.Calls) > 0
-	if len(parsed.Calls) == 0 {
-		raw += remainder
-	}
-	return toolStreamResult{SafeText: combined, Calls: parsed.Calls, Complete: true, Raw: raw}
+	return toolStreamResult{}
 }
 
 func (s *toolStreamSieve) Flush() toolStreamResult {
-	if s.done || s.buffer == "" {
-		return toolStreamResult{}
+	raw := s.buffer.String()
+	s.buffer.Reset()
+	s.done = true
+	if calls := parseToolCalls(raw, s.available); len(calls) > 0 {
+		return toolStreamResult{Calls: calls}
 	}
-	raw := s.buffer
-	s.buffer = ""
-	parsed := parseToolCalls(raw, s.available)
-	if len(parsed.Calls) > 0 {
-		s.done = true
-		return toolStreamResult{Calls: parsed.Calls, Complete: true, Raw: raw}
-	}
-	return toolStreamResult{SafeText: raw, Complete: parsed.SawSyntax, Raw: raw}
-}
-
-func splitToolPrefix(value string) (string, string) {
-	prefix := "<tool_calls"
-	lower := strings.ToLower(value)
-	for size := min(len(prefix)-1, len(lower)); size > 0; size-- {
-		if strings.HasSuffix(lower, prefix[:size]) {
-			return value[:len(value)-size], value[len(value)-size:]
-		}
-	}
-	return value, ""
+	return toolStreamResult{SafeText: raw}
 }

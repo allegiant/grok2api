@@ -175,7 +175,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	owner := provider.ReasoningOwner(request.Credential, "console")
 	filtered := request.FilterReasoningHistory(body, owner, a.logger())
 	// Record filtered resumes for diagnostics before applying summary defaults.
-	filteredResume := request.GuardSummaryOnly && request.BareToolResume && !request.SingleAttempt && !bytes.Equal(filtered, body)
+	filteredResume := request.GuardSummaryOnly && !request.SingleAttempt && request.NormalizedMetadata != nil && request.NormalizedMetadata.FilteredToolReasoning > 0
 	body = request.ApplyDefaultReasoningSummary(filtered)
 	cfg := a.config()
 	requestCtx, totalCancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds)*time.Second)

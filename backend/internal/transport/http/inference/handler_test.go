@@ -394,14 +394,14 @@ func TestGuardHeartbeatThenRejection(t *testing.T) {
 	}
 }
 
-func TestGatewayErrorBlockedVerification(t *testing.T) {
+func TestGatewayErrorDeliveryGuard(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, write := range []func(*gin.Context, error){writeGatewayError, writeGatewayAnthropicError} {
-		for _, code := range []string{"unverified_test_pass", "contradicted_test_pass", "unverified_write", "zero_reasoning", "response_guard_limit"} {
+		for _, code := range []string{"zero_reasoning", "response_guard_limit"} {
 			rec := httptest.NewRecorder()
 			ctx, _ := gin.CreateTestContext(rec)
-			write(ctx, &gateway.UpstreamFailure{HTTPStatus: http.StatusUnprocessableEntity, Code: code, PublicMessage: "验证报告已拦截", AccountName: "private-account"})
-			if rec.Code != 422 || !strings.Contains(rec.Body.String(), `"code":"`+code+`"`) || !strings.Contains(rec.Body.String(), "验证报告已拦截") ||
+			write(ctx, &gateway.UpstreamFailure{HTTPStatus: http.StatusUnprocessableEntity, Code: code, PublicMessage: "响应已拦截", AccountName: "private-account"})
+			if rec.Code != 422 || !strings.Contains(rec.Body.String(), `"code":"`+code+`"`) || !strings.Contains(rec.Body.String(), "响应已拦截") ||
 				strings.Contains(rec.Body.String(), "private-account") || rec.Header().Get("Retry-After") != "" {
 				t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
 			}

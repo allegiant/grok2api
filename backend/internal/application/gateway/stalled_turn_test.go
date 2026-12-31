@@ -15,7 +15,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/repository"
 )
 
-func TestConsoleContinueAfterInterruptedToolTurn(t *testing.T) {
+func TestConsoleNewMessageAfterInterruptedToolTurn(t *testing.T) {
 	for _, code := range []string{"upstream_stream_idle_timeout", neterror.ReasoningStallCode} {
 		t.Run(code, func(t *testing.T) {
 			ctx := t.Context()
@@ -53,91 +53,23 @@ func TestConsoleContinueAfterInterruptedToolTurn(t *testing.T) {
 				suffix = `,{"role":"assistant","content":"页面已打开"}` + suffix
 			}
 			run(strings.TrimSuffix(body, "]}")+suffix, "")
-			if calls := f.adapter.Attempts(); len(calls) != 2 || calls[0] != ids[0] || calls[1] != ids[1] {
-				t.Fatalf("wanted one request per client turn on verified alternatives: %v", calls)
+			if calls := f.adapter.Attempts(); len(calls) != 2 || calls[0] != ids[0] || calls[1] != ids[0] {
+				t.Fatalf("new message should retain its binding: %v", calls)
 			}
 		})
 	}
 }
 
-func TestBareToolResumeScope(t *testing.T) {
-	const again = `{"role":"user","content":[{"type":"input_text","text":"继续"}]}`
-	const partial = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"页面已打开"}]}`
-	const follow = `{"role":"user","content":" Continue "}`
+func TestStallIdentityUsesWholeInput(t *testing.T) {
 	body := toolHandoffBody(3)
-	add := func(tail string) string { return strings.TrimSuffix(body, "]}") + "," + tail + "]}" }
-	for _, tc := range []struct {
-		name, body string
-		want       bool
-	}{
-		{"direct", add(again), true},
-		{"partial", add(partial + "," + again), true},
-		{"second continue", add(partial + "," + again + "," + follow), true},
-		{"first tool pass", body, false},
-		{"new question", toolFollowupBody(3), false},
-		{"different task", add(`{"role":"user","content":"继续做别的"},` + again), false},
-		{"attachment", add(`{"role":"user","content":[{"type":"input_text","text":"继续"},{"type":"input_image"}]}`), false},
-		{"final", add(`{"role":"assistant","phase":"final_answer","content":"done"},` + again), false},
-		{"stored", strings.Replace(add(again), `"store":false`, `"store":true`, 1), false},
-		{"previous response", strings.Replace(add(again), `"store":false`, `"previous_response_id":"old"`, 1), false},
-		{"missing call", strings.Replace(add(again), `"call_id":"id1"`, `"call_id":"unknown"`, 1), false},
-		{"disabled tools", strings.Replace(add(again), `"tool_choice":"auto"`, `"tool_choice":"none"`, 1), false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := inspectQualityRequest([]byte(tc.body), 64).bareToolResume; got != tc.want {
-				t.Fatalf("resume=%v want %v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestBareToolResumeAfterClientResults(t *testing.T) {
-	const again = `{"role":"user","content":"继续"}`
-	const resumed = `{"role":"assistant","content":"页面已打开"},` + again + "," + again + "," + again
-	const calls = `{"type":"reasoning","encrypted_content":"current"},` +
-		`{"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"},` +
-		`{"type":"function_call","name":"lookup","call_id":"b","arguments":"{}"},` +
-		`{"type":"function_call_output","call_id":"a","output":"ok"},` +
-		`{"type":"function_call_output","call_id":"b","output":"ready"}`
-	const next = `{"type":"function_call","name":"lookup","call_id":"c","arguments":"{}"},` +
-		`{"type":"function_call_output","call_id":"c","output":"ok"}`
-	base := strings.TrimSuffix(toolHandoffBody(3), "]}") + ","
-	for _, tc := range []struct {
-		name, tail string
-		want       bool
-	}{
-		{"parallel results after resume", resumed + "," + calls, true},
-		{"further tool round", resumed + "," + calls + "," + next, true},
-		{"ordinary tool turn", calls, false},
-		{"user changed task", resumed + `,{"role":"user","content":"另外画一个"},` + calls, false},
-		{"new message between calls", resumed + "," + calls + `,{"role":"assistant","content":"updated"},` + next, false},
-		{"unpaired result", resumed + "," + strings.Replace(calls, `"call_id":"b"`, `"call_id":"unknown"`, 1), false},
-		{"undeclared tool", resumed + "," + strings.Replace(calls, `"lookup"`, `"other"`, 1), false},
-		{"extra input", resumed + `,{"role":"user","content":[{"type":"input_image"}]},` + calls, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			q := inspectQualityRequest([]byte(base+tc.tail+"]}"), 64)
-			if !q.afterToolResult || q.bareToolResume != tc.want {
-				t.Fatalf("after result=%t, resume=%t want %t", q.afterToolResult, q.bareToolResume, tc.want)
-			}
-		})
-	}
-}
-
-func TestStallResumeRequiresUnchangedHistory(t *testing.T) {
-	body := toolHandoffBody(3)
-	digest, ok := stallInput([]byte(body))
+	before, ok := stallInput([]byte(body))
 	if !ok {
-		t.Fatal("expected a self-contained request")
+		t.Fatal("missing digest")
 	}
-	for _, tail := range []string{
-		`{"role":"user","content":"继续做别的"}`,
-		`{"role":"user","content":[{"type":"input_text","text":"继续"},{"type":"input_image"}]}`,
-		`{"type":"function_call_output","output":"new"},{"role":"user","content":"继续"}`,
-		`{"role":"assistant","content":[{"type":"tool_call"}]},{"role":"user","content":"继续"}`,
-	} {
-		if resumesStalledToolTurn([]byte(strings.TrimSuffix(body, "]}")+","+tail+"]}"), digest) {
-			t.Fatalf("incorrect retry match for %s", tail)
+	for _, text := range []string{"继续", "continue", "continuer", "不需要了"} {
+		next := strings.TrimSuffix(body, "]}") + fmt.Sprintf(`,{"role":"user","content":%q}]}`, text)
+		if after, ok := stallInput([]byte(next)); !ok || before == after {
+			t.Fatalf("new message treated as a retry: %q", text)
 		}
 	}
 }

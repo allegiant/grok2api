@@ -215,7 +215,7 @@ func (c *streamConverter) doneMessages(status string) error {
 		}
 	}
 	if c.options.AnthropicWebSearchRequired && len(c.webSearch) == 0 {
-		c.webSearch = []webSearchCall{unavailableWebSearchCall(c.options.AnthropicWebSearchQuery)}
+		c.webSearch = []webSearchCall{unavailableWebSearchCall(c.id)}
 	}
 	if c.deferSearchText {
 		// Hosted search was observed before text, so preserve Anthropic's block order:

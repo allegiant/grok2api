@@ -46,7 +46,7 @@ func TestExtractPromptCacheSeedSupportsClaudeCodeForms(t *testing.T) {
 	}
 }
 
-func TestExtractPromptCacheSeedIsolatesClaudeCodeTitleRequest(t *testing.T) {
+func TestExtractPromptCacheSeedHonorsExplicitSessionRegardlessOfPrompt(t *testing.T) {
 	headers := http.Header{"X-Claude-Code-Session-Id": {"claude-session"}}
 	body := []byte(`{
 		"system":[
@@ -55,8 +55,8 @@ func TestExtractPromptCacheSeedIsolatesClaudeCodeTitleRequest(t *testing.T) {
 		],
 		"messages":[{"role":"user","content":"<session>hello</session>"}]
 	}`)
-	if seed := extractPromptCacheSeed(headers, body); seed != "" {
-		t.Fatalf("title request seed = %q, want empty explicit seed", seed)
+	if seed := extractPromptCacheSeed(headers, body); seed != "claude:claude-session:agent:main" {
+		t.Fatalf("prompt changed explicit session seed to %q", seed)
 	}
 }
 

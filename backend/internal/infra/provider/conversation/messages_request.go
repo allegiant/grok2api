@@ -97,10 +97,6 @@ func convertMessagesRequestWithReasoningReplay(body []byte, model string, cache 
 		target["text"] = map[string]any{"format": map[string]any{"type": "json_schema", "name": "anthropic_output", "schema": request.OutputConfig.Format.Schema}}
 	}
 	webSearchRequired := webSearchEnabled && anthropicWebSearchRequired(request.Tools, request.ToolChoice)
-	webSearchQuery := ""
-	if webSearchEnabled {
-		webSearchQuery = anthropicWebSearchQuery(request.Messages)
-	}
 	if thinkingEnabled {
 		effort := anthropicThinkingEffort(request.Thinking.BudgetTokens)
 		if request.Thinking.Effort != "" {
@@ -151,7 +147,6 @@ func convertMessagesRequestWithReasoningReplay(body []byte, model string, cache 
 		ReasoningEffortSet:         reasoningEffortSet,
 		AnthropicWebSearch:         webSearchEnabled,
 		AnthropicWebSearchRequired: webSearchRequired,
-		AnthropicWebSearchQuery:    webSearchQuery,
 		StopSequences:              append([]string(nil), request.StopSequences...),
 	}.WithReasoningReplay(replayCache, replayScope), err
 }
@@ -461,10 +456,7 @@ func anthropicSystemText(raw json.RawMessage) (string, error) {
 	}
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
-		if isAnthropicBillingHeaderText(text) {
-			return "", nil
-		}
-		return text, nil
+		return withoutAnthropicBillingHeader(text), nil
 	}
 	var blocks []struct {
 		Type string `json:"type"`
@@ -478,18 +470,32 @@ func anthropicSystemText(raw json.RawMessage) (string, error) {
 		if block.Type != "text" {
 			return "", fmt.Errorf("system 不支持 type=%q", block.Type)
 		}
-		// Claude Code identity blocks may carry a per-request cch fingerprint and are not model instructions.
-		// Keeping them during Build conversion changes the cache prefix each turn and reduces cache hits.
-		if isAnthropicBillingHeaderText(block.Text) {
-			continue
+		if part := withoutAnthropicBillingHeader(block.Text); part != "" {
+			parts = append(parts, part)
 		}
-		parts = append(parts, block.Text)
 	}
 	return strings.Join(parts, "\n\n"), nil
 }
 
-func isAnthropicBillingHeaderText(text string) bool {
-	return strings.HasPrefix(strings.TrimLeft(text, " \t\r\n"), anthropicBillingHeaderPrefix)
+// Claude Code can prepend volatile billing metadata to the first instruction.
+// Strip only a complete metadata line, preserving prose and subsequent instructions.
+func withoutAnthropicBillingHeader(text string) string {
+	raw, ok := strings.CutPrefix(strings.TrimLeft(text, " \t\r\n"), anthropicBillingHeaderPrefix)
+	if !ok {
+		return text
+	}
+	line, rest, _ := strings.Cut(raw, "\n")
+	fields, ok := strings.CutSuffix(strings.TrimSpace(line), ";")
+	if !ok || !strings.HasPrefix(fields, "cc_version=") {
+		return text
+	}
+	for _, field := range strings.Split(fields, ";") {
+		key, value, found := strings.Cut(strings.TrimSpace(field), "=")
+		if !found || key == "" || value == "" || strings.ContainsAny(key+value, " \t\r\n") {
+			return text
+		}
+	}
+	return rest
 }
 
 func anthropicImageURL(raw json.RawMessage) (string, error) {
@@ -701,45 +707,6 @@ func anthropicWebSearchRequired(tools []map[string]json.RawMessage, choice *anth
 	default:
 		return false
 	}
-}
-
-func anthropicWebSearchQuery(messages []anthropicMessage) string {
-	const prefix = "perform a web search for the query:"
-	for index := len(messages) - 1; index >= 0; index-- {
-		if !strings.EqualFold(strings.TrimSpace(messages[index].Role), "user") {
-			continue
-		}
-		text := anthropicMessageText(messages[index].Content)
-		if text == "" {
-			continue
-		}
-		if offset := strings.Index(strings.ToLower(text), prefix); offset >= 0 {
-			text = strings.TrimSpace(text[offset+len(prefix):])
-		}
-		return truncateRunes(strings.TrimSpace(text), 4096)
-	}
-	return ""
-}
-
-func anthropicMessageText(raw json.RawMessage) string {
-	var text string
-	if json.Unmarshal(raw, &text) == nil {
-		return strings.TrimSpace(text)
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(raw, &blocks) != nil {
-		return ""
-	}
-	parts := make([]string, 0, len(blocks))
-	for _, block := range blocks {
-		if block.Type == "text" && strings.TrimSpace(block.Text) != "" {
-			parts = append(parts, strings.TrimSpace(block.Text))
-		}
-	}
-	return strings.Join(parts, "\n")
 }
 
 func truncateRunes(value string, limit int) string {

@@ -589,6 +589,10 @@ func TestForwardResponseReplaysReasoningAcrossSameTeamMessagesTurns(t *testing.T
 				t.Fatalf("WebSearch replay isolation = key %q input %#v", payload.PromptCacheKey, payload.Input)
 			}
 		case 3:
+			if payload.PromptCacheKey != "messages-cache-key" || len(payload.Input) != 1 || payload.Input[0]["role"] != "user" {
+				t.Fatalf("unrelated single user turn inherited history: %#v", payload.Input)
+			}
+		case 4:
 			if len(payload.Input) != 4 || payload.Input[0]["role"] != "user" || payload.Input[1]["type"] != "reasoning" || payload.Input[1]["encrypted_content"] != replayEncrypted || payload.Input[2]["role"] != "assistant" || payload.Input[3]["role"] != "user" {
 				t.Fatalf("ordinary replay after WebSearch = %#v", payload.Input)
 			}
@@ -646,6 +650,20 @@ func TestForwardResponseReplaysReasoningAcrossSameTeamMessagesTurns(t *testing.T
 		t.Fatal(err)
 	}
 
+	// A concurrent task may reuse the same session without sharing history.
+	aux, err := adapter.ForwardResponse(context.Background(), provider.ResponseResourceRequest{
+		Credential: credential, Method: http.MethodPost, Path: "/responses", Model: "grok-4.5",
+		NormalizeBody: true, Operation: conversation.OperationMessages, PromptCacheKey: "messages-cache-key", ReasoningReplayKey: "messages-replay-key",
+		Body: []byte(`{"model":"public","max_tokens":128,"messages":[{"role":"user","content":"independent task"}]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aux.Body.Close()
+	if _, err := io.ReadAll(aux.Body); err != nil {
+		t.Fatal(err)
+	}
+
 	otherCredential := credential
 	otherCredential.ID = 8
 	second, err := adapter.ForwardResponse(context.Background(), provider.ResponseResourceRequest{
@@ -660,7 +678,7 @@ func TestForwardResponseReplaysReasoningAcrossSameTeamMessagesTurns(t *testing.T
 	if _, err := io.ReadAll(second.Body); err != nil {
 		t.Fatal(err)
 	}
-	if requestCount != 3 {
+	if requestCount != 4 {
 		t.Fatalf("request count = %d", requestCount)
 	}
 }

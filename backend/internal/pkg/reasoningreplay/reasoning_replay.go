@@ -82,6 +82,16 @@ func (r *ReasoningReplay) Apply(ctx context.Context, model, sessionKey string, b
 // is intentionally limited to counts and fixed reason labels so callers can
 // log the outbound request shape without exposing replay contents.
 func (r *ReasoningReplay) ApplyWithDiagnostics(ctx context.Context, model, sessionKey string, body []byte) ([]byte, ApplyDiagnostics) {
+	return r.apply(ctx, model, sessionKey, body, false)
+}
+
+// ApplyAnchoredWithDiagnostics requires matching assistant or tool history.
+// Clients that send complete histories may reuse a session for unrelated turns.
+func (r *ReasoningReplay) ApplyAnchoredWithDiagnostics(ctx context.Context, model, sessionKey string, body []byte) ([]byte, ApplyDiagnostics) {
+	return r.apply(ctx, model, sessionKey, body, true)
+}
+
+func (r *ReasoningReplay) apply(ctx context.Context, model, sessionKey string, body []byte, requireAnchor bool) ([]byte, ApplyDiagnostics) {
 	diagnostics := ApplyDiagnostics{}
 	if r == nil || r.store == nil || strings.TrimSpace(sessionKey) == "" || strings.TrimSpace(model) == "" || len(body) == 0 {
 		diagnostics.Reason = "unavailable"
@@ -111,7 +121,7 @@ func (r *ReasoningReplay) ApplyWithDiagnostics(ctx context.Context, model, sessi
 	}
 	diagnostics.CachedItems = len(items)
 	diagnostics.CachedGroups = len(splitReplayTurnGroups(items))
-	updated, injected, reason := applyReplayItemsToBody(body, items)
+	updated, injected, reason := applyReplayItemsToBody(body, items, requireAnchor)
 	diagnostics.InjectedItems = injected
 	if injected == 0 {
 		diagnostics.Reason = reason

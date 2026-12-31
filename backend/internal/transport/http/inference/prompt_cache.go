@@ -14,12 +14,7 @@ const (
 // extractPromptCacheSeed extracts the client session identifier; the gateway isolates and hashes the key sent upstream.
 // It supports Claude Code, Codex, and OpenAI-compatible session_id, conversation_id, and prompt_cache_key signals.
 func extractPromptCacheSeed(headers http.Header, body []byte) string {
-	// Claude Code sends auxiliary requests such as title generation concurrently and reuses the main session ID.
-	// If an auxiliary request uses the explicit session seed, it shares reasoning replay with the main conversation.
-	// Falling back to soft identity preserves account affinity without allowing encrypted reasoning to leak across requests.
-	if isClaudeCodeTitleRequest(headers, body) {
-		return ""
-	}
+	// Session and agent IDs are supplied by the client. Prompt text cannot override them.
 	if headers != nil {
 		// Prefer standard session signals from Claude Code, Codex, and OpenAI-compatible clients.
 		if seed := normalizePromptCacheSeed(headers.Get("X-Claude-Code-Session-Id")); seed != "" {
@@ -170,43 +165,6 @@ func allowBuildClientToolCacheRoute(headers http.Header) bool {
 		return true
 	}
 	return strings.Contains(strings.ToLower(headers.Get("User-Agent")), "codex")
-}
-
-func isClaudeCodeTitleRequest(headers http.Header, body []byte) bool {
-	if headers == nil || normalizePromptCacheSeed(headers.Get("X-Claude-Code-Session-Id")) == "" || len(body) == 0 {
-		return false
-	}
-	var payload struct {
-		System json.RawMessage `json:"system"`
-	}
-	if json.Unmarshal(body, &payload) != nil || len(payload.System) == 0 {
-		return false
-	}
-	var texts []string
-	var text string
-	if json.Unmarshal(payload.System, &text) == nil {
-		texts = append(texts, text)
-	} else {
-		var blocks []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		}
-		if json.Unmarshal(payload.System, &blocks) != nil {
-			return false
-		}
-		for _, block := range blocks {
-			if block.Type == "text" {
-				texts = append(texts, block.Text)
-			}
-		}
-	}
-	for _, value := range texts {
-		value = strings.ToLower(strings.TrimSpace(value))
-		if strings.Contains(value, "generate a concise") && strings.Contains(value, "title") && strings.Contains(value, "coding session") {
-			return true
-		}
-	}
-	return false
 }
 
 func promptCacheSeedFromUserID(userID string) string {

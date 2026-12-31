@@ -533,8 +533,8 @@ func TestForwardMessagesWebSearchEndToEnd(t *testing.T) {
 				if response.StatusCode != http.StatusOK || useAt < 0 || resultAt < 0 || textAt < 0 || !(useAt < resultAt && resultAt < textAt) {
 					t.Fatalf("stream status=%d body=%s", response.StatusCode, text)
 				}
-				if !strings.Contains(text, "rust tutorials") || !strings.Contains(text, `"web_search_requests":1`) || !strings.Contains(text, "The Rust Book") {
-					t.Fatalf("stream missing query, usage, or hit: %s", text)
+				if strings.Contains(text, "rust tutorials") || !strings.Contains(text, `"web_search_requests":1`) || !strings.Contains(text, "The Rust Book") {
+					t.Fatalf("unexpected search query, usage, or hit: %s", text)
 				}
 				return
 			}
@@ -548,7 +548,7 @@ func TestForwardMessagesWebSearchEndToEnd(t *testing.T) {
 				t.Fatalf("non-stream status=%d payload=%#v", response.StatusCode, payload)
 			}
 			use := content[0].(map[string]any)
-			if use["input"].(map[string]any)["query"] != "rust tutorials" || content[1].(map[string]any)["tool_use_id"] != use["id"] {
+			if use["input"].(map[string]any)["query"] != "" || content[1].(map[string]any)["tool_use_id"] != use["id"] {
 				t.Fatalf("web search linkage = %#v", content)
 			}
 			hits := content[1].(map[string]any)["content"].([]any)

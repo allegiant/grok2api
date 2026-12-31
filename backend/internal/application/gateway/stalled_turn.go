@@ -29,98 +29,9 @@ func stallInput(body []byte) ([sha256.Size]byte, bool) {
 	if json.Unmarshal(body, &req) != nil || req.Previous != "" || len(req.Conversation) != 0 || len(req.Input) == 0 {
 		return [sha256.Size]byte{}, false
 	}
-	// Encode exactly like the prefix check, including HTML in tool output.
+	// Compare whole inputs, ignoring insignificant JSON whitespace.
 	input, err := json.Marshal(req.Input)
 	return sha256.Sum256(input), err == nil
-}
-
-// Clients may append the interrupted text and a bare "continue". Require
-// the exact original history and never skip a new tool result or attachment.
-func resumesStalledToolTurn(body []byte, digest [sha256.Size]byte) bool {
-	var req struct {
-		Input []json.RawMessage `json:"input"`
-	}
-	if json.Unmarshal(body, &req) != nil || len(req.Input) < 2 {
-		return false
-	}
-	last := len(req.Input) - 1
-	if !bareContinue(stallMessageText(req.Input[last], "user")) {
-		return false
-	}
-	matches := func(n int) bool {
-		prefix, err := json.Marshal(req.Input[:n])
-		return err == nil && sha256.Sum256(prefix) == digest
-	}
-	return matches(last) || last > 1 && stallMessageText(req.Input[last-1], "assistant") != "" && matches(last-1)
-}
-
-func bareContinue(text string) bool {
-	return text == "继续" || strings.EqualFold(text, "continue")
-}
-
-// Follow a bare "continue" across its tool-only exchanges. Never cross an
-// intervening message. The caller verifies all call IDs and results are paired.
-func bareToolResume(items []any) bool {
-	last := len(items) - 1
-	if last >= 0 {
-		tail, _ := items[last].(map[string]any)
-		if tail["type"] == "function_call_output" {
-			for last >= 0 {
-				item, _ := items[last].(map[string]any)
-				if item["type"] != "function_call_output" && item["type"] != "function_call" && item["type"] != "reasoning" {
-					break
-				}
-				last--
-			}
-		}
-	}
-	i := last
-	for ; i >= 0; i-- {
-		item, _ := items[i].(map[string]any)
-		if !bareContinue(plainStallMessage(item, "user")) {
-			break
-		}
-	}
-	if i == last || i < 0 {
-		return false
-	}
-	item, _ := items[i].(map[string]any)
-	if item["role"] == "assistant" && i > 0 {
-		text := plainStallMessage(item, "assistant")
-		if item["phase"] == "final_answer" || text == "" || len(text) > 1024 {
-			return false
-		}
-		item, _ = items[i-1].(map[string]any)
-	}
-	return item["type"] == "function_call_output"
-}
-
-func stallMessageText(item json.RawMessage, role string) string {
-	var msg map[string]any
-	if len(item) > 4096 || json.Unmarshal(item, &msg) != nil {
-		return ""
-	}
-	return plainStallMessage(msg, role)
-}
-
-func plainStallMessage(msg map[string]any, role string) string {
-	if msg["role"] != role || msg["type"] != nil && msg["type"] != "message" ||
-		msg["tool_calls"] != nil || msg["function_call"] != nil || msg["refusal"] != nil {
-		return ""
-	}
-	if text, ok := msg["content"].(string); ok {
-		return strings.TrimSpace(text)
-	}
-	parts, _ := msg["content"].([]any)
-	if len(parts) != 1 {
-		return ""
-	}
-	p, _ := parts[0].(map[string]any)
-	if p["type"] == "text" || role == "user" && p["type"] == "input_text" || role == "assistant" && p["type"] == "output_text" {
-		text, _ := p["text"].(string)
-		return strings.TrimSpace(text)
-	}
-	return ""
 }
 
 func (m *continuationMonitor) rememberStall(session *selectionSession, body []byte, id uint64) {
@@ -158,7 +69,7 @@ func (t *qualityTail) interruptedTextOnly() bool {
 }
 
 // Only react to a client retry while the stalled account is still bound.
-func (s *Service) matchingStall(ctx context.Context, session *selectionSession, body []byte, toolResume bool) (stalledTurn, uint64) {
+func (s *Service) matchingStall(ctx context.Context, session *selectionSession, body []byte) (stalledTurn, uint64) {
 	m := s.continuationCheck
 	if m == nil || !m.cooldown || m.stalls == nil || session.stickyKey == "" || s.selector.sticky == nil || len(session.normalCandidates) == 0 {
 		return stalledTurn{}, 0
@@ -169,7 +80,7 @@ func (s *Service) matchingStall(ctx context.Context, session *selectionSession, 
 		return stalledTurn{}, 0
 	}
 	digest, ok := stallInput(body)
-	if !ok || digest != turn.input && !(toolResume && session.provider == account.ProviderConsole && resumesStalledToolTurn(body, turn.input)) {
+	if !ok || digest != turn.input {
 		return stalledTurn{}, 0
 	}
 	bound, ok, err := s.selector.sticky.Get(ctx, session.stickyKey, now)

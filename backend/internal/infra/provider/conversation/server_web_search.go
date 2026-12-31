@@ -32,10 +32,10 @@ const (
 	MaxWebSearchDomains = 5
 )
 
-func unavailableWebSearchCall(query string) webSearchCall {
-	fallback := map[string]string{"type": "web_search", "query": query, "error": "unavailable"}
+func unavailableWebSearchCall(responseID string) webSearchCall {
+	fallback := map[string]string{"type": "web_search", "response_id": responseID, "error": "unavailable"}
 	return webSearchCall{
-		ID: anthropicServerToolUseID("", fallback), Query: query,
+		ID:     anthropicServerToolUseID("", fallback),
 		Failed: true, Code: "unavailable",
 	}
 }

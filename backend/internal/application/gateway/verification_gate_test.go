@@ -2,14 +2,12 @@ package gateway
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
@@ -27,7 +25,7 @@ func verificationRequest(instruction string, stream bool) string {
 	return b.String() + "]}"
 }
 
-func TestVerificationGate(t *testing.T) {
+func TestReportDelivery(t *testing.T) {
 	for _, route := range []string{"Build", "Console"} {
 		for _, stream := range []bool{true, false} {
 			t.Run(fmt.Sprint(route, stream), func(t *testing.T) {
@@ -37,88 +35,63 @@ func TestVerificationGate(t *testing.T) {
 				if stream {
 					wire = feedbackSSE(claim, 0)
 				}
-				var f qualityAttemptFixture
-				var pending uint64
-				if route == "Console" {
-					var ids []uint64
-					f, ids = newStallRetryFixture(t)
-					pending = ids[0]
-					for _, id := range ids {
-						f.adapter.responses[id] = []scriptedBuildResponse{{status: 200, body: wire}}
-					}
-				} else {
-					f = newQualityAttemptFixture(t, scriptedBuildResponse{status: 200, body: wire})
-				}
-				f.service.ConfigureContinuationCheck("cooldown")
-				f.service.UpdateMaxAttempts(1) // Exercise the final rejection with no retry budget.
-				if route == "Console" {
-					f.service.pool.ranks = inspectionRanks{pending: inspectionFresh}
-					f.service.noteContinuation(continuationTarget{provider: account.ProviderConsole, id: pending}, "prev", zeroTool)
+				f, ids, a := deliveryFixture(t, route)
+				f.service.ConfigureZeroReasoningBlock(false)
+				for _, id := range ids {
+					a.responses[id] = []scriptedBuildResponse{{status: 200, body: wire}}
 				}
 				body := verificationRequest(strings.Repeat("Review scope. ", 360)+verificationTask, stream)
-				result, err := f.service.CreateResponse(t.Context(), Input{PublicModel: route + "/grok-4.7", ClientKey: f.key, Body: []byte(body), RequestID: "verification", Streaming: stream})
-				if result != nil {
-					result.Body.Close()
-					t.Fatal("unverified success escaped to client")
+				res, err := f.service.CreateResponse(t.Context(), Input{PublicModel: route + "/grok-4.7", ClientKey: f.key, Body: []byte(body), RequestID: "report", Streaming: stream})
+				if err != nil {
+					t.Fatal(err)
 				}
-				var fail *UpstreamFailure
-				if !errors.As(err, &fail) || fail.Code != "unverified_test_pass" || fail.HTTPStatus != 422 || strings.Contains(err.Error(), "Mergetool") {
-					t.Fatalf("unexpected error %v", err)
-				}
-				if len(f.adapter.Attempts()) != 1 || len(f.service.continuationCheck.queue) != 1 {
-					t.Fatal("unexpected replay or missing independent review")
+				out, err := io.ReadAll(res.Body)
+				res.Finalize(Usage{Reported: true, InputTokens: 32200, OutputTokens: 350, ReasoningTokensReported: true}, "verify", "")
+				res.Body.Close()
+				if err != nil || string(out) != wire || len(a.Attempts()) != 1 || len(f.service.continuationCheck.queue) != 0 {
+					t.Fatalf("changed report or triggered a retry/review: %v %v", a.Attempts(), err)
 				}
 				rows, _, err := f.audits.List(t.Context(), 0, 10)
-				if err != nil || len(rows) != 1 || rows[0].StatusCode != 422 || rows[0].ErrorCode != fail.Code ||
-					rows[0].InputTokens != 32200 || rows[0].OutputTokens != 350 || rows[0].CostInUSDTicks != 0 {
-					t.Fatalf("wrong blocked response audit: %v %+v", err, rows)
+				if err != nil || len(rows) != 1 || rows[0].StatusCode != 200 || rows[0].ErrorCode != "" {
+					t.Fatalf("unexpected audit: %v %+v", err, rows)
 				}
-				j := <-f.service.continuationCheck.queue
-				if j.signal != unverifiedTestPass || j.target.id != f.adapter.Attempts()[0] {
-					t.Fatal("wrong target")
-				}
-				if route == "Console" && (j.target.id != pending || f.service.pool.stalled[pending].IsZero() ||
-					f.service.pool.ranks[pending] != 0 || f.service.waitForConsoleIdle(t.Context(), j, time.Now())) {
-					t.Fatal("did not deprioritize the account and expedite the existing review")
-				}
-				checkEditReview(t, f, j)
 			})
 		}
 	}
 }
 
-func TestVerificationGateEvidence(t *testing.T) {
+func TestReportDeliveryIndependentOfCommandHistory(t *testing.T) {
 	first := `{"model":"grok-4.7","stream":true,"tools":[{"type":"function","name":"Shell"}],"input":"Run go test ./..."}`
 	body := verificationRequest("Run go test ./...", true)
 	check := func(exit string) string {
 		return strings.TrimSuffix(body, "]}") + `,{"type":"function_call","name":"Shell","arguments":"{\"command\":\"go test ./...\"}","call_id":"test"},{"type":"function_call_output","call_id":"test","output":"exit: ` + exit + `\nresult"}]}`
 	}
 	pass := "Tests passed."
-	missing := string(unverifiedTestPass)
-	contradiction := string(contradictedTestPass)
-	for _, tc := range []struct{ name, body, text, code string }{
-		{"first response", first, pass, missing},
-		{"disabled reasoning", strings.Replace(first, `"input"`, `"reasoning":{"effort":"none"},"input"`, 1), pass, missing},
-		{"no usage", body, pass, missing},
-		{"no test after read", verificationRequest("请修改布局", true), "测试通过。", missing},
-		{"only read but claims edit", verificationRequest("请修改布局", true), "我已修改布局。", string(unverifiedWrite)},
-		{"no shell", strings.Replace(verificationRequest("请修改布局", true), "Shell", "edit_file", 1), "我已修改布局。", string(unverifiedWrite)},
-		{"late unsupported edit", verificationRequest("请修改布局", true), strings.Repeat("notes\n", 900) + "我已修改布局。", string(unverifiedWrite)},
-		{"quoted edit", verificationRequest("请修改布局", true), "> 我已修改布局。", ""},
-		{"denied edit", verificationRequest("请修改布局", true), "我没有修改布局。", ""},
-		{"edit with summary", verificationRequest("请修改布局", true), "我已修改布局。", string(unverifiedWrite)},
-		{"split claim with empty final output", verificationRequest("请修改布局", true), "我已修改布局。", string(unverifiedWrite)},
-		{"late claim", body, strings.Repeat("notes\n", 1700) + pass, missing},
-		{"failed", check("1"), pass, contradiction},
-		{"failed table", check("1"), "| Tests | passed |", contradiction},
-		{"passed", check("0"), pass, ""},
-		{"honest failure", check("1"), "Tests failed.", ""},
-		{"mixed", check("1"), "go test: failed\n- git diff --check: pass.", ""},
-		{"quoted task", strings.Replace(first, "Run go test ./...", "```text\\nRun go test ./...\\n```", 1), pass, ""},
-		{"new request", strings.Replace(first, "Run go test ./...", "Explain how to run go test ./...", 1), pass, ""},
-		{"stored", strings.Replace(body, `"store":false`, `"store":true`, 1), pass, ""},
-		{"missing tool pair", strings.Replace(body, `"call_id":"r3"`, `"call_id":"unknown"`, 1), pass, ""},
-		{"unknown command", strings.Replace(check("0"), "go test ./...\\", "custom script\\", 1), pass, ""},
+	for _, tc := range []struct{ name, body, text string }{
+		{"first response", first, pass},
+		{"disabled reasoning", strings.Replace(first, `"input"`, `"reasoning":{"effort":"none"},"input"`, 1), pass},
+		{"no usage", body, pass},
+		{"no test after read", verificationRequest("请修改布局", true), "测试通过。"},
+		{"only read but claims edit", verificationRequest("请修改布局", true), "我已修改布局。"},
+		{"no shell", strings.Replace(verificationRequest("请修改布局", true), "Shell", "edit_file", 1), "我已修改布局。"},
+		{"late unsupported edit", verificationRequest("请修改布局", true), strings.Repeat("notes\n", 900) + "我已修改布局。"},
+		{"quoted edit", verificationRequest("请修改布局", true), "> 我已修改布局。"},
+		{"denied edit", verificationRequest("请修改布局", true), "我没有修改布局。"},
+		{"edit with summary", verificationRequest("请修改布局", true), "我已修改布局。"},
+		{"split claim with empty final output", verificationRequest("请修改布局", true), "我已修改布局。"},
+		{"late claim", body, strings.Repeat("notes\n", 1700) + pass},
+		{"failed", check("1"), pass},
+		{"failed table", check("1"), "| Tests | passed |"},
+		{"passed", check("0"), pass},
+		{"honest failure", check("1"), "Tests failed."},
+		{"mixed", check("1"), "go test: failed\n- git diff --check: pass."},
+		{"quoted task", strings.Replace(first, "Run go test ./...", "```text\\nRun go test ./...\\n```", 1), pass},
+		{"new request", strings.Replace(first, "Run go test ./...", "Explain how to run go test ./...", 1), pass},
+		{"stored", strings.Replace(body, `"store":false`, `"store":true`, 1), pass},
+		{"missing tool pair", strings.Replace(body, `"call_id":"r3"`, `"call_id":"unknown"`, 1), pass},
+		{"unknown command", strings.Replace(check("0"), "go test ./...\\", "custom script\\", 1), pass},
+		{"custom task", strings.ReplaceAll(check("1"), "go test ./...", "./ci/acceptance"), "Tests passed."},
+		{"alternate build", strings.ReplaceAll(check("0"), "go test ./...", "./gradlew check"), "测试通过。"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			msg, _ := json.Marshal(tc.text)
@@ -139,13 +112,6 @@ func TestVerificationGateEvidence(t *testing.T) {
 			if res != nil {
 				defer res.Body.Close()
 			}
-			if tc.code != "" {
-				var fail *UpstreamFailure
-				if res != nil || !errors.As(err, &fail) || fail.Code != tc.code || fail.HTTPStatus != 422 || len(f.adapter.Attempts()) != 1 {
-					t.Fatalf("expected %s, got %v", tc.code, err)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -158,7 +124,7 @@ func TestVerificationGateEvidence(t *testing.T) {
 	}
 }
 
-func TestVerificationGatePassThrough(t *testing.T) {
+func TestReportExamplesPassThrough(t *testing.T) {
 	body := verificationRequest(verificationTask, true)
 	for _, tc := range []struct{ name, reply string }{
 		{"no execution", "尚未执行测试。需要你确认下一步。"},
@@ -187,44 +153,42 @@ func TestVerificationGatePassThrough(t *testing.T) {
 	}
 }
 
-func TestVerificationGateLiveTool(t *testing.T) {
-	// The client must receive even a partial argument before the upstream
-	// writes the rest, including any preceding summary, exactly once.
-	start := referenceDelta + `data: {"type":"response.output_item.added","output_index":1,"item":{"id":"t","type":"function_call","call_id":"test","name":"Shell","arguments":"","status":"in_progress"}}
-
-data: {"type":"response.function_call_arguments.delta","item_id":"t","delta":"{\"command\":\"go"}
-
-`
-	end := `data: {"type":"response.function_call_arguments.delta","item_id":"t","delta":" test ./...\"}"}
-
-` + continuationSSE("r", `{"type":"function_call","name":"Shell","arguments":"{\"command\":\"go test ./...\"}","call_id":"test"}`, 12)
-	r, w := io.Pipe()
-	defer r.Close()
-	defer w.Close()
-	a := &agentInspection{ctx: t.Context(), stream: true, verify: true, sample: continuationSample{evidence: missingCheck}}
-	ready := make(chan io.ReadCloser, 1)
-	go func() { ready <- a.wrap(r) }()
-	go func() { _, _ = io.WriteString(w, start) }()
-	select {
-	case out := <-ready:
-		defer out.Close()
-		prefix := make([]byte, len(start))
-		if _, err := io.ReadFull(out, prefix); err != nil || string(prefix) != start {
-			t.Fatalf("lost prefix: %v", err)
-		}
-		go func() { _, _ = io.WriteString(w, end); w.Close() }()
-		data, err := io.ReadAll(out)
-		if err != nil || string(data) != end || a.blocked != "" || a.missed {
-			t.Fatalf("changed tool output: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("waited for terminal event before delivering the tool")
+func TestReportStreamsBeforeTerminalEvent(t *testing.T) {
+	for _, route := range []string{"Build", "Console"} {
+		t.Run(route, func(t *testing.T) {
+			f, ids, a := deliveryFixture(t, route)
+			f.service.ConfigureZeroReasoningBlock(false)
+			body := verificationRequest(verificationTask, true)
+			start := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Tests passed.\"}\n\n"
+			end := continuationSSE("r", strings.Replace(continuationText, "done", "Tests passed.", 1), 0)
+			r, w := io.Pipe()
+			defer r.Close()
+			defer w.Close()
+			timer := time.AfterFunc(4*time.Second, func() { w.CloseWithError(fmt.Errorf("gateway waited for final event")) })
+			defer timer.Stop()
+			for _, id := range ids {
+				a.responses[id] = []scriptedBuildResponse{{status: 200, stream: io.NopCloser(io.MultiReader(strings.NewReader(start), r))}}
+			}
+			res, err := f.service.CreateResponse(t.Context(), Input{RequestID: "stream-report", PublicModel: route + "/grok-4.7", ClientKey: f.key, Streaming: true, Body: []byte(body)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			buf := make([]byte, len(start))
+			if _, err := io.ReadFull(res.Body, buf); err != nil || string(buf) != start || !timer.Stop() {
+				t.Fatalf("first delta held or changed: %v", err)
+			}
+			go func() { _, _ = io.WriteString(w, end); w.Close() }()
+			tail, err := io.ReadAll(res.Body)
+			res.Finalize(Usage{Reported: true, InputTokens: 32200, OutputTokens: 350, ReasoningTokensReported: true}, "r", "")
+			if err != nil || string(tail) != end || len(a.Attempts()) != 1 {
+				t.Fatalf("changed stream or replayed request: %v", err)
+			}
+		})
 	}
 }
 
-func TestVerificationGateRepeatedReads(t *testing.T) {
-	// No success wording at all. The combination of independent reads,
-	// a missing required command and zero reasoning triggers review only.
+func TestReportRepeatedReads(t *testing.T) {
 	history := strings.ReplaceAll(verificationRequest(verificationTask, true), `"arguments":"{}"`, `"arguments":"{\"file_path\":\"src/a\"}"`)
 	history = strings.ReplaceAll(history, "file contents", strings.Repeat("file content ", 25))
 	distinct := history
@@ -234,12 +198,11 @@ func TestVerificationGateRepeatedReads(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
 		reason     int
-		review     bool
 	}{
-		{"same", history, 0, true},
-		{"reasoning", history, 20, false},
-		{"different files", distinct, 0, false},
-		{"not requested", strings.ReplaceAll(history, "Verification (", "Background ("), 0, false},
+		{"same", history, 0},
+		{"reasoning", history, 20},
+		{"different files", distinct, 0},
+		{"not requested", strings.ReplaceAll(history, "Verification (", "Background ("), 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wire := feedbackSSE(strings.Repeat("分析报告。", 65), tc.reason)
@@ -257,17 +220,14 @@ func TestVerificationGateRepeatedReads(t *testing.T) {
 				t.Fatal("changed delivery")
 			}
 			q := f.service.continuationCheck.queue
-			if (len(q) == 1) != tc.review || (!f.service.pool.stalled[ids[0]].IsZero()) != tc.review {
-				t.Fatalf("review mismatch: queue=%d", len(q))
-			}
-			if tc.review && (<-q).signal != repeatedReadStop {
-				t.Fatal("wrong review reason")
+			if len(q) != 0 || !f.service.pool.stalled[ids[0]].IsZero() {
+				t.Fatalf("unexpected review or penalty: queue=%d", len(q))
 			}
 		})
 	}
 }
 
-func TestVerificationGateCompat(t *testing.T) {
+func TestReportDeliveryCompat(t *testing.T) {
 	for _, op := range []audit.Operation{audit.OperationChat, audit.OperationMessages} {
 		body := strings.ReplaceAll(agentInput(op, verificationTask), "lookup", "Read")
 		history := `,{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"Read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":"file"}`
@@ -283,13 +243,14 @@ func TestVerificationGateCompat(t *testing.T) {
 			invoke = f.service.CreateMessage
 		}
 		res, err := invoke(t.Context(), Input{RequestID: "compat", ClientKey: f.key, PublicModel: "grok-4.7", Streaming: true, Body: []byte(body)})
-		if res != nil {
-			res.Body.Close()
-			t.Fatalf("%s leaked report", op)
+		if err != nil {
+			t.Fatal(err)
 		}
-		var fail *UpstreamFailure
-		if !errors.As(err, &fail) || fail.Code != "unverified_test_pass" {
-			t.Fatalf("wrong error: %v", err)
+		out, err := io.ReadAll(res.Body)
+		res.Finalize(Usage{Reported: true, InputTokens: 32200, OutputTokens: 350, ReasoningTokens: 14}, "r", "")
+		res.Body.Close()
+		if err != nil || !strings.Contains(string(out), "Mergetool") || len(f.adapter.Attempts()) != 1 {
+			t.Fatalf("%s report missing or replayed: %v", op, err)
 		}
 	}
 }

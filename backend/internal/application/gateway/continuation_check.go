@@ -25,12 +25,6 @@ const (
 type continuationSample struct {
 	invalid, tool, incomplete, firstTurn     bool
 	metered, streamedSummary, shortFollowup  bool
-	agentAction, missedAction                bool
-	evidence                                 turnEvidence
-	switched                                 bool
-	finding                                  continuationSignal
-	agentTools                               agentToolSchema
-	textTool                                 bool
 	buildRequired, requiredOnly, outputLimit bool
 	textRunes                                int
 	finalInputTokens                         int64
@@ -42,11 +36,6 @@ const (
 	withSummary            continuationSignal = "summary"
 	withoutSummary         continuationSignal = "no_summary"
 	shortFollowupStop      continuationSignal = "short_tool_followup_stop"
-	unverifiedTestPass     continuationSignal = "unverified_test_pass"
-	contradictedTestPass   continuationSignal = "contradicted_test_pass"
-	repeatedReadStop       continuationSignal = "repeated_read_stop"
-	unverifiedWrite        continuationSignal = "unverified_write"
-	listedCallAsText       continuationSignal = "tool_as_text"
 	zeroTool               continuationSignal = "zero_reasoning_tool"
 	missingFunction        continuationSignal = "missing_required_function"
 	cappedFunction         continuationSignal = "required_function_output_limit"
@@ -61,7 +50,7 @@ func (signal continuationSignal) needsCorroboration() bool {
 }
 
 func (signal continuationSignal) stoppedTurn() bool {
-	return signal == shortFollowupStop || signal == unverifiedTestPass || signal == contradictedTestPass || signal == unverifiedWrite || signal == listedCallAsText || signal == repeatedReadStop
+	return signal == shortFollowupStop
 }
 
 type continuationTarget struct {
@@ -93,8 +82,7 @@ type continuationMonitor struct {
 	cooldown bool
 }
 
-// ConfigureContinuationCheck is startup-only. Cooldown mode also guards
-// unsupported verification reports, independently of the legacy retry policy.
+// ConfigureContinuationCheck configures background reviews at startup.
 func (s *Service) ConfigureContinuationCheck(mode string) {
 	if s.selector != nil && s.selector.accounts != nil {
 		s.selector.accounts.SetContinuationRecoveryEnabled(mode == "cooldown")
@@ -154,26 +142,11 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		signal = missingFunction
 	case st.continuation.requiredOnly:
 		return
-	case st.continuation.finding != "" && !st.awaitToolChoice && !st.toolCall && !st.clientToolOutput && !st.nonTextOutput && !st.otherOutput:
-		// Only review the account that delivered the claim. This never
-		// replays the client's calls, even for contradictory test results.
-		signal = st.continuation.finding
-		if s.continuationCheck.cooldown {
-			s.pool.flagStalledTurn(c.ID, time.Now())
-		}
-	case (st.continuation.shortFollowup || st.continuation.missedAction) &&
-		st.continuation.textRunes > 0 && (st.continuation.textRunes < 256 || st.continuation.missedAction) &&
-		(zero || st.continuation.unfulfilledCall()) && !st.nonTextOutput && !st.toolCall && !st.clientToolOutput && !st.awaitToolChoice:
+	case st.continuation.shortFollowup && st.continuation.textRunes > 0 && st.continuation.textRunes < 256 &&
+		zero && !st.nonTextOutput && !st.toolCall && !st.clientToolOutput && !st.awaitToolChoice:
 		// A short status answer can be legitimate. The background check
 		// uses independent data and never runs the user's tools.
 		signal = shortFollowupStop
-		// Only the final, delivered answer is observed here. If the edit
-		// claim is still unsupported, keep the routing bonus suspended
-		// through an inconclusive check. A clarification or an actual
-		// tool on the retry must not penalize the account.
-		if s.continuationCheck.cooldown && st.continuation.missedAction && st.continuation.agentTools.editFeedback {
-			s.pool.flagStalledTurn(c.ID, time.Now())
-		}
 	case st.continuation.streamedSummary && st.continuation.firstTurn:
 		signal = textWithSummary
 	case !st.awaitToolChoice && st.continuation.textRunes >= 256 && !st.nonTextOutput &&
@@ -181,14 +154,6 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		// Short answers, refusals and mixed output are not weak evidence.
 		// Only count the completed message once, regardless of delta boundaries.
 		signal = textWithoutSummary
-		// A long answer after repeated identical file reads might simply
-		// explain a blocker. Only expedite a review, never reject that text.
-		if zero && !st.otherOutput && !st.continuation.switched && st.continuation.evidence == repeatedUncheckedReads {
-			signal = repeatedReadStop
-			if s.continuationCheck.cooldown {
-				s.pool.flagStalledTurn(c.ID, time.Now())
-			}
-		}
 	case st.continuation.firstTurn:
 		// A new user follow-up can itself produce the first of two
 		// zero-reasoning Build calls. Do not probe on that call alone.

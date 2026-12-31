@@ -12,7 +12,7 @@ import (
 func messagesResponse(value parsedResponse, options ResponseOptions) map[string]any {
 	webSearch := value.WebSearch
 	if options.AnthropicWebSearchRequired && len(webSearch) == 0 {
-		webSearch = []webSearchCall{unavailableWebSearchCall(options.AnthropicWebSearchQuery)}
+		webSearch = []webSearchCall{unavailableWebSearchCall(value.ID)}
 	}
 	// Avoid capacity arithmetic on untrusted upstream lengths (CodeQL size overflow).
 	// appendServerWebSearchContent already hard-caps search blocks.

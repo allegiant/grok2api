@@ -1462,7 +1462,7 @@ func TestConsoleResponsesIdleRequiresGeneratedProgress(t *testing.T) {
 	}
 }
 
-func TestConsoleResumeNeedsFilteredReasoning(t *testing.T) {
+func TestConsoleResumeNeedsFilteredToolHistory(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if serveTestDPoPToken(t, w, r) {
 			return
@@ -1472,8 +1472,8 @@ func TestConsoleResumeNeedsFilteredReasoning(t *testing.T) {
 	}))
 	defer server.Close()
 	for _, tc := range []struct {
-		name                          string
-		filtered, resume, guard, want bool
+		name                         string
+		filtered, tools, guard, want bool
 	}{
 		{"filtered resume", true, true, true, true},
 		{"ordinary request", true, false, true, false},
@@ -1489,12 +1489,15 @@ func TestConsoleResumeNeedsFilteredReasoning(t *testing.T) {
 			if tc.filtered {
 				history = `{"type":"reasoning","encrypted_content":"test_opaque","summary":[{"type":"summary_text","text":"prior"}]},`
 			}
+			if tc.tools {
+				history += `{"type":"function_call","call_id":"c","name":"example","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":"ok"},`
+			}
 			body := `{"model":"grok-4.7","stream":true,"reasoning":{"effort":"high"},"input":[` + history + `{"role":"user","content":"继续"}]}`
 			res, err := a.ForwardResponse(t.Context(), provider.ResponseResourceRequest{
 				RequestID: "filtered-test", Credential: c, Method: http.MethodPost, Path: "/responses", Model: "grok-4.7",
 				Operation: conversation.OperationResponses, Streaming: true, NormalizeBody: true, Body: []byte(body),
 				ReasoningOrigins: &provider.ReasoningOrigins{}, DefaultReasoningSummary: true, NormalizedMetadata: &provider.NormalizedRequestMetadata{},
-				BareToolResume: tc.resume, GuardSummaryOnly: tc.guard,
+				GuardSummaryOnly: tc.guard,
 			})
 			if err != nil {
 				t.Fatal(err)

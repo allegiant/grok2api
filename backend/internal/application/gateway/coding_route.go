@@ -7,8 +7,8 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 )
 
-// Classify local capabilities only. Prompt text and arbitrary nested tool
-// output cannot opt a request into a different routing policy.
+// Only protocol-level local tools have defined capabilities. Client-defined
+// function names and descriptions carry no routing semantics.
 func codingTool(kind string, tool map[string]any) bool {
 	switch kind {
 	case "apply_patch", "local_shell":
@@ -16,18 +16,6 @@ func codingTool(kind string, tool map[string]any) bool {
 	case "shell":
 		env, _ := tool["environment"].(map[string]any)
 		return jsonNodeString(env["type"]) == "local"
-	case "function", "custom", "":
-		name := jsonNodeString(tool["name"])
-		if nested, ok := tool["function"].(map[string]any); ok && name == "" {
-			name = jsonNodeString(nested["name"])
-		}
-		switch name {
-		case "strreplace", "str_replace", "str_replace_editor", "apply_patch", "applypatch", "edit", "multiedit",
-			"edit_file", "editfile", "write_file", "writefile", "fs_write", "replace_in_file", "replace_string_in_file",
-			"insert_edit_into_file", "exec_command", "run_terminal_cmd", "run_terminal_command", "run_shell_command",
-			"shell_command", "local_shell", "bash", "powershell", "codebase_search":
-			return true
-		}
 	}
 	return false
 }

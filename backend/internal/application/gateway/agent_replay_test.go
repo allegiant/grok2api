@@ -31,7 +31,7 @@ func (a *replayAttemptAdapter) ForwardResponse(ctx context.Context, r provider.R
 	return res, err
 }
 
-func TestAgentRetryDoesNotReplayTheWithheldAnswer(t *testing.T) {
+func TestZeroGuardDoesNotReplayTheWithheldAnswer(t *testing.T) {
 	const body = `{"model":"grok-4.7","stream":true,"store":false,"input":[{"role":"user","content":"请修改界面，调用 apply_layout，传入指定的 layout。"}],"tools":[{"type":"function","name":"apply_layout","parameters":{"type":"object","properties":{"layout":{"type":"string"}},"required":["layout"]}}]}`
 	const text = "tool call apply_layout with layout is merge_table_v2"
 	proof := func(offset int) string {
@@ -41,14 +41,16 @@ func TestAgentRetryDoesNotReplayTheWithheldAnswer(t *testing.T) {
 		}
 		return fmt.Sprintf(`{"type":"reasoning","encrypted_content":%q}`, base64.RawStdEncoding.EncodeToString(raw))
 	}
-	first := continuationSSE("first", proof(0)+","+strings.Replace(continuationText, "done", text, 1), 345)
+	first := continuationSSE("first", proof(0)+","+strings.Replace(continuationText, "done", text, 1), 0)
 	second := continuationSSE("second", proof(1)+","+continuationCall, 350)
-	f := newQualityAttemptFixture(t, scriptedBuildResponse{status: 200, body: first}, scriptedBuildResponse{status: 200, body: "other"})
+	f := newQualityAttemptFixture(t, scriptedBuildResponse{status: 200, body: first})
 	id := f.credentials[0].ID
 	f.adapter.responses[id] = append(f.adapter.responses[id], scriptedBuildResponse{status: 200, body: second})
 	a := &replayAttemptAdapter{scriptedBuildAdapter: f.adapter, replay: reasoningreplay.New(memory.NewReasoningReplayStore(16), reasoningreplay.Config{Enabled: true}, nil)}
 	f.service.providers = provider.NewRegistry(a)
 	f.service.ConfigureContinuationCheck("cooldown")
+	f.service.ConfigureZeroReasoningBlock(true)
+	f.service.UpdateMaxAttempts(2)
 	res, err := f.service.CreateResponse(t.Context(), Input{PublicModel: "grok-4.7", Streaming: true, RequestID: "test-replay", ClientKey: f.key, PromptCacheKey: "stable", Body: []byte(body)})
 	if err != nil {
 		t.Fatal(err)

@@ -22,12 +22,9 @@ func (s *Service) ConfigureZeroReasoningBlock(enabled bool) {
 	s.blockZeroReasoning = enabled
 }
 
-func (a *agentInspection) checkDelivery(st *qualityScanState, mixed bool) bool {
+func (a *agentInspection) checkDelivery(st *qualityScanState) bool {
 	a.usage, a.responseID = st.usage, st.responseID
 	switch {
-	case a.verify && st.completed && !mixed && !st.continuation.invalid &&
-		(st.continuation.finding == unverifiedTestPass || st.continuation.finding == contradictedTestPass || st.continuation.finding == unverifiedWrite):
-		a.blocked = st.continuation.finding
 	case a.blockZero && st.finalZeroReasoningOutput != nil:
 		a.blocked = blockedZeroReasoning
 		a.zeroToolCall = st.continuation.tool && !st.nonTextOutput
@@ -36,7 +33,7 @@ func (a *agentInspection) checkDelivery(st *qualityScanState, mixed bool) bool {
 	}
 	// Client tool arguments are still in the buffer. A server-side action,
 	// refusal or incomplete result must never be retried by this guard.
-	a.retrySafe = a.summary.sent == 0 && a.blocked != "" && a.blocked != guardInterrupted && st.validCompletion &&
+	a.retrySafe = a.summary.sent == 0 && a.blocked == blockedZeroReasoning && st.validCompletion &&
 		!st.continuation.invalid && !st.nonTextOutput && !st.otherOutput
 	return a.blocked != ""
 }
@@ -44,12 +41,6 @@ func (a *agentInspection) checkDelivery(st *qualityScanState, mixed bool) bool {
 func (a *agentInspection) failure(c account.Credential) *UpstreamFailure {
 	f := &UpstreamFailure{HTTPStatus: http.StatusUnprocessableEntity, Code: string(a.blocked), AccountID: c.ID, AccountName: c.Name}
 	switch a.blocked {
-	case unverifiedTestPass:
-		f.PublicMessage = "上游报告验证通过，但本轮缺少对应的执行回执。网关已拦截该报告，请核验后再继续。"
-	case contradictedTestPass:
-		f.PublicMessage = "上游报告测试通过，但本轮测试返回失败。网关已拦截该报告，请检查测试结果。"
-	case unverifiedWrite:
-		f.PublicMessage = "上游声称已修改文件，但本轮只有读取记录。网关已拦截该回复，请核对实际修改。"
 	case blockedZeroReasoning:
 		f.PublicMessage = "本次请求已开启推理，上游报告推理用量为 0。网关已拦截本轮回复和工具调用。"
 	case guardLimit:

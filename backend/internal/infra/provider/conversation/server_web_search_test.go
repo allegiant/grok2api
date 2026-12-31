@@ -181,7 +181,7 @@ func TestRequestedBuildSearchWithoutCallEmitsUnavailableResult(t *testing.T) {
 		t.Fatalf("content = %#v", content)
 	}
 	use := content[0].(map[string]any)
-	if use["input"].(map[string]any)["query"] != "rust tutorials" || content[1].(map[string]any)["tool_use_id"] != use["id"] {
+	if use["input"].(map[string]any)["query"] != "" || content[1].(map[string]any)["tool_use_id"] != use["id"] {
 		t.Fatalf("fallback linkage = %#v", content)
 	}
 	errorContent := content[1].(map[string]any)["content"].(map[string]any)
@@ -254,8 +254,8 @@ func TestRequestedBuildSearchStreamWithoutCallEmitsUnavailableBeforeText(t *test
 	if got, want := contentBlockStartTypes(t, text), []string{"server_tool_use", "web_search_tool_result", "text"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("content block order = %v, want %v\n%s", got, want, text)
 	}
-	if !strings.Contains(text, `"error_code":"unavailable"`) || !strings.Contains(text, `"web_search_requests":1`) || !strings.Contains(text, "rust tutorials") {
-		t.Fatalf("missing unavailable fallback: %s", text)
+	if !strings.Contains(text, `"error_code":"unavailable"`) || !strings.Contains(text, `"web_search_requests":1`) || strings.Contains(text, "rust tutorials") {
+		t.Fatalf("invalid unavailable fallback: %s", text)
 	}
 }
 
@@ -355,7 +355,7 @@ func TestClientLowercaseWebSearchToolChoiceRemainsFunction(t *testing.T) {
 	}
 }
 
-func TestResponseOptionsRetainOnlyExplicitWebSearchQuery(t *testing.T) {
+func TestResponseOptionsReflectDeclaredWebSearch(t *testing.T) {
 	_, searchOptions, err := ConvertRequestWithOptions([]byte(`{
 		"model":"public","max_tokens":64,
 		"messages":[{"role":"user","content":[{"type":"text","text":"Perform a web search for the query: rust tutorials"}]}],
@@ -364,7 +364,7 @@ func TestResponseOptionsRetainOnlyExplicitWebSearchQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !searchOptions.AnthropicWebSearch || searchOptions.AnthropicWebSearchRequired || searchOptions.AnthropicWebSearchQuery != "rust tutorials" {
+	if !searchOptions.AnthropicWebSearch || searchOptions.AnthropicWebSearchRequired {
 		t.Fatalf("search options = %#v", searchOptions)
 	}
 
@@ -375,8 +375,8 @@ func TestResponseOptionsRetainOnlyExplicitWebSearchQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if regularOptions.AnthropicWebSearch || regularOptions.AnthropicWebSearchQuery != "" {
-		t.Fatalf("regular request retained prompt data: %#v", regularOptions)
+	if regularOptions.AnthropicWebSearch || regularOptions.AnthropicWebSearchRequired {
+		t.Fatalf("regular request declared search: %#v", regularOptions)
 	}
 }
 
@@ -390,7 +390,7 @@ func TestWebSearchToolChoiceNoneDisablesResponseMapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if options.AnthropicWebSearch || options.AnthropicWebSearchQuery != "" {
+	if options.AnthropicWebSearch || options.AnthropicWebSearchRequired {
 		t.Fatalf("tool_choice none retained web search state: %#v", options)
 	}
 }

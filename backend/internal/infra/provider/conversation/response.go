@@ -17,7 +17,6 @@ type ResponseOptions struct {
 	ReasoningEffortSet         bool
 	AnthropicWebSearch         bool
 	AnthropicWebSearchRequired bool
-	AnthropicWebSearchQuery    string
 	StopSequences              []string
 	// Include mirrors xAI Responses `include` (e.g. "no_inline_citations", "inline_citations").
 	Include []string

@@ -2469,7 +2469,7 @@ func writeGatewayAnthropicError(c *gin.Context, err error) {
 			switch upstreamFailure.Code {
 			case "upstream_header_timeout":
 				errorType = "timeout_error"
-			case "unverified_test_pass", "contradicted_test_pass", "unverified_write", "zero_reasoning", "response_guard_limit":
+			case "zero_reasoning", "response_guard_limit":
 				clientCode = upstreamFailure.Code
 			}
 		}

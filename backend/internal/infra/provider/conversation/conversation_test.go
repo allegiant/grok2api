@@ -315,6 +315,25 @@ func TestConvertAnthropicMessagesDropsClaudeCodeBillingAttribution(t *testing.T)
 	}
 }
 
+func TestBillingHeaderPreservesSystemInstructions(t *testing.T) {
+	const header = "x-anthropic-billing-header: cc_version=2.1.170; cch=abcde;"
+	const example = "x-anthropic-billing-header: explain this example"
+	for _, tc := range []struct{ name, raw, want string }{
+		{"metadata only", `"` + header + `"`, ""},
+		{"string", `"` + header + `\nKeep this instruction."`, "Keep this instruction."},
+		{"blocks", `[{"type":"text","text":"` + header + `\r\nFirst."},{"type":"text","text":"Second."}]`, "First.\n\nSecond."},
+		{"prefix in prose", `"` + example + `"`, example},
+		{"inline prose", `"` + header + ` keep this"`, header + " keep this"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := anthropicSystemText(json.RawMessage(tc.raw))
+			if err != nil || got != tc.want {
+				t.Fatalf("got %q, err=%v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestConvertAnthropicMessagesInlineSystemRole(t *testing.T) {
 	body := []byte(`{
 		"model":"public-chat","max_tokens":1024,

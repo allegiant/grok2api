@@ -582,7 +582,7 @@ func mergeReplayTurnGroups(existing, normalized [][]byte, normalizedOK bool, max
 	return merged
 }
 
-func applyReplayItemsToBody(body []byte, items [][]byte) ([]byte, int, string) {
+func applyReplayItemsToBody(body []byte, items [][]byte, requireAnchor bool) ([]byte, int, string) {
 	groups := splitReplayTurnGroups(items)
 	current := body
 	totalInjected := 0
@@ -598,7 +598,7 @@ func applyReplayItemsToBody(body []byte, items [][]byte) ([]byte, int, string) {
 		// A repeated request can contain earlier tool results but no trace of
 		// the cached answer. Only fall back to the latest group for clients
 		// that omitted assistant and tool history entirely.
-		if index != len(groups)-1 || hasInputAssistantOrToolItems(current) {
+		if requireAnchor || index != len(groups)-1 || hasInputAssistantOrToolItems(current) {
 			continue
 		}
 		filtered := filterReplayItemsForInput(current, group)

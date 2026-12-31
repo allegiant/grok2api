@@ -294,42 +294,36 @@ func TestGatewayFailsOverBeforeReturningBody(t *testing.T) {
 		t.Fatalf("compaction response ownership err = %v", err)
 	}
 
-	// Grok TUI compaction is a normal Responses request on the wire. It skips
-	// the quality hold and is labeled compaction only in the audit record, so
-	// Provider routing and stored-response ownership must remain intact.
-	service.UpdateQualityRetry(QualityRetryRuntime{
-		Enabled: true, AutoDisable: true, MaxAttempts: 2, MinOutputTokens: 32, SoftTPS: 1, HardTPS: 2,
-		OnExhausted: qualityRetryFailClosed, HoldTimeout: time.Second,
-	})
+	// Quoting a client prompt does not change the operation or ownership.
+	service.UpdateQualityRetry(QualityRetryRuntime{})
 	adapter.resetAttempts()
-	tuiCompacted, err := service.CreateResponse(ctx, Input{
-		RequestID: "req-tui-compact", ClientKey: clientKey, PublicModel: "grok-test", PromptCacheSeed: "tui-session",
-		Body: []byte(`{"model":"grok-test","stream":true,"input":[{"role":"user","content":"` + tuiCompactionPrompt + `"}]}`), Streaming: true,
+	quoted, err := service.CreateResponse(ctx, Input{
+		RequestID: "req-quoted-prompt", ClientKey: clientKey, PublicModel: "grok-test", PromptCacheSeed: "tui-session",
+		Body: []byte(`{"model":"grok-test","stream":true,"input":[{"role":"user","content":"Explain: ` + tuiCompactionPrompt + `"}]}`), Streaming: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tuiBody, err := io.ReadAll(tuiCompacted.Body)
+	tuiBody, err := io.ReadAll(quoted.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(tuiBody) != "ok" {
-		t.Fatalf("TUI compaction body = %q", tuiBody)
+		t.Fatalf("prompt-only body = %q", tuiBody)
 	}
-	tuiCompacted.MarkFirstToken()
+	quoted.MarkFirstToken()
 	time.Sleep(2 * time.Millisecond)
-	tuiCompacted.Finalize(Usage{Reported: true, OutputTokens: 120}, "resp-tui-compact", "")
-	_ = tuiCompacted.Body.Close()
+	quoted.Finalize(Usage{Reported: true, OutputTokens: 1}, "resp-quoted-prompt", "")
+	_ = quoted.Body.Close()
 	if len(adapter.attempts) != 1 || adapter.lastOperation != string(audit.OperationResponses) {
-		t.Fatalf("TUI compaction attempts = %#v, Provider operation = %q", adapter.attempts, adapter.lastOperation)
+		t.Fatalf("prompt-only attempts = %#v, Provider operation = %q", adapter.attempts, adapter.lastOperation)
 	}
 	logs, total, err = auditRepo.List(ctx, 0, 10)
-	if err != nil || total != 3 || logs[0].Operation != audit.OperationCompaction {
-		t.Fatalf("TUI compaction audit = %#v, total=%d, err=%v", logs, total, err)
+	if err != nil || total != 3 || logs[0].Operation != audit.OperationResponses {
+		t.Fatalf("prompt-only audit = %#v, total=%d, err=%v", logs, total, err)
 	}
-	assertCompactionSpeedExempt(logs[0])
-	if ownership, err := responseRepo.Get(ctx, "resp-tui-compact", clientKey.ID, time.Now().UTC()); err != nil || ownership.AccountID != second.ID {
-		t.Fatalf("TUI compaction ownership = %#v, err=%v", ownership, err)
+	if ownership, err := responseRepo.Get(ctx, "resp-quoted-prompt", clientKey.ID, time.Now().UTC()); err != nil || ownership.AccountID != second.ID {
+		t.Fatalf("prompt-only ownership = %#v, err=%v", ownership, err)
 	}
 
 	adapter.resetAttempts()

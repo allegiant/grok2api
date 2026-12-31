@@ -640,7 +640,11 @@ func (a *Adapter) applyReasoningReplay(ctx context.Context, request provider.Res
 		// compact does not inject history, but a successful request still clears old replay in the same scope.
 		return body, key, reasoningreplay.ApplyDiagnostics{Enabled: true, Reason: "compact"}
 	}
-	updated, diagnostics := a.replay.ApplyWithDiagnostics(ctx, request.Model, key, body)
+	apply := a.replay.ApplyWithDiagnostics
+	if request.Operation == conversation.OperationMessages {
+		apply = a.replay.ApplyAnchoredWithDiagnostics
+	}
+	updated, diagnostics := apply(ctx, request.Model, key, body)
 	return updated, key, diagnostics
 }
 

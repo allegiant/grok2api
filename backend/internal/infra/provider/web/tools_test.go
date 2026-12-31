@@ -87,7 +87,7 @@ func TestAnthropicWebSearchRequestConvertsForWebProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !options.AnthropicWebSearch || !options.AnthropicWebSearchRequired || options.AnthropicWebSearchQuery != "rust tutorials" || !configuration.HostedWebSearch || configuration.Choice != "required" {
+	if !options.AnthropicWebSearch || !options.AnthropicWebSearchRequired || !configuration.HostedWebSearch || configuration.Choice != "required" {
 		t.Fatalf("options=%#v configuration=%#v", options, configuration)
 	}
 }
@@ -128,11 +128,11 @@ func TestNormalizeOpenAIInputReconstructsToolHistory(t *testing.T) {
 
 func TestParseToolCallsBuildsStandardResults(t *testing.T) {
 	available := map[string]struct{}{"lookup": {}}
-	parsedResult := parseToolCalls(`prefix<tool_calls><tool_call><tool_name>lookup</tool_name><parameters>{"query":"Grok"}</parameters></tool_call></tool_calls>`, available)
-	if len(parsedResult.Calls) != 1 || parsedResult.Calls[0].Name != "lookup" || parsedResult.Calls[0].Arguments != `{"query":"Grok"}` {
+	parsedResult := parseToolCalls(`<tool_calls><tool_call><tool_name>lookup</tool_name><parameters>{"query":"Grok"}</parameters></tool_call></tool_calls>`, available)
+	if len(parsedResult) != 1 || parsedResult[0].Name != "lookup" || parsedResult[0].Arguments != `{"query":"Grok"}` {
 		t.Fatalf("tool parse = %#v", parsedResult)
 	}
-	parsed := parsedChat{ToolCalls: parsedResult.Calls, ParallelTools: true}
+	parsed := parsedChat{ToolCalls: parsedResult, ParallelTools: true}
 	chat := buildOpenAIResult("chat", "resp_test", "grok-chat-fast", parsed, false)
 	choice := chat["choices"].([]any)[0].(map[string]any)
 	message := choice["message"].(map[string]any)
@@ -169,7 +169,9 @@ func TestBuildMessagesResultPreservesThinkingAndStopSequence(t *testing.T) {
 
 func TestBuildMessagesResultEmitsServerWebSearchBlocks(t *testing.T) {
 	options := webSearchResponseOptions(t)
-	parsed := parsedChat{ServerTools: 1, SearchSources: []map[string]any{
+	parsed := parsedChat{ServerTools: 1, HostedSearchCalls: []hostedSearchCall{
+		{Kind: "x_search", Query: "not the web query"}, {Kind: "web_search", Query: "actual search"},
+	}, SearchSources: []map[string]any{
 		{"url": "https://doc.rust-lang.org", "title": "The Rust Book", "type": "web"},
 	}}
 	parsed.Text.WriteString("Here you go.")
@@ -179,7 +181,7 @@ func TestBuildMessagesResultEmitsServerWebSearchBlocks(t *testing.T) {
 		t.Fatalf("content = %#v", content)
 	}
 	use := content[0].(map[string]any)
-	if use["type"] != "server_tool_use" || use["name"] != "web_search" || use["input"].(map[string]any)["query"] != "rust tutorials" {
+	if use["type"] != "server_tool_use" || use["name"] != "web_search" || use["input"].(map[string]any)["query"] != "actual search" {
 		t.Fatalf("server_tool_use = %#v", use)
 	}
 	searchResult := content[1].(map[string]any)
@@ -212,7 +214,7 @@ func TestBuildMessagesResultDoesNotFabricateOptionalWebSearch(t *testing.T) {
 	parsed := parsedChat{}
 	parsed.Text.WriteString("Plain answer.")
 	result := buildOpenAIResult("messages", "resp_test", "grok-chat-fast", parsed, false, conversation.ResponseOptions{
-		AnthropicWebSearch: true, AnthropicWebSearchQuery: "optional query",
+		AnthropicWebSearch: true,
 	})
 	content := result["content"].([]any)
 	if len(content) != 1 || content[0].(map[string]any)["type"] != "text" || content[0].(map[string]any)["text"] != "Plain answer." {
@@ -227,7 +229,7 @@ func TestBuildMessagesResultDoesNotTreatOtherServerToolsAsWebSearch(t *testing.T
 	parsed := parsedChat{ServerTools: 1}
 	parsed.Text.WriteString("Generated an image instead.")
 	result := buildOpenAIResult("messages", "resp_test", "grok-chat-fast", parsed, false, conversation.ResponseOptions{
-		AnthropicWebSearch: true, AnthropicWebSearchQuery: "optional query",
+		AnthropicWebSearch: true,
 	})
 	content := result["content"].([]any)
 	if len(content) != 1 || content[0].(map[string]any)["type"] != "text" {
@@ -274,8 +276,8 @@ func TestBuildMessagesResultBoundsSearchSourcesAndTitles(t *testing.T) {
 			"title": strings.Repeat("界", 600),
 		})
 	}
-	blocks := webMessagesSearchBlocks("srvtoolu_test", parsed, webSearchResponseOptions(t))
-	hits := blocks[1].(map[string]any)["content"].([]any)
+	_, result := webMessagesSearchBlocks("srvtoolu_test", parsed)
+	hits := result["content"].([]any)
 	if len(hits) != 50 {
 		t.Fatalf("hits = %d, want 50", len(hits))
 	}
@@ -313,7 +315,9 @@ func TestWebMessagesStreamEmitsServerWebSearchBeforeBufferedText(t *testing.T) {
 	if err := stream.Delta("text", "Here you go."); err != nil {
 		t.Fatal(err)
 	}
-	parsed := parsedChat{ServerTools: 1, SearchSources: []map[string]any{
+	parsed := parsedChat{ServerTools: 1, HostedSearchCalls: []hostedSearchCall{
+		{Kind: "x_search", Query: "not the web query"}, {Kind: "web_search", Query: "actual search"},
+	}, SearchSources: []map[string]any{
 		{"url": "https://doc.rust-lang.org", "title": "The Rust Book", "type": "web"},
 	}}
 	if err := stream.Finish(parsed, map[string]any{"usage": map[string]any{"output_tokens": int64(2)}}); err != nil {
@@ -326,7 +330,7 @@ func TestWebMessagesStreamEmitsServerWebSearchBeforeBufferedText(t *testing.T) {
 	if useAt < 0 || resultAt < 0 || textAt < 0 || !(useAt < resultAt && resultAt < textAt) {
 		t.Fatalf("expected server_tool_use -> result -> text, got:\n%s", text)
 	}
-	if !strings.Contains(text, "rust tutorials") || !strings.Contains(text, `"web_search_requests":1`) {
+	if !strings.Contains(text, "actual search") || !strings.Contains(text, `"web_search_requests":1`) {
 		t.Fatalf("missing query or usage:\n%s", text)
 	}
 }
@@ -408,23 +412,88 @@ func webSearchResponseOptions(t *testing.T) conversation.ResponseOptions {
 	return options
 }
 
-func TestToolStreamSieveHandlesSplitXML(t *testing.T) {
-	sieve := newToolStreamSieve(map[string]struct{}{"lookup": {}})
-	first := sieve.Feed("before <tool_ca")
-	if first.SafeText != "before " || first.Complete {
-		t.Fatalf("first = %#v", first)
-	}
-	second := sieve.Feed(`lls><tool_call><tool_name>lookup</tool_name><parameters>{"q":"x"}</parameters></tool_call></tool_calls>`)
-	if !second.Complete || len(second.Calls) != 1 || second.Calls[0].Arguments != `{"q":"x"}` || strings.Contains(second.SafeText, "tool_calls") {
-		t.Fatalf("second = %#v", second)
+func TestWebToolsTreatExamplesAsText(t *testing.T) {
+	const xml = `<tool_calls><tool_call><tool_name>lookup</tool_name><parameters>{"q":"x"}</parameters></tool_call></tool_calls>`
+	const obj = `{"tool_calls":[{"name":"lookup","arguments":{"q":"x"}}]}`
+	available := map[string]struct{}{"lookup": {}}
+	for _, text := range []string{
+		"Here is an example: " + xml, "```xml\n" + xml + "\n```", xml + " trailing explanation",
+		"Example " + obj, obj + " trailing", `{"example":true,"tool_calls":[{"name":"lookup","arguments":{}}]}`,
+		`<tool_calls><tool_call><tool_name>unknown</tool_name><parameters>{}</parameters></tool_call></tool_calls>`,
+		"<tool_calls><tool_call>",
+	} {
+		if result := parseToolCalls(text, available); len(result) != 0 {
+			t.Errorf("example produced calls: %q", text)
+		}
+		sieve := newToolStreamSieve(available)
+		var got strings.Builder
+		for _, chunk := range strings.Split(text, "") {
+			part := sieve.Feed(chunk)
+			if len(part.Calls) > 0 {
+				t.Fatalf("premature call for %q", text)
+			}
+			got.WriteString(part.SafeText)
+		}
+		last := sieve.Flush()
+		got.WriteString(last.SafeText)
+		if len(last.Calls) > 0 || got.String() != text {
+			t.Errorf("stream changed %q to %q, calls=%v", text, got.String(), last.Calls)
+		}
 	}
 }
 
-func TestToolStreamSievePreservesInvalidSyntaxAndTrailingText(t *testing.T) {
+func TestWebToolBatchRequiresDeclaredNamesAndPreservesArguments(t *testing.T) {
+	available := map[string]struct{}{"lookup": {}}
+	for _, text := range []string{
+		`<tool_calls><tool_call><tool_name>lookup</tool_name><parameters>{"id":9007199254740993}</parameters></tool_call></tool_calls>`,
+		`{"tool_calls":[{"name":"lookup","arguments":{"id":9007199254740993}}]}`,
+		`<function_call><name>lookup</name><arguments>{"id":9007199254740993}</arguments></function_call>`,
+		`<invoke name="lookup">{"id":9007199254740993}</invoke>`,
+	} {
+		calls := parseToolCalls(text, available)
+		if len(calls) != 1 || calls[0].Arguments != `{"id":9007199254740993}` {
+			t.Fatalf("invalid tool mapping for %s: %#v", text, calls)
+		}
+		payload := buildOpenAIResult("messages", "resp_test", "grok-chat-fast", parsedChat{ToolCalls: calls}, false)
+		wire, err := json.Marshal(payload)
+		if err != nil || !bytes.Contains(wire, []byte(`"input":{"id":9007199254740993}`)) {
+			t.Fatalf("Messages changed the tool arguments: %s, %v", wire, err)
+		}
+	}
+	for _, text := range []string{
+		`<tool_calls><tool_call><tool_name>lookup</tool_name></tool_call><tool_call><tool_name>other</tool_name></tool_call></tool_calls>`,
+		`{"tool_calls":[{"name":"lookup","arguments":{}},{"name":"other","arguments":{}}]}`,
+		`<tool_calls><tool_call><tool_name>lookup</tool_name><parameters>invalid</parameters></tool_call></tool_calls>`,
+	} {
+		if calls := parseToolCalls(text, available); len(calls) != 0 {
+			t.Fatalf("invalid batch yielded partial calls: %v", calls)
+		}
+	}
+}
+
+func TestToolStreamSieveHandlesSplitXML(t *testing.T) {
+	const xml = `<tool_calls><tool_call><tool_name>lookup</tool_name><parameters>{"q":"x","id":9007199254740993}</parameters></tool_call></tool_calls>`
+	for cut := 1; cut < len(xml); cut++ {
+		sieve := newToolStreamSieve(map[string]struct{}{"lookup": {}})
+		var calls []parsedToolCall
+		for _, result := range []toolStreamResult{sieve.Feed(xml[:cut]), sieve.Feed(xml[cut:]), sieve.Flush()} {
+			if result.SafeText != "" {
+				t.Fatalf("chunk boundary %d leaked tool syntax: %q", cut, result.SafeText)
+			}
+			calls = append(calls, result.Calls...)
+		}
+		if len(calls) != 1 || calls[0].Name != "lookup" || calls[0].Arguments != `{"id":9007199254740993,"q":"x"}` {
+			t.Fatalf("chunk boundary %d: %#v", cut, calls)
+		}
+	}
+}
+
+func TestToolStreamSieveStreamsOrdinaryTextImmediately(t *testing.T) {
 	sieve := newToolStreamSieve(map[string]struct{}{"lookup": {}})
-	result := sieve.Feed(`<tool_calls><tool_call><tool_name>unknown</tool_name><parameters>{}</parameters></tool_call></tool_calls> trailing`)
-	if !result.Complete || len(result.Calls) != 0 || !strings.HasSuffix(result.Raw, " trailing") {
-		t.Fatalf("result = %#v", result)
+	for _, text := range []string{"plain text", "<tool_calls>", " continued"} {
+		if result := sieve.Feed(text); result.SafeText != text || len(result.Calls) > 0 {
+			t.Fatalf("unexpected buffering: %#v", result)
+		}
 	}
 }
 

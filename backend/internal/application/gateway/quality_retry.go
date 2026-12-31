@@ -97,7 +97,6 @@ type QualityStreamSignals struct {
 	VisibleTokens         int64
 	ReportedTextTokens    int64 // Final, explicitly zero-reasoning usage attributable to text on a reasoning request.
 	CheckPlainText        bool  // Native Responses text from a turn with an active reasoning effort.
-	BareToolFence         bool  // Only a Markdown code fence after a client tool result.
 	LatePlainText         bool  // The first text arrived after the upstream attempt's observation window.
 	MatchesPreviousReply  bool  // A matching prefix while streaming, an exact match at completion.
 	ExplicitZeroReasoning bool  // The completed Responses usage included reasoning_tokens: 0.
@@ -303,9 +302,6 @@ func classifyQualityHold(sig QualityStreamSignals, minOutput, lateTextMinOutput 
 	if !sig.Terminal && !sig.HoldExpired {
 		return QualityWait, ""
 	}
-	if sig.Completed && sig.CheckPlainText && sig.ExplicitZeroReasoning && sig.BareToolFence {
-		return QualityWithhold, qualityBareFenceRule
-	}
 	if output < minOutput {
 		if sig.Completed && sig.ExplicitZeroReasoning && sig.ReportedTextTokens >= lateTextMinOutput {
 			if sig.MatchesPreviousReply {
@@ -453,13 +449,6 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 	default:
 		return false
 	}
-	// Context compaction is a system summary operation, not a normal reasoning
-	// turn. Holding it can quarantine a healthy account for producing the
-	// expected summary without streamed reasoning. Keep both compaction forms
-	// excluded even if a caller reaches this gate without skipQualityHold.
-	if isResponsesCompactionRequest(input.Body) {
-		return false
-	}
 	if route.Provider != accountdomain.ProviderBuild && route.Provider != accountdomain.ProviderConsole {
 		return false
 	}
@@ -487,23 +476,17 @@ type qualityRequest struct {
 	explicitFunction bool
 	hosted           bool
 	toolRetryChoice  string
-	revision         *toolRevision
 	localShell       bool
 	hostedShell      bool
 	longToolHistory  bool
 	coding           bool
 	largeToolInput   bool
 	preferToolBudget bool
-	bareToolResume   bool
 	shortFollowup    bool
 	handoffFollowup  bool
-	agentAction      bool
-	agentTools       agentToolSchema
 	compatTools      bool
 	hasToolResult    bool
 	afterToolResult  bool
-	evidence         turnEvidence
-	hasTestShell     bool
 	previousReply    string
 }
 
@@ -574,12 +557,6 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	if lastReasoning != "" && !request.hosted && !request.store && payload["conversation"] == nil && payload["previous_response_id"] == nil {
 		request.lastReasoning = sha256.Sum256([]byte(lastReasoning))
 	}
-	if request.declaresFunction && !request.hosted && !request.store {
-		if action := requestedAgentAction(payload, items); action != "" {
-			request.agentAction = true
-			request.agentTools = agentParameters(payload["tools"], action)
-		}
-	}
 	// Heavily tool-driven conversations are especially sensitive to early
 	// text-only stops. Count actual result items, never text inside a message.
 	request.preferToolBudget = request.declaresFunction && !request.hosted && !request.store &&
@@ -587,18 +564,6 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	request.coding = request.coding && !request.hosted && !request.store && payload["tool_choice"] != "none" &&
 		payload["previous_response_id"] == nil && payload["conversation"] == nil
 	request.largeToolInput = request.preferToolBudget && len(body) >= 128<<10 && payload["tool_choice"] != "none"
-	request.bareToolResume = request.preferToolBudget && request.hasToolResult &&
-		bareToolResume(items) && pairedClientFunctions(payload["tools"], items)
-	if choice := payload["tool_choice"]; request.preferToolBudget && (request.afterToolResult || request.hasTestShell) && (choice == nil || choice == "auto") {
-		if payload["truncation"] != "auto" && payload["context_management"] == nil && payload["background"] == nil &&
-			(payload["store"] == nil || payload["store"] == false) {
-			if request.afterToolResult {
-				request.evidence = inspectTurnEvidence(payload["tools"], items)
-			} else if firstVerificationStep(payload, items) {
-				request.evidence = missingCheck
-			}
-		}
-	}
 	// History volume affects capacity planning only. A short conversation
 	// with paired client calls has the same evidence as a long one.
 	request.longToolHistory = results >= 64 && request.preferToolBudget
@@ -613,9 +578,6 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 				request.shortFollowup = strings.TrimSpace(previousShortReply(items, 64)) != "" && pairedClientFunctions(payload["tools"], items)
 			}
 		}
-	}
-	if request.afterToolResult && !request.hosted {
-		request.revision = inspectToolRevision(payload, items)
 	}
 	return request
 }
@@ -717,7 +679,6 @@ func (tools *qualityRequest) observeTools(value any) {
 		switch kind {
 		case "function":
 			tools.declaresFunction = true
-			tools.hasTestShell = tools.hasTestShell || testShell(jsonNodeString(tool["name"]))
 		case "", "custom", "local_shell", "apply_patch", "tool_search":
 			// These declarations only ask the model to return a call. Execution
 			// happens in the client after the held response is committed.
@@ -864,7 +825,6 @@ func (s *Service) applyMissingThinkingPenalty(ctx context.Context, requestID str
 }
 
 func (s *Service) applyOutputSpeedPenalty(ctx context.Context, record audit.Record, credential accountdomain.Credential, cfg QualityRetryRuntime, exempt bool) error {
-	// Both explicit and TUI compaction are classified in the audit record.
 	// Reported reasoning can account for most of the billed output, even when
 	// all visible text arrives in one packet.
 	if record.Operation == audit.OperationCompaction || record.ReasoningTokens > 0 {

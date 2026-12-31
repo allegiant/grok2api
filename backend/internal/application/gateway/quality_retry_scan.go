@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
@@ -27,7 +26,6 @@ const (
 	qualityHoldMaxBufferBytes          = 4 << 20
 	qualityBufferLimitRule             = "observation_buffer_limit"
 	qualityEmptyOutputRule             = "empty_output"
-	qualityBareFenceRule               = "bare_tool_code_fence"
 	qualityZeroReasoningToolRule       = "tool_call_zero_reasoning"
 	qualityShortTextRule               = "short_text_zero_reasoning"
 	qualityLateShortTextRule           = "late_short_text_zero_reasoning"
@@ -36,10 +34,8 @@ const (
 
 type qualityScanState struct {
 	continuation                    *continuationSample
-	verifyReport                    bool
 	strictUsage                     bool
 	validCompletion                 bool
-	reportDeltas                    strings.Builder
 	protocol                        string
 	awaitToolChoice                 bool
 	completedTextOnly               bool
@@ -47,8 +43,6 @@ type qualityScanState struct {
 	defaultReasoningEffort          string
 	textDeadline                    time.Time // Set only for native Responses with a known reasoning effort.
 	replyMatch                      qualityReplyMatch
-	revision                        toolRevisionScan
-	fence                           qualityFenceScan
 	finalZeroReasoningOutput        *int64
 	nonTextOutput                   bool // Non-text evidence other than a client tool call or its arguments.
 	clientToolOutput                bool
@@ -79,17 +73,15 @@ type qualityScanState struct {
 	holdExpired                     bool
 	firstVisibleAt                  time.Time
 	lastVisibleAt                   time.Time
-	firstToolAt                     time.Time
 }
 
 type qualityObservation struct {
 	Usage
-	tail                 *qualityTail
-	retryToolChoice      bool
-	resubmissionWindowMS *int64
-	rule                 string
-	minOutputTokens      int64
-	signals              QualityStreamSignals
+	tail            *qualityTail
+	retryToolChoice bool
+	rule            string
+	minOutputTokens int64
+	signals         QualityStreamSignals
 }
 
 func (o qualityObservation) hasCompletedText() bool {
@@ -119,20 +111,15 @@ func (o qualityObservation) isConfirmedContinuationFailure() bool {
 
 func (o qualityObservation) isShortTextRetry() bool {
 	switch o.rule {
-	case qualityShortTextRule, qualityLateShortTextRule, qualityRepeatedShortTextRule, qualityBareFenceRule:
+	case qualityShortTextRule, qualityLateShortTextRule, qualityRepeatedShortTextRule:
 		return true
 	}
 	return false
 }
 
 func (o qualityObservation) LogValue() slog.Value {
-	var toolWindow slog.Attr
-	if o.resubmissionWindowMS != nil {
-		toolWindow = slog.Int64("resubmission_window_ms", *o.resubmissionWindowMS)
-	}
 	return slog.GroupValue(
 		slog.String("rule", o.rule),
-		toolWindow,
 		slog.Bool("reasoning_started", o.signals.ReasoningStarted),
 		slog.Bool("reasoning_delta", o.signals.HasReasoningDelta),
 		slog.Bool("reasoning_snapshot", o.signals.HasReasoningSnapshot),
@@ -160,16 +147,7 @@ func (o qualityObservation) LogValue() slog.Value {
 
 func (s *qualityScanState) classify(sig QualityStreamSignals, cfg QualityRetryRuntime) (QualityVerdict, qualityObservation) {
 	verdict, rule := classifyQualityHold(sig, cfg.MinOutputTokens, cfg.LateTextMinOutputTokens)
-	// Only an explicitly rejected answer warrants delaying genuine reasoning
-	// to check the final call. Diagnostic matches must not delay handoff.
-	checkTool := s.revision.request != nil && s.reasoningExpected && !s.nonTextOutput && !sig.OtherOutput && sig.VisibleTokens == 0
-	if checkTool && !sig.Terminal && s.revision.request.onRepeat == qualityRepeatedSubmissionRule {
-		if verdict == QualityDeliver {
-			verdict, rule = QualityWait, ""
-		}
-	} else if checkTool && sig.Completed && sig.ReasoningExpected && sig.ToolCall {
-		verdict, rule = s.revision.classify(sig, verdict, rule)
-	} else if s.awaitToolChoice && sig.HoldExpired && !sig.Terminal && sig.HasReasoningDelta {
+	if s.awaitToolChoice && sig.HoldExpired && !sig.Terminal && sig.HasReasoningDelta {
 		verdict, rule = QualityDeliver, "reasoning_delta"
 	}
 	// A completed response can spend every output token on private reasoning.
@@ -180,12 +158,6 @@ func (s *qualityScanState) classify(sig QualityStreamSignals, cfg QualityRetryRu
 		verdict, rule = QualityWithhold, qualityEmptyOutputRule
 	}
 	observation := qualityObservation{Usage: s.usage, rule: rule, minOutputTokens: cfg.MinOutputTokens, signals: sig}
-	if rule == qualityRequestedRetryRule && !s.firstToolAt.IsZero() {
-		// Measure the upstream tool events before replay. The client-facing
-		// first token can be only a millisecond away from finalization.
-		ms := time.Since(s.firstToolAt).Milliseconds()
-		observation.resubmissionWindowMS = &ms
-	}
 	// Give an opted-in same-account tool retry priority over a text anomaly.
 	if s.awaitToolChoice && (verdict == QualityDeliver || observation.needsVerification()) && !sig.HoldExpired && !s.clientToolOutput &&
 		!s.nonTextOutput && !sig.OtherOutput && !sig.ToolCall {
@@ -194,9 +166,7 @@ func (s *qualityScanState) classify(sig QualityStreamSignals, cfg QualityRetryRu
 		}
 		observation.retryToolChoice = sig.Completed && s.completedTextOnly && sig.ReasoningTokens > 0
 	}
-	if rule == qualityBareFenceRule {
-		observation.minOutputTokens = 0 // This rule depends on content alone, regardless of length.
-	} else if observation.isShortTextRetry() {
+	if observation.isShortTextRetry() {
 		observation.minOutputTokens = cfg.LateTextMinOutputTokens
 	}
 	return verdict, observation
@@ -328,7 +298,6 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		VisibleTokens:         visible,
 		ReportedTextTokens:    reportedText,
 		CheckPlainText:        checkPlainText,
-		BareToolFence:         s.fence.bare(),
 		LatePlainText:         checkPlainText && s.hasVisibleText && !s.firstVisibleAt.Before(s.textDeadline),
 		MatchesPreviousReply:  checkPlainText && s.replyMatch.matches(s.terminal),
 		ExplicitZeroReasoning: s.finalZeroReasoningOutput != nil || s.completed && s.reportedZeroReasoning && reasoningTokens == 0,
@@ -395,7 +364,7 @@ func ObserveQualityChunk(state *qualityScanState, chunk []byte) {
 		}
 		payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
 		if bytes.Equal(payload, []byte("[DONE]")) {
-			if (state.strictUsage || state.verifyReport) && !state.terminal {
+			if state.strictUsage && !state.terminal {
 				// Responses still owes a terminal event. A bare sentinel
 				// cannot authorize delivery of partial text or arguments.
 				continue
@@ -721,9 +690,6 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		return
 	}
 	if sample := state.continuation; sample != nil {
-		if state.verifyReport && event.Type == "response.output_text.delta" {
-			state.reportDeltas.WriteString(event.Delta)
-		}
 		if state.terminal {
 			sample.invalid = true
 		}
@@ -753,22 +719,7 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 			if sample.metered {
 				sample.finalInputTokens = u.InputTokens
 			}
-			// A missing usage report must not turn an unsupported success
-			// claim into an acceptable answer. Keep passive checks metered.
-			if state.verifyReport && state.reportDeltas.Len() > 0 && len(event.Response.Output) == 0 {
-				// Some final frames contain only usage. Evaluate the actual
-				// text that a client would receive, joining split sentences.
-				sample.inspectConclusion(state.reportDeltas.String(), false)
-			}
-			if (sample.metered || state.verifyReport) && completedAssistantText(event.Response.Output) {
-				if sample.agentAction || sample.evidence != noEvidence {
-					lowCache := false
-					if sample.metered {
-						cached := u.CachedTokens()
-						lowCache = cached != nil && *cached <= 128
-					}
-					sample.inspectAgentText(event.Response.Output, lowCache)
-				}
+			if sample.metered && completedAssistantText(event.Response.Output) {
 				for _, item := range event.Response.Output {
 					if item.Type == "message" {
 						for _, part := range item.Content {
@@ -815,9 +766,6 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		state.noteAggregateRunes(state.contentPartRunes(event.Part))
 	case "response.output_item.added", "response.output_item.done":
 		noteResponsesReasoningItem(state, event.Item)
-		if event.Type == "response.output_item.done" && event.Item.Type != "reasoning" && state.revision.request != nil {
-			state.revision.observe([]qualityResponsesOutputItem{event.Item}, false)
-		}
 		if state.awaitToolChoice && event.Type == "response.output_item.done" && event.Item.Type == "message" {
 			// Some streams only carry usage in response.completed. Accept one
 			// complete assistant message from the item stream in that case.
@@ -841,10 +789,10 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		if state.replyMatch.previous != "" {
 			state.replyMatch.parts = state.replyMatch.advance(state.replyMatch.parts, event.Text)
 		}
-		state.noteAggregateRunes(state.textRunes(event.Text, false))
+		state.noteAggregateRunes(state.textRunes(event.Text))
 	case "response.refusal.done":
 		state.nonTextOutput = true
-		state.noteAggregateRunes(state.textRunes(event.Refusal, false))
+		state.noteAggregateRunes(state.textRunes(event.Refusal))
 	case "response.output_audio.delta", "response.audio.delta", "response.output_audio_transcript.delta", "response.audio_transcript.delta":
 		state.nonTextOutput = true
 		if strings.TrimSpace(event.Delta) != "" {
@@ -868,16 +816,12 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		// non-text output included in the same usage total.
 		state.nonTextOutput = true
 	}
-	if (state.awaitToolChoice || state.revision.request != nil) && event.Type == "response.completed" {
+	if state.awaitToolChoice && event.Type == "response.completed" {
 		if event.Response == nil || event.Response.Status != "" && event.Response.Status != "completed" ||
 			len(event.Response.Error) > 0 && string(event.Response.Error) != "null" {
 			state.awaitToolChoice = false
-			state.revision = toolRevisionScan{}
 		} else if len(event.Response.Output) != 0 {
-			state.revision.observe(event.Response.Output, true)
-			if state.awaitToolChoice {
-				state.completedTextOnly = completedAssistantText(event.Response.Output)
-			}
+			state.completedTextOnly = completedAssistantText(event.Response.Output)
 		}
 	}
 	if event.Response != nil {
@@ -906,9 +850,6 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 	}
 	// The audit reader prefers usage on the event when both envelopes are present.
 	state.observeResponsesUsage(event.Usage, event.Type == "response.completed" || state.strictUsage && event.Type == "response.incomplete")
-	if state.clientToolOutput && state.firstToolAt.IsZero() {
-		state.firstToolAt = time.Now()
-	}
 }
 
 func observeQualityResponsesOutputItem(state *qualityScanState, item qualityResponsesOutputItem, eventType string) int {
@@ -977,9 +918,9 @@ func (s *qualityScanState) contentPartRunes(part qualityResponsesContent) int {
 	}
 	if part.Refusal != "" {
 		s.nonTextOutput = true
-		return s.textRunes(part.Refusal, false)
+		return s.textRunes(part.Refusal)
 	}
-	return s.textRunes(part.Text, false)
+	return s.textRunes(part.Text)
 }
 
 func observeQualityAnthropic(state *qualityScanState, payload []byte) {
@@ -1077,52 +1018,13 @@ func noteVisibleContent(state *qualityScanState, text string) {
 	if text == "" {
 		return
 	}
-	state.visibleRunes += state.textRunes(text, true)
+	state.visibleRunes += state.textRunes(text)
 	if state.hasVisibleText {
 		state.lastVisibleAt = time.Now()
 	}
 }
 
-// Deltas may split the delimiter. Snapshots can repeat it several times.
-// Any actual content in either representation rules out a bare fence.
-type qualityFenceScan struct {
-	candidate  bool
-	deltaTicks int
-	snapshot   bool
-}
-
-func (f *qualityFenceScan) observe(text string, delta bool) {
-	if !f.candidate {
-		return
-	}
-	ticks := 0
-	if delta {
-		ticks = f.deltaTicks
-	}
-	for _, r := range text {
-		switch {
-		case r == '`' && ticks < 3:
-			ticks++
-		case (ticks == 0 || ticks == 3) && unicode.IsSpace(r):
-			continue
-		default:
-			f.candidate = false
-			return
-		}
-	}
-	if delta {
-		f.deltaTicks = ticks
-	} else if ticks == 3 {
-		f.snapshot = true
-	}
-}
-
-func (f qualityFenceScan) bare() bool {
-	return f.candidate && (f.deltaTicks == 3 || f.snapshot)
-}
-
-func (s *qualityScanState) textRunes(text string, delta bool) int {
-	s.fence.observe(text, delta)
+func (s *qualityScanState) textRunes(text string) int {
 	if !s.hasVisibleText && strings.TrimSpace(text) != "" {
 		s.hasVisibleText = true
 		s.firstVisibleAt = time.Now()
