@@ -58,6 +58,7 @@ return 0
 
 var setStickyScript = redisclient.NewScript(`
 local old = redis.call('GET', KEYS[1])
+if ARGV[7] and old ~= ARGV[7] then return 0 end
 if old and old ~= ARGV[1] then redis.call('ZREM', ARGV[3] .. old, KEYS[1]) end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[4])
@@ -653,16 +654,33 @@ func (s *Store) Bind(ctx context.Context, key string, proposedAccountID uint64, 
 }
 
 func (s *Store) Set(ctx context.Context, key string, accountID uint64, expiresAt time.Time) error {
+	_, err := s.setSticky(ctx, key, 0, accountID, expiresAt)
+	return err
+}
+
+func (s *Store) ReplaceSticky(ctx context.Context, key string, expected, next uint64, expiresAt time.Time) (bool, error) {
+	if key == "" || expected == 0 || next == 0 {
+		return false, nil
+	}
+	return s.setSticky(ctx, key, expected, next, expiresAt)
+}
+
+func (s *Store) setSticky(ctx context.Context, key string, expected, accountID uint64, expiresAt time.Time) (bool, error) {
 	ttl := time.Until(expiresAt)
-	if ttl <= 0 {
-		return nil
+	if ttl.Milliseconds() <= 0 {
+		return false, nil
 	}
 	id := strconv.FormatUint(accountID, 10)
 	bindingKey := s.key("sticky", key)
 	accountSetPrefix := s.prefix + "sticky-account:"
 	accountSetKey := accountSetPrefix + id
 	now := time.Now().UTC()
-	return setStickyScript.Run(ctx, s.client, []string{bindingKey, accountSetKey}, id, ttl.Milliseconds(), accountSetPrefix, now.UnixMilli(), expiresAt.UnixMilli(), maxStickyBindingsPerAccount).Err()
+	args := []any{id, ttl.Milliseconds(), accountSetPrefix, now.UnixMilli(), expiresAt.UnixMilli(), maxStickyBindingsPerAccount}
+	if expected != 0 {
+		args = append(args, strconv.FormatUint(expected, 10))
+	}
+	updated, err := setStickyScript.Run(ctx, s.client, []string{bindingKey, accountSetKey}, args...).Uint64()
+	return updated == 1, err
 }
 
 func (s *Store) Unbind(ctx context.Context, key string) error {

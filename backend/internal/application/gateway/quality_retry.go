@@ -482,6 +482,7 @@ type qualityRequest struct {
 	coding           bool
 	largeToolInput   bool
 	preferToolBudget bool
+	newToolTurn      bool
 	shortFollowup    bool
 	handoffFollowup  bool
 	compatTools      bool
@@ -538,10 +539,12 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	// contain a field named "tools" and must not affect the retry policy.
 	results := 0
 	var lastReasoning string
+	hasReasoningHistory := false
 	for _, rawItem := range items {
 		item, _ := rawItem.(map[string]any)
 		kind := jsonNodeString(item["type"])
 		if kind == "reasoning" {
+			hasReasoningHistory = true
 			lastReasoning, _ = item["encrypted_content"].(string)
 		}
 		if kind == "additional_tools" {
@@ -577,7 +580,11 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 				request.handoffFollowup = pairedClientFunctions(payload["tools"], items)
 			} else {
 				// A new user turn following another short assistant message.
-				request.shortFollowup = strings.TrimSpace(previousShortReply(items, 64)) != "" && pairedClientFunctions(payload["tools"], items)
+				short := strings.TrimSpace(previousShortReply(items, 64)) != ""
+				boundary := !hasReasoningHistory && payload["background"] != true && startsAfterAssistant(items)
+				if (short || boundary) && pairedClientFunctions(payload["tools"], items) {
+					request.shortFollowup, request.newToolTurn = short, boundary
+				}
 			}
 		}
 	}

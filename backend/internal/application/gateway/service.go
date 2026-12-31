@@ -220,6 +220,7 @@ type accountModelSyncer interface {
 type Service struct {
 	reasoningOrigins            provider.ReasoningOrigins
 	reasoningRoutes             *resultcache.Cache[reasoningRouteKey, uint64]
+	consoleTurns                *resultcache.Cache[string, consoleTurnSpend]
 	models                      routeResolver
 	audits                      auditRecorder
 	accounts                    *accountapp.Service
@@ -295,6 +296,7 @@ func NewService(models routeResolver, audits auditRecorder, accounts *accountapp
 		modelSyncing:       make(map[uint64]struct{}),
 		continuationPauses: resultcache.New[continuationKey, time.Time](2048, continuationPauseTTL),
 		reasoningRoutes:    resultcache.New[reasoningRouteKey, uint64](2048, continuationWindow),
+		consoleTurns:       resultcache.New[string, consoleTurnSpend](2048, continuationWindow),
 	}
 	service.UpdateMaxAttempts(maxAttempts)
 	return service
@@ -1077,6 +1079,12 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	trackOrigin := preselectedSession != nil && route.UpstreamModel == thinkingRecoveryModel && !qualityHoldEnabled &&
 		(route.Provider == accountdomain.ProviderBuild || route.Provider == accountdomain.ProviderConsole) &&
 		trackReasoningRoute(input, qualityInput, operation)
+	trackTurn := trackOrigin && route.Provider == accountdomain.ProviderConsole && qualityInput.preferToolBudget &&
+		selection.stickyKey != "" && !input.skipQualityHold && path == "/responses"
+	var budgetFrom uint64
+	if trackTurn && reserved == nil && qualityInput.newToolTurn {
+		reserved, budgetFrom = s.reserveConsoleTurn(ctx, selection, qualityInput)
+	}
 	responseStartedAt := startedAt
 	transientRetry := input.GrokTransientRetry
 	pendingToolTurn := qualityHoldEnabled && qualityInput.toolRetryChoice != "" && qualityCrossAccountReplay &&
@@ -1323,6 +1331,14 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				// Account for paid Console turns before releasing the slot and
 				// scheduling a review that might try to use the same balance.
 				pricedConsole := successful && s.recordConsoleSpend(budget, credential, lease.QuotaMode, usage)
+				if trackTurn && successful && !lease.QuotaProbe {
+					if pricedConsole {
+						s.noteConsoleTurn(selection.stickyKey, qualityInput, accountID, usage.CostInUSDTicks)
+					}
+					if budgetFrom != 0 && accountID != budgetFrom {
+						s.commitConsoleTurn(budget, selection.stickyKey, budgetFrom, accountID)
+					}
+				}
 				if credential.Provider == accountdomain.ProviderConsole && s.continuationCheck != nil {
 					s.continuationCheck.consoleActivity(credential.ID, time.Now())
 				}

@@ -43,6 +43,12 @@ type StickySessionRepository interface {
 	DeleteByAccount(ctx context.Context, accountID uint64) error
 }
 
+// StickySessionReplacer changes a live binding only if it is still the one
+// observed before dispatch. A late response cannot overwrite a newer owner.
+type StickySessionReplacer interface {
+	ReplaceSticky(ctx context.Context, key string, expected, next uint64, expiresAt time.Time) (bool, error)
+}
+
 // StickySessionBatchDeleter removes bindings for many accounts using bounded remote
 // batches or a single in-memory scan.
 type StickySessionBatchDeleter interface {

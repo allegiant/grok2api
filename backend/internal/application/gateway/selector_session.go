@@ -115,6 +115,8 @@ func (s *Selector) beginSelectionSessionForKey(ctx context.Context, provider acc
 	modelCoolingCandidates := 0
 	quotaCandidates := 0
 	var earliestRetry time.Time
+	var checkedBinding bool
+	var boundID uint64
 
 	for index, candidate := range values {
 		value := applyHealthSnapshot(candidate.Credential, healthOverrides)
@@ -164,6 +166,22 @@ func (s *Selector) beginSelectionSessionForKey(ctx context.Context, provider acc
 			continue
 		}
 		if quotaWindowExhausted(candidate, quotaConsumed) {
+			// A cache refill can see a durable debit before ConsumeQuota adds
+			// the same delta. Only recheck the active binding, and only when
+			// it was the local delta that crossed zero.
+			if provider == account.ProviderConsole && quotaMode == "console" && candidate.QuotaWindow.Remaining > 0 &&
+				session.stickyKey != "" && s.sticky != nil {
+				if !checkedBinding {
+					checkedBinding = true
+					if id, ok, err := s.sticky.Get(ctx, session.stickyKey, now); err == nil && ok {
+						boundID = id
+					}
+				}
+				if value.ID == boundID && session.confirmConsoleBalance(ctx, candidate, now) {
+					session.normalCandidates = append(session.normalCandidates, index)
+					continue
+				}
+			}
 			quotaCandidates++
 			if candidate.QuotaWindow.ResetAt != nil {
 				earliestRetry = earlierFuture(earliestRetry, *candidate.QuotaWindow.ResetAt, now)

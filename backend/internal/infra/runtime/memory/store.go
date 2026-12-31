@@ -255,6 +255,19 @@ func (s *StickyStore) Set(_ context.Context, affinityKey string, accountID uint6
 	return nil
 }
 
+func (s *StickyStore) ReplaceSticky(_ context.Context, key string, expected, next uint64, expiresAt time.Time) (bool, error) {
+	shard := &s.shards[shardIndex(key)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	now := time.Now()
+	b, ok := shard.bindings[key]
+	if !ok || b.accountID != expected || !now.Before(b.expiresAt) || next == 0 || !now.Before(expiresAt) {
+		return false, nil
+	}
+	shard.bindings[key] = stickyBinding{accountID: next, expiresAt: expiresAt}
+	return true, nil
+}
+
 func pruneStickyBindingsLocked(shard *stickyShard, now time.Time) {
 	if len(shard.bindings) > maxEntriesPerShard() {
 		for key, binding := range shard.bindings {

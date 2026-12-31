@@ -104,14 +104,26 @@ func TestRedisRuntimeStoreIntegration(t *testing.T) {
 	if id, err := store.Bind(ctx, "sticky", 7, time.Now().UTC(), time.Now().UTC().Add(2*time.Minute)); err != nil || id != 42 {
 		t.Fatalf("atomic sticky bind = %d, err = %v", id, err)
 	}
-	if err := store.Set(ctx, "sticky", 7, time.Now().UTC().Add(time.Minute)); err != nil {
+	if changed, err := store.ReplaceSticky(ctx, "sticky", 42, 7, expiresAt); err != nil || !changed {
+		t.Fatalf("replace active sticky = %v, err = %v", changed, err)
+	}
+	if changed, err := store.ReplaceSticky(ctx, "sticky", 42, 9, expiresAt); err != nil || changed {
+		t.Fatalf("stale response changed sticky = %v, err = %v", changed, err)
+	}
+	if err := store.DeleteByAccount(ctx, 42); err != nil {
 		t.Fatal(err)
+	}
+	if id, ok, err := store.Get(ctx, "sticky", time.Now()); err != nil || !ok || id != 7 {
+		t.Fatalf("replacement = %d, %v, %v", id, ok, err)
 	}
 	if err := store.DeleteByAccount(ctx, 7); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok, err := store.Get(ctx, "sticky", time.Now().UTC()); err != nil || ok {
 		t.Fatalf("deleted sticky remains available: ok=%v err=%v", ok, err)
+	}
+	if changed, err := store.ReplaceSticky(ctx, "sticky", 7, 9, expiresAt); err != nil || changed {
+		t.Fatalf("deleted sticky restored = %v, err = %v", changed, err)
 	}
 	batchIDs := make([]uint64, 0, stickyDeletePipelineSize+2)
 	batchKeys := make([]string, 0, stickyDeletePipelineSize+2)
