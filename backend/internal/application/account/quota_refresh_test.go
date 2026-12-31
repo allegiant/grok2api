@@ -1038,6 +1038,48 @@ func TestSyncIncompleteConsoleQuotasMigratesOnlyLegacySnapshot(t *testing.T) {
 	}
 }
 
+func TestConsoleQuotaCatchupDue(t *testing.T) {
+	now := time.Now().UTC()
+	synced := now.Add(-time.Hour)
+	before := now.Add(-6 * time.Hour)
+	reset := now.Add(-2 * time.Minute)
+	recent := now.Add(-30 * time.Second)
+	past := synced.Add(-time.Hour)
+	future := now.Add(time.Hour)
+	for _, tc := range []struct {
+		name      string
+		reset     *time.Time
+		updated   time.Time
+		percent   float64
+		remaining int
+		want      bool
+	}{
+		{"after reset", &reset, synced, 100, 0, true},
+		{"already synced after reset", &past, synced, 100, 0, false},
+		{"settling reset", &recent, synced, 100, 0, false},
+		{"confirmed depleted", &future, reset, 100, 0, false},
+		{"unknown reset", nil, synced, 100, 0, false},
+		{"partial unsynced debit", &future, reset, 90, 1, false},
+		{"unconfirmed zero", &future, reset, 90, 0, true},
+		{"just debited", &future, recent, 90, 0, false},
+		{"no local update", nil, synced, 90, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			windows := []accountdomain.QuotaWindow{
+				{Mode: "console", Total: 10, Remaining: tc.remaining, ResetAt: tc.reset, UpdatedAt: tc.updated, UsagePercent: tc.percent, SyncedAt: &synced, Source: accountdomain.QuotaSourceUpstream},
+				{Mode: "console_image", SyncedAt: &synced, Source: accountdomain.QuotaSourceUpstream},
+				{Mode: "console_video", SyncedAt: &synced, Source: accountdomain.QuotaSourceUpstream},
+			}
+			if got := staleCompleteConsoleUsageSnapshot(windows, before, now); got != tc.want {
+				t.Fatalf("due=%v want %v", got, tc.want)
+			}
+			if staleCompleteConsoleUsageSnapshot(windows[:2], before, now) {
+				t.Fatal("incomplete snapshot belongs to migration")
+			}
+		})
+	}
+}
+
 func TestSyncStaleConsoleQuotasRefreshesOnlyOldCompleteSnapshots(t *testing.T) {
 	ctx := context.Background()
 	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "console-quota-stale.db"))
@@ -1086,6 +1128,14 @@ func TestSyncStaleConsoleQuotasRefreshesOnlyOldCompleteSnapshots(t *testing.T) {
 
 	adapter := &consoleQuotaSnapshotAdapter{}
 	service := NewService(accounts, nil, nil, nil, provider.NewRegistry(adapter), nil, nil)
+	pendingKey := strconv.FormatUint(staleID, 10) + ":console_image"
+	service.quotaRefreshes[pendingKey] = &quotaRefreshState{nextAttemptAt: now.Add(time.Hour)}
+	service.quotaRefreshes[strconv.FormatUint(secondStaleID, 10)+":console"] = &quotaRefreshState{pending: true}
+	if n, failed, _, err := service.SyncStaleConsoleQuotas(ctx, now.Add(-6*time.Hour), 0, 1); err != nil || n != 0 || failed != 0 || adapter.fullCalls.Load() != 0 {
+		t.Fatalf("duplicated pending refresh: n=%d failed=%d err=%v", n, failed, err)
+	}
+	delete(service.quotaRefreshes, pendingKey)
+	delete(service.quotaRefreshes, strconv.FormatUint(secondStaleID, 10)+":console")
 	succeeded, failed, nextAfterID, err := service.SyncStaleConsoleQuotas(ctx, now.Add(-6*time.Hour), 0, 1)
 	if err != nil {
 		t.Fatal(err)

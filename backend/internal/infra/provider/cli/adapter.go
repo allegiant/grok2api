@@ -466,8 +466,13 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		if request.GuardSummaryOnly {
 			report = request.StreamProgressReporter(a.logger, "build_stream_progress")
 		}
+		var heartbeatIdle time.Duration
+		if request.GuardToolResume && request.NormalizedMetadata != nil && request.NormalizedMetadata.FilteredToolReasoning > 0 {
+			heartbeatIdle = settingsdomain.DefaultBuildStreamIdleTimeout
+		}
 		resp.Body = providerstreamidle.WrapResponsesWithOptions(resp.Body, a.config().StreamIdleTimeout, nil, providerstreamidle.ResponsesOptions{
 			GuardSummaryOnly: request.GuardSummaryOnly,
+			HeartbeatIdle:    heartbeatIdle,
 			Report:           report,
 			CheckDelta:       conversation.NativeDeltaGuard(request.Operation),
 		})

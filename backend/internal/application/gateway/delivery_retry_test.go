@@ -498,7 +498,7 @@ func TestHandoffReviewIsolation(t *testing.T) {
 			now := time.Now().Add(-continuationWindow)
 			check := func(k reasoningRouteKey, n int, id string, want bool) {
 				t.Helper()
-				if got := m.observeHandoff(now, target, k, n, id, false); got != want {
+				if got := m.observeHandoff(now, target, k, n, 1, id, false); got != want {
 					t.Fatalf("%s queued=%v, want %v", id, got, want)
 				}
 			}

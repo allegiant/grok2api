@@ -159,6 +159,12 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 			if ok {
 				origin = 0 // An existing session binding takes precedence.
 				if _, eligible := routingCandidateByID(session.values, session.normalCandidates, id); eligible {
+					if route.Provider == account.ProviderBuild && route.UpstreamModel == thinkingRecoveryModel &&
+						request.handoffFollowup && input.Streaming && !input.skipQualityHold && trackReasoningRoute(input, request, operation) {
+						if lease := s.reserveReviewAlternative(ctx, input, session, request, id); lease != nil {
+							return route, session, lease, nil
+						}
+					}
 					return route, session, nil, nil
 				}
 			}

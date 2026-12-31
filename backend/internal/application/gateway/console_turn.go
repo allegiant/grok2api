@@ -146,14 +146,17 @@ func (s *Service) reserveConsoleTurn(ctx context.Context, session *selectionSess
 	return lease, id
 }
 
-func (s *Service) commitConsoleTurn(budget finalizationBudget, key string, from, to uint64) {
-	store := s.selector.sticky.(repository.StickySessionReplacer)
+func (s *Service) commitTurnBinding(budget finalizationBudget, event, key string, from, to uint64) {
+	store, ok := s.selector.sticky.(repository.StickySessionReplacer)
+	if !ok || key == "" {
+		return
+	}
 	ttl, _, _, _ := s.selector.routingConfig()
 	var changed bool
-	err := budget.run("console_turn_binding", finalizationMetadataBudget, func(ctx context.Context) error {
+	err := budget.run(event, finalizationMetadataBudget, func(ctx context.Context) error {
 		var err error
 		changed, err = store.ReplaceSticky(ctx, key, from, to, time.Now().UTC().Add(ttl))
 		return err
 	})
-	s.logger.Info("console_turn_binding", "previous_account_id", from, "account_id", to, "changed", changed, "failed", err != nil)
+	s.logger.Info(event, "previous_account_id", from, "account_id", to, "changed", changed, "failed", err != nil)
 }

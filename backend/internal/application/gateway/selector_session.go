@@ -20,6 +20,7 @@ type selectionSession struct {
 	quotaMode        string
 	stickyKey        string
 	previousBinding  uint64
+	reviewFrom       uint64
 	values           []account.RoutingCandidate
 	quotaConsumed    map[accountQuotaConsumptionKey]int
 	normalCandidates []int
@@ -54,6 +55,8 @@ func (session *selectionSession) switchedBinding(id uint64) bool {
 func (session *selectionSession) switchReason(failure *UpstreamFailure) string {
 	id := session.previousBinding
 	switch {
+	case session.reviewFrom != 0 && session.reviewFrom == id:
+		return "continuation_review"
 	case failure != nil && failure.AccountID == id:
 		return "failed_attempt"
 	case session.staleCandidates[id]:

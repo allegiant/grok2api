@@ -1067,6 +1067,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	quotaMode := s.providers.QuotaMode(route.Provider, route.UpstreamModel)
 	quotaProbeAttempted := false
 	selection := preselectedSession
+	if selection != nil && selection.reviewFrom != 0 {
+		// A later transport error must not immediately return to the account under review.
+		excluded[selection.reviewFrom] = true
+	}
 	if qualityHoldEnabled && selection != nil {
 		// Quality retries must not keep a binding that has not produced reasoning.
 		selection.deferStickyBind = true
@@ -1105,6 +1109,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	inspectAgent = inspectAgent && !reasoningDisabled
 	var agent *agentInspection
 	var deliveryPlan deliveryRetryPlan
+	var idleRetryFrom uint64
 	// Keep the original routing ceiling. During recovery the attempt loop
 	// itself may only run the one call authorized by the last verdict.
 	deliveryBudget := attemptPolicy
@@ -1180,6 +1185,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			SingleAttempt:             deliveryPlan.used > 0,
 			DefaultReasoningSummary:   observeSummaries && qualityInput.defaultSummary && continuationAccount(credential),
 			GuardSummaryOnly:          guarded,
+			GuardToolResume:           guarded && qualityInput.handoffFollowup && qualityCrossAccountReplay && !qualityInput.store && !lease.QuotaProbe,
 			GrokTurnIndex:             input.GrokTurnIndex, GrokRequestID: input.GrokRequestID, TransientRetry: transientRetry,
 			GrokDoomLoopCheck: input.GrokDoomLoopCheck, GrokExactRepetitionCheck: input.GrokExactRepetitionCheck,
 			IdempotencyID: requestKey, Body: body, Streaming: input.Streaming, NormalizeBody: true,
@@ -1248,7 +1254,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			"previous_status", status, "outcome", outcome)
 	}
 	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, observation qualityObservation) *Result {
-		if deliveryPlan.switched && !qualityHoldEnabled && response.StatusCode >= 200 && response.StatusCode < 300 {
+		if deliveryPlan.switched && !qualityHoldEnabled && (selection == nil || selection.reviewFrom == 0) && response.StatusCode >= 200 && response.StatusCode < 300 {
 			_ = selection.bindDeliveredAccount(ctx, credential.ID)
 		}
 		response.ReplayDelivery.Accept()
@@ -1336,7 +1342,14 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 						s.noteConsoleTurn(selection.stickyKey, qualityInput, accountID, usage.CostInUSDTicks)
 					}
 					if budgetFrom != 0 && accountID != budgetFrom {
-						s.commitConsoleTurn(budget, selection.stickyKey, budgetFrom, accountID)
+						s.commitTurnBinding(budget, "console_turn_binding", selection.stickyKey, budgetFrom, accountID)
+					}
+				}
+				if successful && selection != nil && !lease.QuotaProbe {
+					if from := selection.reviewFrom; from != 0 && from != accountID {
+						s.commitTurnBinding(budget, "build_review_binding", selection.stickyKey, from, accountID)
+					} else if idleRetryFrom != 0 && idleRetryFrom != accountID {
+						s.commitTurnBinding(budget, "build_resume_binding", selection.stickyKey, idleRetryFrom, accountID)
 					}
 				}
 				if credential.Provider == accountdomain.ProviderConsole && s.continuationCheck != nil {
@@ -1357,7 +1370,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				if monitor != nil && successful && historyLoss && observeSummaries && trackOrigin && checkSummary &&
 					!lease.QuotaProbe && qualityInput.handoffFollowup && normalizedMetadata.FilteredToolReasoning == normalizedMetadata.FilteredReasoning {
 					s.observeFilteredHandoff(monitor, continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope},
-						reasoningRouteKey{input.ClientKey.ID, qualityInput.lastReasoning}, qualityInput.toolResults)
+						reasoningRouteKey{input.ClientKey.ID, qualityInput.lastReasoning}, qualityInput.toolResults, normalizedMetadata.FilteredToolReasoning)
 				}
 				if monitor != nil && !historyLoss {
 					if successful {
@@ -1952,6 +1965,35 @@ attemptLoop:
 		}
 		var heldObservation qualityObservation
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
+			// A failed Build resume may return only keepalives until its idle
+			// deadline. Never replay a stream containing even one non-comment
+			// event or a request with hosted tools or retained account state.
+			if guardSummaryOnly && qualityInput.handoffFollowup && qualityCrossAccountReplay && !qualityInput.store &&
+				credential.Provider == accountdomain.ProviderBuild && continuationAccount(credential) &&
+				!blockZero && !lease.QuotaProbe && deliveryPlan.used == 0 && attemptPolicy.hasNext(attempt) &&
+				normalizedMetadata.FilteredToolReasoning > 0 && normalizedMetadata.FilteredToolReasoning == normalizedMetadata.FilteredReasoning {
+				next, key := s.reserveIdleResume(ctx, input, qualityInput, selection, excluded, response, normalizedMetadata.FilteredToolReasoning)
+				if next != nil {
+					reserved = next
+					_ = response.Body.Close()
+					failureAttempts.ensureStreamFailureAttempt(credential, responseStartedAt, response, "upstream_stream_idle_timeout")
+					lease.completeSelectorObservation(false)
+					lease.Release()
+					status, pause := streamFailureHealthPenalty("upstream_stream_idle_timeout", Usage{}, holdCfg.IdleAccountCooldown)
+					writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizationHealthBudget)
+					markErr := s.selector.MarkFailureAfterSuccess(writeCtx, credential, status, pause)
+					cancel()
+					if markErr != nil {
+						s.logger.Warn("build_resume_idle_cooldown_failed", "account_id", credential.ID, "error", markErr)
+					}
+					s.logger.Info("build_resume_idle_retry", "request_id", input.RequestID, "account_id", credential.ID,
+						"next_account_id", reserved.Credential.ID)
+					deliveryPlan.used, idleRetryFrom = 1, credential.ID
+					attemptPolicy = routingAttemptPolicy{limit: attempt + 2}
+					idempotencyID, quotaProbeAttempted, toolRetryAvailable = key, true, false
+					continue attemptLoop
+				}
+			}
 			if agent != nil && agent.blocked != "" {
 				// A published summary binds the response ID. Never splice a
 				// replacement into that stream, even if all tools are still held.

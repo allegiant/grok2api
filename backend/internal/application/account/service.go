@@ -4148,11 +4148,11 @@ func (s *Service) SyncIncompleteConsoleQuotas(ctx context.Context) (int, int, er
 	}
 }
 
-// SyncStaleConsoleQuotas refreshes a bounded batch of complete but old /usage
-// snapshots. Active accounts are already refreshed after successful requests;
-// this catch-up covers idle pools without turning a large deployment into a
-// periodic upstream request burst.
+// SyncStaleConsoleQuotas refreshes a bounded batch of complete /usage
+// snapshots. Include depleted accounts that crossed a reset or missed their
+// post-spend refresh, without adding a second worker or bypassing backoff.
 func (s *Service) SyncStaleConsoleQuotas(ctx context.Context, before time.Time, afterID uint64, limit int) (int, int, uint64, error) {
+	now := s.now().UTC()
 	if limit <= 0 || limit > accountTaskBatchSize {
 		limit = 50
 	}
@@ -4180,7 +4180,8 @@ func (s *Service) SyncStaleConsoleQuotas(ctx context.Context, before time.Time, 
 		}
 		for _, value := range values {
 			nextAfterID = value.ID
-			if value.Enabled && value.AuthStatus == accountdomain.AuthStatusActive && staleCompleteConsoleUsageSnapshot(windows[value.ID], before) {
+			if value.Enabled && value.AuthStatus == accountdomain.AuthStatusActive &&
+				staleCompleteConsoleUsageSnapshot(windows[value.ID], before, now) && !s.consoleRefreshPending(value.ID, now) {
 				pending = append(pending, value.ID)
 				if len(pending) == limit {
 					break
@@ -4202,7 +4203,20 @@ func (s *Service) SyncStaleConsoleQuotas(ctx context.Context, before time.Time, 
 	return succeeded, failed, nextAfterID, err
 }
 
-func staleCompleteConsoleUsageSnapshot(windows []accountdomain.QuotaWindow, before time.Time) bool {
+func (s *Service) consoleRefreshPending(id uint64, now time.Time) bool {
+	prefix := strconv.FormatUint(id, 10) + ":"
+	s.quotaRefreshMu.Lock()
+	defer s.quotaRefreshMu.Unlock()
+	for _, mode := range []string{"console", "console_image", "console_video"} {
+		state := s.quotaRefreshes[prefix+mode]
+		if state != nil && (state.pending || state.queued || state.running || now.Before(state.nextAttemptAt)) {
+			return true
+		}
+	}
+	return false
+}
+
+func staleCompleteConsoleUsageSnapshot(windows []accountdomain.QuotaWindow, before, now time.Time) bool {
 	if !completeConsoleUsageSnapshot(windows) {
 		return false
 	}
@@ -4211,6 +4225,21 @@ func staleCompleteConsoleUsageSnapshot(windows []accountdomain.QuotaWindow, befo
 			continue
 		}
 		if window.SyncedAt == nil || window.SyncedAt.Before(before) {
+			return true
+		}
+		if window.Mode != "console" || window.Source != accountdomain.QuotaSourceUpstream || window.Total <= 0 || window.Remaining != 0 {
+			continue
+		}
+		// Only a new upstream snapshot can restore spendable credit. Never
+		// refresh a confirmed zero repeatedly just because resetAt is in the past.
+		if window.ResetAt != nil && window.SyncedAt.Before(*window.ResetAt) &&
+			!now.Before(window.ResetAt.Add(consoleQuotaRefreshMinInterval)) {
+			return true
+		}
+		// Local debits update the balance and timestamp but leave the last
+		// upstream percentage intact. Give the normal refresh time to settle.
+		if window.UsagePercent < 100 && window.UpdatedAt.After(*window.SyncedAt) &&
+			!now.Before(window.UpdatedAt.Add(2*consoleQuotaRefreshMinInterval)) {
 			return true
 		}
 	}

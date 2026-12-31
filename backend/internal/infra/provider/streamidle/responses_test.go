@@ -12,6 +12,84 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/pkg/neterror"
 )
 
+func TestResponsesHeartbeatBudget(t *testing.T) {
+	const beat = ": keepalive\r\n\r\n"
+	const summary = "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"new\"}\n\n"
+	const text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"y\"}\n\n"
+	const tool = "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"x\"}\n\n"
+	for _, tc := range []struct {
+		name    string
+		chunks  []string
+		limited []bool
+	}{
+		{"heartbeat", []string{beat, beat, beat, summary, beat, beat, text, beat + beat}, []bool{false, true, true, false, false, true, false, false}},
+		{"partial event", []string{beat + beat + "data: "}, []bool{false}},
+		{"tool", []string{summary, beat + beat, tool, beat + beat}, []bool{false, true, false, false}},
+		{"lifecycle", []string{"data: {\"type\":\"response.created\"}\n\n", beat + beat}, []bool{false, false}},
+		{"private event", []string{beat + "event: response.doom_loop_check\n\n" + beat}, []bool{false}},
+		{"partial after limit", []string{beat + beat, "data: {"}, []bool{true, true}},
+		{"active summaries", []string{summary, beat, summary, beat, summary, beat}, []bool{false, false, false, false, false, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var src strings.Reader
+			r := WrapResponsesWithOptions(io.NopCloser(&src), 5*time.Minute, nil, ResponsesOptions{
+				GuardSummaryOnly: true, HeartbeatIdle: 2 * time.Minute,
+			}).(*semanticIdleReadCloser)
+			defer r.Close()
+			for i, chunk := range tc.chunks {
+				src.Reset(chunk)
+				if n, err := r.Read(make([]byte, 512)); err != nil || n != len(chunk) {
+					t.Fatalf("read %d = %d %v", i, n, err)
+				}
+				want := 5 * time.Minute
+				if tc.limited[i] {
+					want = 2 * time.Minute
+				}
+				if r.heartbeatLimited != tc.limited[i] || r.remaining > want || r.remaining < want-time.Minute {
+					t.Fatalf("read %d limited=%v remaining=%v want near %v", i, r.heartbeatLimited, r.remaining, want)
+				}
+				var timeout *neterror.IdleTimeoutError
+				onlyComments := errors.As(r.idleErrorLocked(), &timeout) && timeout.HeartbeatOnly
+				wantOnly := tc.name == "heartbeat" && (i == 1 || i == 2) || tc.name == "partial after limit" && i == 0
+				if onlyComments != wantOnly {
+					t.Fatalf("read %d only comments = %v, want %v", i, onlyComments, wantOnly)
+				}
+			}
+		})
+	}
+	for _, opt := range []ResponsesOptions{{HeartbeatIdle: time.Second}, {GuardSummaryOnly: true}, {GuardSummaryOnly: true, HeartbeatIdle: 2 * time.Minute}} {
+		r := WrapResponsesWithOptions(io.NopCloser(strings.NewReader(beat+beat)), time.Minute, nil, opt).(*semanticIdleReadCloser)
+		if _, err := r.Read(make([]byte, 512)); err != nil || r.heartbeatLimited || r.heartbeatIdle != 0 {
+			t.Fatalf("unexpected limit opts=%+v err=%v", opt, err)
+		}
+		r.Close()
+	}
+}
+
+func TestResponsesHeartbeatTimeout(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	body := WrapResponsesWithOptions(reader, 5*time.Second, nil, ResponsesOptions{GuardSummaryOnly: true, HeartbeatIdle: 60 * time.Millisecond})
+	defer body.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, body)
+		done <- err
+	}()
+	if _, err := io.WriteString(writer, ": ping\n\n: ping\n\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		var timeout *neterror.IdleTimeoutError
+		if !errors.Is(err, neterror.ErrUpstreamStreamIdleTimeout) || !errors.As(err, &timeout) || !timeout.HeartbeatOnly {
+			t.Fatalf("got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat limit did not interrupt stalled read")
+	}
+}
+
 func TestResponsesSemanticIdleIgnoresNonGeneratedEvents(t *testing.T) {
 	tests := []struct {
 		name  string

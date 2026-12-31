@@ -74,6 +74,7 @@ type handoffEvidence struct {
 	key        reasoningRouteKey
 	route      uint64
 	results    int
+	filtered   int
 	responseID string
 	at         time.Time
 	job        *continuationJob
@@ -144,7 +145,7 @@ func (st *qualityScanState) zeroWithoutReasoningEvidence() bool {
 // A prior owner's opaque history can stay in every request until the next
 // reasoned turn. Only a verified change of owner and advancing tool results
 // can request an independent probe. Never retry or grade the client's work.
-func (s *Service) observeFilteredHandoff(t *qualityTail, target continuationTarget, key reasoningRouteKey, results int) {
+func (s *Service) observeFilteredHandoff(t *qualityTail, target continuationTarget, key reasoningRouteKey, results, filtered int) {
 	now := time.Now()
 	owner, ok := s.reasoningRoutes.Get(key, now)
 	if !ok || owner == target.id || owner == 0 {
@@ -157,13 +158,13 @@ func (s *Service) observeFilteredHandoff(t *qualityTail, target continuationTarg
 	zero := st.continuation.tool && !st.nonTextOutput && st.zeroWithoutReasoningEvidence()
 	recovered := st.reasoningTokens > 0 || st.continuation.streamedSummary
 	t.mu.Unlock()
-	if valid && (zero || recovered) && s.continuationCheck.observeHandoff(now, target, key, results, id, recovered) {
+	if valid && (zero || recovered) && s.continuationCheck.observeHandoff(now, target, key, results, filtered, id, recovered) {
 		s.logger.Info("continuation_check_queued", "account_id", target.id, "provider", target.provider,
 			"signal", zeroTool, "filtered_handoff", true)
 	}
 }
 
-func (m *continuationMonitor) observeHandoff(now time.Time, t continuationTarget, key reasoningRouteKey, results int, id string, recovered bool) bool {
+func (m *continuationMonitor) observeHandoff(now time.Time, t continuationTarget, key reasoningRouteKey, results, filtered int, id string, recovered bool) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	h, exists := m.history[t.id]
@@ -191,7 +192,7 @@ func (m *continuationMonitor) observeHandoff(now time.Time, t continuationTarget
 	if results <= e.results || id == e.responseID || len(m.queue) >= cap(m.queue)/2 {
 		return false
 	}
-	e.results, e.responseID = results, id
+	e.results, e.filtered, e.responseID = results, filtered, id
 	return m.enqueueLocked(now, t, zeroTool, &h, e)
 }
 

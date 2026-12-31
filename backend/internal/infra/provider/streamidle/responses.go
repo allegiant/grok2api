@@ -55,13 +55,16 @@ type semanticIdleReadCloser struct {
 	idle   time.Duration
 	timer  *time.Timer
 
-	mu         sync.Mutex
-	detector   sseActivityDetector
-	finished   bool
-	timedOut   bool
-	readers    int
-	remaining  time.Duration
-	clockStart time.Time
+	mu                 sync.Mutex
+	detector           sseActivityDetector
+	finished           bool
+	timedOut           bool
+	readers            int
+	remaining          time.Duration
+	clockStart         time.Time
+	heartbeatIdle      time.Duration
+	heartbeatLimited   bool
+	commentsAtProgress int
 
 	providerDeadlineExceeded func() bool
 
@@ -76,6 +79,8 @@ func WrapResponses(body io.ReadCloser, idle time.Duration, cancel context.Cancel
 }
 
 type ResponsesOptions struct {
+	// Optional shorter idle budget for repeated keepalives before any answer or tool.
+	HeartbeatIdle    time.Duration
 	Report           func(string, ResponsesProgress)
 	CheckDelta       func(kind, delta string) error
 	GuardSummaryOnly bool
@@ -91,6 +96,9 @@ func WrapResponsesWithOptions(body io.ReadCloser, idle time.Duration, cancel con
 		return body
 	}
 	r := &semanticIdleReadCloser{inner: body, idle: idle, remaining: idle, cancel: cancel}
+	if opts.GuardSummaryOnly && opts.HeartbeatIdle > 0 && opts.HeartbeatIdle < idle {
+		r.heartbeatIdle = opts.HeartbeatIdle
+	}
 	r.providerDeadlineExceeded = opts.ProviderDeadlineExceeded
 	r.detector.checkDelta = opts.CheckDelta
 	if opts.Report != nil || opts.GuardSummaryOnly {
@@ -160,11 +168,24 @@ func (r *semanticIdleReadCloser) stopClockLocked() {
 	}
 }
 
+// Downstream SSE normalization can drop control events and partial frames.
+// A timeout is replayable only when the original wire had complete comments
+// and nothing else. A read racing with the timeout is ambiguous.
+func (r *semanticIdleReadCloser) idleErrorLocked() error {
+	d := &r.detector
+	if p := d.progress; p != nil && p.guardSummaryOnly && p.Comments >= 2 && p.Skipped == 0 &&
+		!d.nonComment && !d.partialEvent() && !d.overLimit {
+		return &neterror.IdleTimeoutError{HeartbeatOnly: true}
+	}
+	return neterror.ErrUpstreamStreamIdleTimeout
+}
+
 func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 	r.mu.Lock()
 	if r.timedOut {
+		err := r.idleErrorLocked()
 		r.mu.Unlock()
-		return 0, neterror.ErrUpstreamStreamIdleTimeout
+		return 0, err
 	}
 	if err := r.detector.loopErr; err != nil {
 		r.mu.Unlock()
@@ -178,12 +199,13 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 			// The previous read consumed the remaining idle time before
 			// the timer fired. Report here just as for a blocked read.
 			emit := r.detector.progress.snapshot(nil, true, false)
+			err := r.idleErrorLocked()
 			r.mu.Unlock()
 			_ = r.closeInner()
 			if emit != nil {
 				emit()
 			}
-			return 0, neterror.ErrUpstreamStreamIdleTimeout
+			return 0, err
 		}
 	}
 	p := r.detector.progress
@@ -214,12 +236,23 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 			p.stallDeferred = false
 		}
 		r.remaining = r.idle
+		if r.heartbeatIdle > 0 {
+			r.commentsAtProgress = p.Comments
+			r.heartbeatLimited = false
+		}
 		if r.readers > 0 && !r.finished {
 			r.clockStart = time.Now()
 			if r.timer != nil {
 				r.timer.Reset(r.remaining)
 			}
 		}
+	} else if n > 0 && err == nil && !r.finished && r.heartbeatIdle > 0 && !r.heartbeatLimited &&
+		p.guardSummaryOnly && p.Skipped == 0 && p.Terminal == "" && !p.Done &&
+		(!r.detector.nonComment || p.summaryOnly()) && p.Comments-r.commentsAtProgress >= 2 && !r.detector.partialEvent() {
+		// Measure from the previous useful event, not the second keepalive.
+		// The normal clock still excludes time spent writing to the client.
+		r.heartbeatLimited = true
+		r.remaining = max(0, r.remaining-(r.idle-r.heartbeatIdle))
 	}
 	// Only classify a deadline that already interrupted the read. Keep the
 	// original error and let the gateway review/reroute a summary-only turn.
@@ -248,6 +281,12 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 		r.stopClockLocked()
 	}
 	timedOut := r.timedOut
+	if timedOut {
+		if n > 0 {
+			r.detector.nonComment = true
+		}
+		err = r.idleErrorLocked()
+	}
 	emit := p.snapshot(err, timedOut, false)
 	r.mu.Unlock()
 	if loopErr != nil {
@@ -257,9 +296,6 @@ func (r *semanticIdleReadCloser) Read(buffer []byte) (int, error) {
 		emit()
 	}
 
-	if timedOut {
-		return n, neterror.ErrUpstreamStreamIdleTimeout
-	}
 	return n, err
 }
 
@@ -306,6 +342,7 @@ type sseActivityDetector struct {
 	eventBytes int
 	overLimit  bool
 	firstLine  bool
+	nonComment bool
 }
 
 func (d *sseActivityDetector) partialEvent() bool {
@@ -347,6 +384,9 @@ func (d *sseActivityDetector) Observe(chunk []byte) bool {
 }
 
 func (d *sseActivityDetector) observeLine(line []byte) {
+	if len(line) > 0 && (line[0] != ':' || bytes.IndexByte(line, '\r') >= 0) {
+		d.nonComment = true
+	}
 	d.eventBytes += len(line)
 	if d.eventBytes > MaxResponsesEventBytes {
 		d.overLimit = true

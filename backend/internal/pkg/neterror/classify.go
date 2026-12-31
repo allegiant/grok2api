@@ -114,11 +114,13 @@ func IsUpstreamOutputLoop(err error) bool {
 	return errors.Is(err, ErrUpstreamOutputLoop)
 }
 
-// IdleTimeoutError retains whether any response bytes arrived before an idle
+// IdleTimeoutError retains whether any response data arrived before an idle
 // deadline. A zero-byte idle may use the long account cooldown; a partial
 // response should receive only the ordinary transient failure penalty.
 type IdleTimeoutError struct {
 	DataObserved bool
+	// HeartbeatOnly is set by the raw SSE reader before any event rewriting.
+	HeartbeatOnly bool
 }
 
 func (e *IdleTimeoutError) Error() string { return ErrUpstreamStreamIdleTimeout.Error() }
