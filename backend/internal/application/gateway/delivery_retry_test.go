@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
@@ -322,8 +324,135 @@ func (a filteredDeliveryAdapter) Definition() provider.Definition {
 	return testConversationDefinition(a.route)
 }
 func (a filteredDeliveryAdapter) ForwardResponse(ctx context.Context, r provider.ResponseResourceRequest) (*provider.Response, error) {
-	r.Body = r.FilterReasoningHistory(r.Body, provider.ReasoningOwner(r.Credential, string(a.route)), nil)
-	return a.agentProtocolAdapter.ForwardResponse(ctx, r)
+	owner := provider.ReasoningOwner(r.Credential, string(a.route))
+	r.Body = r.FilterReasoningHistory(r.Body, owner, nil)
+	response, err := a.agentProtocolAdapter.ForwardResponse(ctx, r)
+	if err == nil && response.StatusCode == 200 {
+		response.Body = r.ObserveReasoning(response.Body, owner)
+	}
+	return response, err
+}
+
+func TestDeliveredReasoningAffinity(t *testing.T) {
+	const old = `{"type":"reasoning","encrypted_content":"first-item"}`
+	const latest = `{"type":"reasoning","encrypted_content":"last-item"}`
+	for _, route := range []string{"Build", "Console"} {
+		t.Run(route, func(t *testing.T) {
+			f, ids, a := deliveryFixture(t, route)
+			s := f.service
+			p := account.ProviderBuild
+			if route == "Console" {
+				p = account.ProviderConsole
+			}
+			s.providers = provider.NewRegistry(filteredDeliveryAdapter{a, p})
+			s.ConfigureZeroReasoningBlock(false)
+			var logs bytes.Buffer
+			s.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
+			bind := func(seed string, id uint64) {
+				t.Helper()
+				key := resolveBuildSessionIdentity(f.key.ID, account.ProviderBuild, thinkingRecoveryModel, "", seed, nil)
+				if err := s.selector.sticky.Set(t.Context(), stickySessionKey(key.affinityKey), id, time.Now().Add(time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run := func(seed, body, out, code string, id uint64) {
+				t.Helper()
+				wire := continuationSSE(seed, out, 0)
+				a.responses[id] = []scriptedBuildResponse{{status: 200, body: wire}}
+				n := len(a.requests)
+				res, err := s.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: route + "/grok-4.7",
+					Streaming: true, PromptCacheSeed: seed, RequestID: seed, Body: []byte(body)})
+				if err != nil {
+					t.Fatalf("%s: %v", seed, err)
+				}
+				data, err := io.ReadAll(res.Body)
+				res.Finalize(Usage{Reported: true, InputTokens: 32200, OutputTokens: 350, ReasoningTokensReported: true}, seed, code)
+				res.Body.Close()
+				if err != nil || string(data) != wire || len(a.requests) != n+1 || a.requests[n].Credential.ID != id {
+					t.Fatalf("%s: want account %d once, got %v, err %v", seed, id, a.Attempts(), err)
+				}
+			}
+			// An existing binding beats ranking. A later request with a new
+			// session key should retain the account that delivered its history.
+			bind("initial", ids[1])
+			run("initial", toolHandoffBody(1), old+","+latest+","+continuationCall, "", ids[1])
+			history := strings.Replace(toolHandoffBody(2), `"input":[`, `"input":[`+old+","+latest+",", 1)
+			run("rotated", history, continuationCall, "", ids[1])
+			if !bytes.Contains(a.requests[1].Body, []byte(latest)) {
+				t.Fatal("lost known reasoning on rotated session")
+			}
+			bind("bound", ids[0])
+			run("bound", history, continuationCall, "", ids[0])
+			if bytes.Contains(a.requests[2].Body, []byte(latest)) || a.requests[2].NormalizedMetadata.FilteredReasoning != 2 {
+				t.Fatal("binding conflict bypassed ownership checks")
+			}
+			// Session guidance must not apply to a newer, unknown item.
+			run("unknown", strings.Replace(history, "last-item", "not-observed", 1), continuationCall, "", ids[0])
+			bind("interrupted", ids[1])
+			const dropped = `{"type":"reasoning","encrypted_content":"not-delivered"}`
+			run("interrupted", toolHandoffBody(1), dropped+","+continuationCall, "client_stream_interrupted", ids[1])
+			run("after-interrupt", strings.Replace(history, "last-item", "not-delivered", 1), continuationCall, "", ids[0])
+			// A model-specific cooldown must still take effect immediately.
+			if err := s.selector.MarkModelAccessDenied(t.Context(), account.Credential{ID: ids[1], Provider: p}, thinkingRecoveryModel, time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			run("cooling", history, continuationCall, "", ids[0])
+			key := reasoningRouteKey{f.key.ID + 1, inspectQualityRequest([]byte(history), 8).lastReasoning}
+			if _, ok := s.reasoningRoutes.Get(key, time.Now()); ok {
+				t.Fatal("session hint leaked between clients")
+			}
+			if strings.Contains(logs.String(), "last-item") || !strings.Contains(logs.String(), `"filtered_reasoning":2`) {
+				t.Fatal("expected redacted filter counts")
+			}
+		})
+	}
+}
+
+func TestFilteredHistoryDelivery(t *testing.T) {
+	const lost = `{"type":"reasoning","encrypted_content":"lost"},`
+	for _, route := range []string{"Build", "Console"} {
+		for _, tc := range []struct{ name, body, output string }{
+			{"tool", toolHandoffBody(211), continuationCall},
+			{"chat", `{"model":"grok-4.7","stream":true,"reasoning":{"effort":"high","summary":"concise"},"input":[{"role":"user","content":"go on"}]}`, strings.Replace(continuationText, "done", strings.Repeat("ok ", 110), 1)},
+			{"false pass", verificationRequest("Run go test ./...", true), strings.Replace(continuationText, "done", "Tests passed.", 1)},
+		} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				f, ids, a := deliveryFixture(t, route)
+				f.service.ConfigureZeroReasoningBlock(false)
+				f.service.UpdateMaxAttempts(1)
+				p := account.ProviderBuild
+				if route == "Console" {
+					p = account.ProviderConsole
+				}
+				f.service.providers = provider.NewRegistry(filteredDeliveryAdapter{a, p})
+				body := strings.Replace(tc.body, `"input":[`, `"input":[`+strings.Repeat(lost, 7), 1)
+				wire := continuationSSE("filtered", tc.output, 0)
+				a.responses[ids[0]] = []scriptedBuildResponse{{status: 200, body: wire}}
+				res, err := f.service.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: route + "/grok-4.7",
+					Streaming: true, RequestID: "filtered", Body: []byte(body)})
+				if tc.name == "false pass" {
+					var failure *UpstreamFailure
+					if res != nil || !errors.As(err, &failure) || failure.Code != string(unverifiedTestPass) {
+						t.Fatalf("verification guard bypassed: %v", err)
+					}
+				} else {
+					if err != nil {
+						t.Fatal(err)
+					}
+					data, err := io.ReadAll(res.Body)
+					res.Finalize(Usage{Reported: true, InputTokens: 32200, OutputTokens: 350, ReasoningTokensReported: true}, "filtered", "")
+					res.Body.Close()
+					if err != nil || string(data) != wire {
+						t.Fatalf("output changed: %v", err)
+					}
+				}
+				m := f.service.continuationCheck
+				if len(a.requests) != 1 || a.requests[0].NormalizedMetadata.FilteredReasoning != 7 || len(m.history) != 0 || len(m.queue) != 0 {
+					t.Fatalf("unexpected replay or account attribution: attempts %v, history %d, queue %d", a.Attempts(), len(m.history), len(m.queue))
+				}
+			})
+		}
+	}
 }
 
 func TestDeliveryRetryFilteredToolHistory(t *testing.T) {
@@ -352,6 +481,8 @@ func TestDeliveryRetryFilteredToolHistory(t *testing.T) {
 					p = account.ProviderConsole
 				}
 				f.service.providers = provider.NewRegistry(filteredDeliveryAdapter{a, p})
+				var logs bytes.Buffer
+				f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
 				if tc.owner >= 0 {
 					owner := provider.ReasoningOwner(account.Credential{ID: ids[tc.owner]}, string(p))
 					observed := f.service.reasoningOrigins.Observe(io.NopCloser(strings.NewReader(`{"output":[`+newer+`]}`)), owner, false)
@@ -388,6 +519,28 @@ func TestDeliveryRetryFilteredToolHistory(t *testing.T) {
 					if !bytes.Contains(req.Body, []byte(receipts)) || bytes.Contains(req.Body, []byte(old)) || bytes.Contains(req.Body, []byte(newer)) != (tc.owner == tc.calls[i]) {
 						t.Fatalf("incorrect filter or modified tool history on attempt %d", i+1)
 					}
+				}
+				var blocked int
+				for line := range strings.Lines(logs.String()) {
+					if !strings.Contains(line, `"msg":"response_delivery_blocked"`) {
+						continue
+					}
+					filtered := 2
+					if tc.owner == tc.calls[blocked] {
+						filtered--
+					}
+					blocked++
+					if !strings.Contains(line, fmt.Sprintf(`"filtered_tool_reasoning":%d`, filtered)) ||
+						!strings.Contains(line, fmt.Sprintf(`"attempt":%d`, blocked)) ||
+						strings.Contains(line, "encrypted_content") || strings.Contains(line, "received") {
+						t.Fatalf("wrong filter diagnostic on attempt %d: %s", blocked, line)
+					}
+				}
+				if blocked != len(tc.calls)-1 {
+					t.Fatalf("logged %d blocks for %d attempts", blocked, len(tc.calls))
+				}
+				if m := f.service.continuationCheck; len(m.queue) > 0 || len(m.history) > 0 {
+					t.Fatalf("filtered history affected account reviews: %d pending, %d tracked", len(m.queue), len(m.history))
 				}
 			})
 		}

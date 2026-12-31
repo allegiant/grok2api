@@ -750,7 +750,6 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 				u = event.Usage
 			}
 			sample.metered = u != nil && u.InputTokens > 0 && u.OutputTokens > 0 && event.Response.Model == thinkingRecoveryModel
-			sample.eligible = sample.metered && u.InputTokens >= 25000
 			if sample.metered {
 				sample.finalInputTokens = u.InputTokens
 			}
@@ -778,7 +777,7 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 					}
 				}
 			}
-			if sample.eligible && u.OutputTokensDetails.ReasoningTokens != nil && *u.OutputTokensDetails.ReasoningTokens >= 0 {
+			if sample.metered && u.OutputTokensDetails.ReasoningTokens != nil && *u.OutputTokensDetails.ReasoningTokens >= 0 {
 				for _, item := range event.Response.Output {
 					if item.Type == "function_call" && item.CallID != "" && item.Name != "" &&
 						item.Arguments != nil && (item.Status == "" || item.Status == "completed") {

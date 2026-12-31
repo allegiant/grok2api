@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"math"
@@ -476,6 +477,7 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 }
 
 type qualityRequest struct {
+	lastReasoning    [32]byte
 	standalone       bool
 	store            bool
 	checkSummary     bool
@@ -551,9 +553,13 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	// inspect additional_tools items; arbitrary user/schema objects may also
 	// contain a field named "tools" and must not affect the retry policy.
 	results := 0
+	var lastReasoning string
 	for _, rawItem := range items {
 		item, _ := rawItem.(map[string]any)
 		kind := jsonNodeString(item["type"])
+		if kind == "reasoning" {
+			lastReasoning, _ = item["encrypted_content"].(string)
+		}
 		if kind == "additional_tools" {
 			request.observeTools(item["tools"])
 			continue
@@ -565,6 +571,9 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 		}
 	}
 	request.hasToolResult = results > 0
+	if lastReasoning != "" && !request.hosted && !request.store && payload["conversation"] == nil && payload["previous_response_id"] == nil {
+		request.lastReasoning = sha256.Sum256([]byte(lastReasoning))
+	}
 	if request.declaresFunction && !request.hosted && !request.store {
 		if action := requestedAgentAction(payload, items); action != "" {
 			request.agentAction = true
@@ -590,8 +599,10 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 			}
 		}
 	}
-	if results >= 64 && request.preferToolBudget {
-		request.longToolHistory = true
+	// History volume affects capacity planning only. A short conversation
+	// with paired client calls has the same evidence as a long one.
+	request.longToolHistory = results >= 64 && request.preferToolBudget
+	if request.hasToolResult && request.preferToolBudget {
 		if choice := payload["tool_choice"]; choice == nil || choice == "auto" {
 			if request.afterToolResult {
 				// Only the background monitor can use this signal, and only
@@ -599,7 +610,7 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 				request.handoffFollowup = pairedClientFunctions(payload["tools"], items)
 			} else {
 				// A new user turn following another short assistant message.
-				request.shortFollowup = strings.TrimSpace(previousShortReply(items, 64)) != ""
+				request.shortFollowup = strings.TrimSpace(previousShortReply(items, 64)) != "" && pairedClientFunctions(payload["tools"], items)
 			}
 		}
 	}

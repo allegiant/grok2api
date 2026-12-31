@@ -98,7 +98,8 @@ func TestReasoningOriginBoundaries(t *testing.T) {
 }
 
 func TestUnverifiedSummaryBeforeToolResult(t *testing.T) {
-	req := ResponseResourceRequest{ReasoningOrigins: &ReasoningOrigins{}}
+	meta := &NormalizedRequestMetadata{}
+	req := ResponseResourceRequest{ReasoningOrigins: &ReasoningOrigins{}, NormalizedMetadata: meta}
 	plan := strings.Repeat("旧计划", 1700)
 	old := `{"type":"reasoning","encrypted_content":"old","summary":[{"type":"summary_text","text":"` + plan + `"}]}`
 	const recent = `{"type":"reasoning","encrypted_content":"latest","summary":[{"type":"summary_text","text":"unfinished work"}]}`
@@ -119,6 +120,9 @@ func TestUnverifiedSummaryBeforeToolResult(t *testing.T) {
 			body := []byte(`{"input":[` + strings.Join(history, ",") + `]}`)
 			var logs bytes.Buffer
 			got := req.FilterReasoningHistory(body, "console:team:b", slog.New(slog.NewJSONHandler(&logs, nil)))
+			if meta.FilteredReasoning != 15 || meta.FilteredToolReasoning != 14 {
+				t.Fatalf("lost reasoning counts: %+v", meta)
+			}
 			var parsed struct{ Input []json.RawMessage }
 			if err := json.Unmarshal(got, &parsed); err != nil || len(parsed.Input) != 6 ||
 				string(parsed.Input[0]) != user || string(parsed.Input[1]) != assistant ||
@@ -140,6 +144,13 @@ func TestUnverifiedSummaryBeforeToolResult(t *testing.T) {
 	// Text or nested data resembling an output must not affect non-tool history.
 	ordinary := []byte(`{"input":[` + old + `,{"role":"user","content":"function_call_output","metadata":{"type":"function_call_output","call_id":"c"}}]}`)
 	got := req.FilterReasoningHistory(ordinary, "build:team:a", nil)
+	if meta.FilteredReasoning != 1 || meta.FilteredToolReasoning != 0 {
+		t.Fatalf("ordinary chat inherited tool count: %+v", meta)
+	}
+	req.FilterReasoningHistory([]byte(`{"input":"hello"}`), "build:team:b", nil)
+	if meta.FilteredReasoning != 0 || meta.FilteredToolReasoning != 0 {
+		t.Fatalf("later attempt inherited lost history: %+v", meta)
+	}
 	if !bytes.Contains(got, []byte(plan)) || bytes.Contains(got, []byte("encrypted_content")) {
 		t.Fatal("lost readable summary outside tool history or retained opaque reasoning")
 	}

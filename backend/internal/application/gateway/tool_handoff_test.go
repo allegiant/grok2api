@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -236,7 +237,8 @@ func TestToolHandoffReviewScope(t *testing.T) {
 		want bool
 	}{
 		{body, true},
-		{toolHandoffBody(63), false},
+		{toolHandoffBody(1), true},
+		{toolHandoffBody(0), false},
 		{toolFollowupBody(565), false},
 		{strings.Replace(body, `"auto"`, `"none"`, 1), false},
 		{strings.Replace(body, `"auto"`, `"required"`, 1), false},
@@ -254,11 +256,12 @@ func TestToolHandoffReviewScope(t *testing.T) {
 
 func TestToolHandoffReview(t *testing.T) {
 	for _, p := range []account.Provider{account.ProviderBuild, account.ProviderConsole} {
-		for _, name := range []string{"same", "402", "empty_window"} {
+		for _, scenario := range []string{"same", "402", "empty_window", "blocked_402", "blocked_empty_window"} {
+			name, blocked := strings.CutPrefix(scenario, "blocked_")
 			if name == "empty_window" && p != account.ProviderConsole {
 				continue
 			}
-			t.Run(string(p)+"/"+name, func(t *testing.T) {
+			t.Run(string(p)+"/"+scenario, func(t *testing.T) {
 				ctx := t.Context()
 				first := scriptedBuildResponse{status: 200, body: referenceDelta + continuationSSE("first", continuationCall, 79)}
 				stop := scriptedBuildResponse{status: 200, body: continuationSSE("stop", continuationText, 0)}
@@ -319,11 +322,25 @@ func TestToolHandoffReview(t *testing.T) {
 				var logs bytes.Buffer
 				f.service.SetLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
 				f.service.ConfigureContinuationCheck("cooldown")
+				if blocked {
+					f.service.ConfigureZeroReasoningBlock(true)
+					f.service.UpdateMaxAttempts(len(ids))
+					if name == "empty_window" {
+						f.service.UpdateMaxAttempts(1)
+					}
+				}
 				for i, id := range turns {
 					if name == "empty_window" && i > 0 {
 						setBalance(ids[0], 2-i)
 					}
 					res, err := f.service.CreateResponse(ctx, Input{ClientKey: f.key, PublicModel: model, Streaming: true, PromptCacheSeed: "test-private-session", RequestID: id, Body: []byte(toolHandoffBody(564 + i))})
+					if blocked && id == "stop" {
+						var failure *UpstreamFailure
+						if res != nil || !errors.As(err, &failure) || failure.Code != "zero_reasoning" {
+							t.Fatalf("expected blocked handoff, got %v", err)
+						}
+						break
+					}
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -342,16 +359,27 @@ func TestToolHandoffReview(t *testing.T) {
 					}
 					return
 				}
-				if len(attempts) != 3 || attempts[0] != ids[0] || attempts[1] != ids[0] || attempts[2] != ids[1] || len(queue) != 1 {
+				if len(attempts) != 3 || attempts[0] != ids[0] || attempts[1] != ids[0] || attempts[2] != ids[1] {
 					t.Fatalf("attempts %v, queued %d: %s", attempts, len(queue), logs.String())
-				}
-				job := <-queue
-				if job.target.id != ids[1] || job.signal != shortFollowupStop {
-					t.Fatalf("reviewed wrong account or signal %+v", job)
 				}
 				wantReason := `"previous_status":402`
 				if name == "empty_window" {
 					wantReason = `"reason":"quota_exhausted"`
+				}
+				if blocked {
+					_, line, ok := strings.Cut(logs.String(), `"msg":"response_delivery_blocked"`)
+					line, _, _ = strings.Cut(line, "\n")
+					if !ok || !strings.Contains(line, wantReason) || !strings.Contains(line, `"outcome":"blocked"`) || strings.Contains(logs.String(), "test-private-session") {
+						t.Fatalf("missing blocked handoff diagnosis: %s", line)
+					}
+					return
+				}
+				if len(queue) != 1 {
+					t.Fatalf("queued %d reviews", len(queue))
+				}
+				job := <-queue
+				if job.target.id != ids[1] || job.signal != shortFollowupStop {
+					t.Fatalf("reviewed wrong account or signal %+v", job)
 				}
 				if !strings.Contains(logs.String(), wantReason) || !strings.Contains(logs.String(), `"outcome":"text_only"`) || strings.Contains(logs.String(), "test-private-session") {
 					t.Errorf("unexpected diagnostic %s", logs.String())

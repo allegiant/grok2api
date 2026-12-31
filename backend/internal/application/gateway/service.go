@@ -222,6 +222,7 @@ type accountModelSyncer interface {
 // Service handles model routing, account selection, failover, and audit finalization.
 type Service struct {
 	reasoningOrigins            provider.ReasoningOrigins
+	reasoningRoutes             *resultcache.Cache[reasoningRouteKey, uint64]
 	models                      routeResolver
 	audits                      auditRecorder
 	accounts                    *accountapp.Service
@@ -296,6 +297,7 @@ func NewService(models routeResolver, audits auditRecorder, accounts *accountapp
 		rateLimits: make(map[string]teamModelRateLimit), rateLimitTeams: make(map[uint64]teamRateLimitObservation),
 		modelSyncing:       make(map[uint64]struct{}),
 		continuationPauses: resultcache.New[continuationKey, time.Time](2048, continuationPauseTTL),
+		reasoningRoutes:    resultcache.New[reasoningRouteKey, uint64](2048, continuationWindow),
 	}
 	service.UpdateMaxAttempts(maxAttempts)
 	return service
@@ -1086,7 +1088,11 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	var lastErr error
 	var lastFailure *UpstreamFailure
 	failureAttempts := newFailureAttemptRecorder(http.MethodPost, path)
-	normalizedMetadata := &provider.NormalizedRequestMetadata{}
+	var normalizedMetadata *provider.NormalizedRequestMetadata
+	var reasoningTrace *provider.ReasoningTrace
+	trackOrigin := preselectedSession != nil && route.UpstreamModel == thinkingRecoveryModel && !qualityHoldEnabled &&
+		(route.Provider == accountdomain.ProviderBuild || route.Provider == accountdomain.ProviderConsole) &&
+		trackReasoningRoute(input, qualityInput, auditOperation)
 	responseStartedAt := startedAt
 	transientRetry := input.GrokTransientRetry
 	pendingToolTurn := qualityHoldEnabled && qualityInput.toolRetryChoice != "" && qualityCrossAccountReplay &&
@@ -1141,6 +1147,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		return true
 	}
 	forwardResponse := func(lease *accountLease, credential accountdomain.Credential, billing *accountdomain.Billing, body []byte, requestKey string) (*provider.Response, error) {
+		normalizedMetadata = &provider.NormalizedRequestMetadata{}
+		if trackOrigin {
+			reasoningTrace = &provider.ReasoningTrace{}
+		}
 		started := time.Now()
 		responseStartedAt = started
 		lease.markSelectorUpstreamStarted()
@@ -1180,6 +1190,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			Method: http.MethodPost, Path: path, Model: route.UpstreamModel,
 			PromptCacheKey: input.PromptCacheKey, ReasoningReplayKey: reasoningReplayKey,
 			ReasoningOrigins:          &s.reasoningOrigins,
+			ReasoningTrace:            reasoningTrace,
 			AllowClientToolCacheRoute: input.AllowClientToolCacheRoute,
 			ClientFunctionsOnly:       deliveryPlan.used > 0 || pendingToolTurn || agent != nil && (agent.peek || agentRetried),
 			InspectConversation:       inspect,
@@ -1212,6 +1223,8 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			"status_code", statusCode,
 			"reasoning_effort", normalizedMetadata.ReasoningEffort,
 			"default_reasoning_effort", normalizedMetadata.DefaultReasoningEffort,
+			"filtered_reasoning", normalizedMetadata.FilteredReasoning,
+			"filtered_tool_reasoning", normalizedMetadata.FilteredToolReasoning,
 			"adapter_error", err != nil,
 		)
 		err = failureAttempts.captureResponse(credential, started, response, err)
@@ -1242,6 +1255,17 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		timing.markCredential(time.Since(started))
 		return result, err
 	}
+	toolHandoff := func(outcome string) slog.Attr {
+		previous := selection.previousBinding
+		status := 0
+		if lastFailure != nil && lastFailure.AccountID == previous {
+			status = lastFailure.HTTPStatus
+		}
+		return slog.Group("tool_handoff",
+			"previous_account_id", previous, "reason", selection.switchReason(lastFailure),
+			"previous_status", status, "outcome", outcome,
+			"action_detected", qualityInput.agentAction, "prefix_checked", agent != nil && agent.peek)
+	}
 	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, observation qualityObservation) *Result {
 		if deliveryPlan.switched && !qualityHoldEnabled && response.StatusCode >= 200 && response.StatusCode < 300 {
 			_ = selection.bindDeliveredAccount(ctx, credential.ID)
@@ -1250,11 +1274,14 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		accountID := credential.ID
 		body := &finalizingBody{ReadCloser: response.Body}
 		var monitor *qualityTail
+		// Missing history changes the input. Keep delivery checks and
+		// transport health independent of account quality observations.
+		historyLoss := normalizedMetadata.FilteredReasoning > 0
 		checkSummary := qualityInput.checkSummary || normalizedMetadata.DefaultedReasoningSummary
 		buildRequired := credential.Provider == accountdomain.ProviderBuild && qualityInput.explicitFunction
 		if agent != nil && agent.monitor != nil && response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
 			monitor = agent.monitor
-		} else if observeSummaries && (checkSummary || buildRequired) &&
+		} else if observeSummaries && (checkSummary || qualityInput.explicitFunction) &&
 			continuationAccount(credential) &&
 			response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
 			sample := newSample(lease)
@@ -1266,7 +1293,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			body.ReadCloser = monitor
 		}
 		// A reasoned reply can deliver all visible text in a single chunk.
-		skipSpeedPenalty := input.ThinkingRecovery || input.ForcedEgressNodeID != 0 || observation.signals.HasThinking || observation.signals.ReasoningTokens > 0 ||
+		skipSpeedPenalty := historyLoss || input.ThinkingRecovery || input.ForcedEgressNodeID != 0 || observation.signals.HasThinking || observation.signals.ReasoningTokens > 0 ||
 			(observation.rule == qualityBufferLimitRule || observation.signals.Terminal || observation.signals.HoldExpired) && !observation.hasTextForPenalty()
 		var once sync.Once
 		finalize := func(usage Usage, responseID, errorCode string) {
@@ -1278,6 +1305,9 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				// HTTP 状态码保留线上真实值；流在 2xx 响应头之后失败时由 errorCode
 				// 决定最终结果，避免把协议状态与业务结果混为一谈。
 				successful := auditRequestSucceeded(response.StatusCode, errorCode)
+				if item := reasoningTrace.Last(); successful && item != nil && !lease.QuotaProbe {
+					s.reasoningRoutes.Set(reasoningRouteKey{input.ClientKey.ID, *item}, credential.ID, time.Now())
+				}
 				lease.completeSelectorObservation(successful)
 				if successful && input.Streaming && operation == audit.OperationResponses && usage.Reported &&
 					(route.Provider == accountdomain.ProviderBuild || route.Provider == accountdomain.ProviderConsole) &&
@@ -1303,15 +1333,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				}
 				var initialQuality, finalQuality, retryOutcome, handoff slog.Attr
 				if qualityInput.afterToolResult && selection.switchedBinding(accountID) {
-					previous := selection.previousBinding
-					status := 0
-					if lastFailure != nil && lastFailure.AccountID == previous {
-						status = lastFailure.HTTPStatus
-					}
-					handoff = slog.Group("tool_handoff",
-						"previous_account_id", previous, "reason", selection.switchReason(lastFailure),
-						"previous_status", status, "outcome", agentRetryOutcome(monitor, successful),
-						"action_detected", qualityInput.agentAction, "prefix_checked", agent != nil && agent.peek)
+					handoff = toolHandoff(agentRetryOutcome(monitor, successful))
 				}
 				if agentRetried {
 					retryOutcome = slog.String("agent_turn_retry_outcome", agentRetryOutcome(monitor, successful))
@@ -1324,8 +1346,10 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					if final.rule != "" {
 						finalQuality = slog.Any("quality_final", final)
 					}
-					s.scheduleQualityVerification(ctx, input.RequestID, credential, final)
-				} else if successful && observation.rule == qualityRequestedRetryRule && usage.ReasoningTokens == 0 {
+					if !historyLoss {
+						s.scheduleQualityVerification(ctx, input.RequestID, credential, final)
+					}
+				} else if successful && !historyLoss && observation.rule == qualityRequestedRetryRule && usage.ReasoningTokens == 0 {
 					s.scheduleQualityVerification(ctx, input.RequestID, credential, observation)
 				}
 				// Account for paid Console turns before releasing the slot and
@@ -1335,21 +1359,21 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					s.continuationCheck.consoleActivity(credential.ID, time.Now())
 				}
 				lease.Release()
-				if missedResponseID != "" {
+				if missedResponseID != "" && !historyLoss {
 					s.noteContinuation(continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}, missedResponseID, shortFollowupStop)
 				}
 				// Only adjust a later client retry. Never replay a delivered stream.
 				partialToolIdle := errorCode == "upstream_stream_idle_timeout" && observeSummaries &&
 					credential.Provider == accountdomain.ProviderConsole && qualityInput.afterToolResult &&
 					qualityInput.declaresFunction && usage.OutputObserved && monitor.interruptedTextOnly()
-				if (reviewStall || partialToolIdle) && ownership == nil && !qualityInput.store {
+				if !historyLoss && (reviewStall || partialToolIdle) && ownership == nil && !qualityInput.store {
 					s.continuationCheck.rememberStall(selection, input.Body, credential.ID)
 				}
-				if reviewStall {
+				if reviewStall && !historyLoss {
 					s.pool.flagStalledTurn(credential.ID, time.Now())
 					s.noteContinuation(continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}, eventID, reasoningStall)
 				}
-				if monitor != nil {
+				if monitor != nil && !historyLoss {
 					if successful {
 						s.observeContinuation(monitor, credential, route.ID, quotaMode, accountScope)
 					} else if buildRequired && errorCode == "upstream_stream_error" {
@@ -1417,6 +1441,8 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					"status_code", response.StatusCode,
 					"reasoning_effort", normalizedMetadata.ReasoningEffort,
 					"default_reasoning_effort", normalizedMetadata.DefaultReasoningEffort,
+					"filtered_reasoning", normalizedMetadata.FilteredReasoning,
+					"filtered_tool_reasoning", normalizedMetadata.FilteredToolReasoning,
 					"reasoning_tokens", usage.ReasoningTokens,
 					"reasoning_tokens_reported", usage.ReasoningTokensReported,
 					"output_tokens", usage.OutputTokens,
@@ -1490,6 +1516,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	// lease is released immediately; the read pump applies upstream backpressure
 	// until this response is either delivered or replaced by a better one.
 	type qualityFallback struct {
+		metadata          *provider.NormalizedRequestMetadata
 		response          *provider.Response
 		lease             *accountLease
 		credential        accountdomain.Credential
@@ -1501,8 +1528,12 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	takeFallback := func() *qualityFallback {
 		selected := fallback
 		fallback = nil
-		if selected != nil && selected.promptCacheKey != "" {
-			ownershipPromptCacheKey = selected.promptCacheKey
+		if selected != nil {
+			normalizedMetadata = selected.metadata
+			auditBase.ReasoningEffort = normalizedMetadata.ReasoningEffort
+			if selected.promptCacheKey != "" {
+				ownershipPromptCacheKey = selected.promptCacheKey
+			}
 		}
 		return selected
 	}
@@ -1945,8 +1976,14 @@ attemptLoop:
 				if responseID == "" || len(responseID) > 256 {
 					responseID = eventID
 				}
+				// Blocked turns bypass the delivery finalizer. Record the original
+				// handoff before this failure replaces the previous account's error.
+				var handoff slog.Attr
+				if deliveryPlan.used == 0 && qualityInput.afterToolResult && selection.switchedBinding(credential.ID) {
+					handoff = toolHandoff("blocked")
+				}
 				lastFailure = agent.failure(credential)
-				if s.continuationCheck != nil && continuationAccount(credential) && !lease.QuotaProbe {
+				if s.continuationCheck != nil && continuationAccount(credential) && !lease.QuotaProbe && normalizedMetadata.FilteredReasoning == 0 {
 					target := continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}
 					switch {
 					case agent.blocked.stoppedTurn():
@@ -1962,7 +1999,11 @@ attemptLoop:
 						s.noteContinuation(target, responseID, reasoningStall)
 					}
 				}
-				s.logger.Warn("response_delivery_blocked", "request_id", input.RequestID, "account_id", credential.ID, "provider", route.Provider, "signal", lastFailure.Code, "guard_summary_sent", agent.summary.sent > 0)
+				s.logger.Warn("response_delivery_blocked", "request_id", input.RequestID, "account_id", credential.ID,
+					"provider", route.Provider, "signal", lastFailure.Code, "guard_summary_sent", agent.summary.sent > 0,
+					"attempt", attempt+1, "delivery_retry", deliveryPlan.used,
+					"filtered_reasoning", normalizedMetadata.FilteredReasoning,
+					"filtered_tool_reasoning", normalizedMetadata.FilteredToolReasoning, handoff)
 				if agent.retrySafe && !agentRetried && !lease.QuotaProbe && qualityCrossAccountReplay && continuationAccount(credential) &&
 					!continuationRecoveryUsed && bytes.Equal(attemptBody, input.Body) &&
 					response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 &&
@@ -2025,7 +2066,9 @@ attemptLoop:
 					_ = response.Body.Close()
 					s.recordWithheldResponse(ctx, auditBase, credential, agent.usage, responseStartedAt, egressTrace, route.Provider, "agent_turn_retry")
 					s.logger.Info("agent_turn_retry", "request_id", input.RequestID, "provider", route.Provider, "account_id", credential.ID, "operation", operation, "text_tool", agent.textTool)
-					missedResponseID = agent.responseID
+					if normalizedMetadata.FilteredReasoning == 0 {
+						missedResponseID = agent.responseID
+					}
 					attemptKey = key
 					attempt++
 					attemptPolicy = routingAttemptPolicy{limit: attempt + 1}
@@ -2160,12 +2203,15 @@ attemptLoop:
 				}
 				// Persist each penalty while the account is still leased, even on
 				// the last attempt or when a replacement never finishes.
-				if verdict == QualityWithhold && observation.needsVerification() {
-					s.scheduleQualityVerification(ctx, input.RequestID, credential, observation)
-				} else if verdict == QualityWithhold && observation.penalizesAccount() {
-					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
-				} else if verdict == QualityWithhold && observation.rule == "observation_timeout" {
-					s.pauseAfterObservationTimeout(ctx, input.RequestID, credential)
+				if verdict == QualityWithhold && normalizedMetadata.FilteredReasoning == 0 {
+					switch {
+					case observation.needsVerification():
+						s.scheduleQualityVerification(ctx, input.RequestID, credential, observation)
+					case observation.penalizesAccount():
+						s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
+					case observation.rule == "observation_timeout":
+						s.pauseAfterObservationTimeout(ctx, input.RequestID, credential)
+					}
 				}
 				if confirmedContinuationFailure && qualityInput.hasToolResult {
 					limit := holdCfg.toolContinuationLimit(logicalPromptCacheKey)
@@ -2200,7 +2246,7 @@ attemptLoop:
 				case QualityActionRetry:
 					if deferFailOpenAudit {
 						discardFallback(true)
-						fallback = &qualityFallback{response: response, lease: lease, credential: credential, observation: observation, upstreamStartedAt: responseStartedAt, promptCacheKey: input.PromptCacheKey}
+						fallback = &qualityFallback{metadata: normalizedMetadata, response: response, lease: lease, credential: credential, observation: observation, upstreamStartedAt: responseStartedAt, promptCacheKey: input.PromptCacheKey}
 						lease.completeSelectorObservation(true)
 						lease.Release()
 					} else {

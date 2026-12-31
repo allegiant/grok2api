@@ -23,17 +23,17 @@ const (
 )
 
 type continuationSample struct {
-	invalid, tool, incomplete, eligible, firstTurn bool
-	metered, streamedSummary, shortFollowup        bool
-	agentAction, missedAction                      bool
-	evidence                                       turnEvidence
-	switched                                       bool
-	finding                                        continuationSignal
-	agentTools                                     agentToolSchema
-	textTool                                       bool
-	buildRequired, requiredOnly, outputLimit       bool
-	textRunes                                      int
-	finalInputTokens                               int64
+	invalid, tool, incomplete, firstTurn     bool
+	metered, streamedSummary, shortFollowup  bool
+	agentAction, missedAction                bool
+	evidence                                 turnEvidence
+	switched                                 bool
+	finding                                  continuationSignal
+	agentTools                               agentToolSchema
+	textTool                                 bool
+	buildRequired, requiredOnly, outputLimit bool
+	textRunes                                int
+	finalInputTokens                         int64
 }
 
 type continuationSignal string
@@ -148,7 +148,7 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 	zero := st.finalZeroReasoningOutput != nil && st.reasoningTokens == 0 && st.encryptedBytes == 0 &&
 		!st.hasReasoningDelta && !st.hasReasoningSnapshot && !st.continuation.streamedSummary
 	switch {
-	case (st.continuation.eligible || st.continuation.buildRequired) && st.awaitToolChoice && st.completedTextOnly &&
+	case st.awaitToolChoice && st.completedTextOnly &&
 		!st.toolCall && !st.clientToolOutput && !st.nonTextOutput:
 		// An explicit function requirement is independent of reasoning evidence.
 		signal = missingFunction
@@ -161,7 +161,7 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		if s.continuationCheck.cooldown {
 			s.pool.flagStalledTurn(c.ID, time.Now())
 		}
-	case (st.continuation.shortFollowup && st.continuation.eligible || st.continuation.missedAction) &&
+	case (st.continuation.shortFollowup || st.continuation.missedAction) &&
 		st.continuation.textRunes > 0 && (st.continuation.textRunes < 256 || st.continuation.missedAction) &&
 		(zero || st.continuation.unfulfilledCall()) && !st.nonTextOutput && !st.toolCall && !st.clientToolOutput && !st.awaitToolChoice:
 		// A short status answer can be legitimate. The background check
@@ -183,7 +183,7 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		signal = textWithoutSummary
 		// A long answer after repeated identical file reads might simply
 		// explain a blocker. Only expedite a review, never reject that text.
-		if zero && !st.otherOutput && st.continuation.eligible && !st.continuation.switched && st.continuation.evidence == repeatedUncheckedReads {
+		if zero && !st.otherOutput && !st.continuation.switched && st.continuation.evidence == repeatedUncheckedReads {
 			signal = repeatedReadStop
 			if s.continuationCheck.cooldown {
 				s.pool.flagStalledTurn(c.ID, time.Now())
@@ -204,7 +204,7 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 		signal = zeroTool
 	}
 	target := continuationTarget{c.Provider, c.ID, route, quota, scope}
-	if signal == withSummary && st.continuation.eligible && st.continuation.tool {
+	if signal == withSummary && st.continuation.tool {
 		s.pool.deferRoutine(c.ID, time.Now())
 	}
 	s.noteContinuation(target, st.responseID, signal)

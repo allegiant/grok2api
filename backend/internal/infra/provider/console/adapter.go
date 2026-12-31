@@ -206,7 +206,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		return nil, err
 	}
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
-		response.Body = request.ReasoningOrigins.Observe(response.Body, owner, request.Streaming)
+		response.Body = request.ObserveReasoning(response.Body, owner)
 	}
 	if idleCancel != nil && response.StatusCode >= 200 && response.StatusCode < 300 && response.Body != nil {
 		idle := time.Duration(cfg.StreamIdleTimeoutSeconds) * time.Second

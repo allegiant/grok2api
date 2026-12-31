@@ -65,6 +65,14 @@ func TestConversationQualityRouting(t *testing.T) {
 	}
 	run("tie", "grok-4.7", plain, c.ID)
 	run("followup", "grok-4.7", followup, c.ID)
+	const resumed = `{"model":"grok-4.7","input":[{"type":"reasoning","encrypted_content":"recent"},{"role":"user","content":"continue"}]}`
+	key := reasoningRouteKey{f.key.ID, inspectQualityRequest([]byte(resumed), 8).lastReasoning}
+	s.reasoningRoutes.Set(key, b2, now)
+	run("lost-session", "grok-4.7", resumed, b2)
+	run("tie", "grok-4.7", resumed, c.ID)
+	run("explicit-route", "Console/grok-4.7", resumed, c.ID)
+	s.reasoningRoutes.Set(key, b2, now.Add(-2*continuationWindow))
+	run("expired-session", "grok-4.7", resumed, c.ID)
 	const coding = `{"model":"grok-4.7","input":"fix","tools":[{"type":"function","name":"StrReplace"}]}`
 	s.pool.coding = map[uint64]bool{b2: true, c.ID: false}
 	run("coding-balanced", "grok-4.7", coding, b2)

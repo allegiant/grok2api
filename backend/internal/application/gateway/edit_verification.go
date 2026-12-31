@@ -38,6 +38,9 @@ func inspectTurnEvidence(tools any, items []any) turnEvidence {
 	}
 	evidence := readsOnly
 	pending := make(map[string]map[string]any)
+	// Only a successful rerun in the same directory clears a failure.
+	// The set lives for this turn only and is bounded by the history scan.
+	failures := make(map[testInvocation]bool)
 	var batch turnEvidence
 	var batchSize int
 	var read bool
@@ -83,13 +86,26 @@ func inspectTurnEvidence(tools any, items []any) turnEvidence {
 				batch = noEvidence
 			}
 		case batchSize == 1 && testShell(name):
-			batch = testResult(call["arguments"], output)
+			key, result := testResult(call["arguments"], output)
+			batch = result
+			switch result {
+			case failedCheck:
+				failures[key] = true
+			case passedCheck:
+				delete(failures, key)
+				if len(failures) > 0 {
+					batch = failedCheck
+				}
+			}
 		default:
 			batch = noEvidence
 		}
 		// A read cannot resolve an uncertain batch. A newly confirmed
 		// write invalidates all older tests, including parallel ones.
 		if len(pending) == 0 && batch != readsOnly {
+			if batch == unverifiedEdit || batch == noEvidence {
+				clear(failures)
+			}
 			evidence = batch
 		}
 	}
@@ -162,35 +178,50 @@ var (
 	testExitMarker = regexp.MustCompile(`(?i)\nEXIT (-?[0-9]{1,10})$`)
 )
 
-func testResult(raw any, output string) turnEvidence {
+type testInvocation struct{ command, directory string }
+
+func testResult(raw any, output string) (testInvocation, turnEvidence) {
 	args, _ := raw.(string)
-	var command struct{ Command, Cmd string }
-	if len(args) > 8192 || json.Unmarshal([]byte(args), &command) != nil || (command.Command == "") == (command.Cmd == "") {
-		return noEvidence
+	var command struct {
+		Command, Cmd, Cwd, Workdir string
+		WorkingDirectory           string `json:"working_directory"`
 	}
-	invocation := testCommand.FindStringSubmatch(strings.TrimSpace(command.Command + command.Cmd))
+	var key testInvocation
+	if len(args) > 8192 || json.Unmarshal([]byte(args), &command) != nil || (command.Command == "") == (command.Cmd == "") {
+		return key, noEvidence
+	}
+	key.command = strings.TrimSpace(command.Command + command.Cmd)
+	for _, dir := range []string{command.Cwd, command.Workdir, command.WorkingDirectory} {
+		if dir != "" {
+			if key.directory != "" && key.directory != dir {
+				return key, noEvidence
+			}
+			key.directory = dir
+		}
+	}
+	invocation := testCommand.FindStringSubmatch(key.command)
 	if invocation == nil {
-		return noEvidence
+		return key, noEvidence
 	}
 	match := testExit.FindStringSubmatch(output)
 	if match == nil {
-		return noEvidence
+		return key, noEvidence
 	}
 	if match[1] != "0" {
-		return failedCheck
+		return key, failedCheck
 	}
 	// In the recognized PowerShell wrapper the last successful command
 	// can be Write-Host. Only trust its marker when explicitly requested.
 	if invocation[1] != "" {
 		marker := testExitMarker.FindStringSubmatch(output)
 		if marker == nil {
-			return noEvidence
+			return key, noEvidence
 		}
 		if marker[1] != "0" {
-			return failedCheck
+			return key, failedCheck
 		}
 	}
-	return passedCheck
+	return key, passedCheck
 }
 
 // Require an affirmative sentence outside example blocks. Neither a status
@@ -250,7 +281,7 @@ func (s *continuationSample) inspectConclusion(text string, lowCache bool) {
 	// Do not send a normal status report for review solely because the
 	// account changed. The observer also requires explicit zero reasoning.
 	if s.evidence != noEvidence {
-		s.shortFollowup = s.switched && lowCache && s.eligible &&
+		s.shortFollowup = s.switched && lowCache && s.metered &&
 			(s.evidence == readsOnly && assertsResult(text, agentPromise) ||
 				s.evidence == unverifiedEdit && assertsResult(text, checkPending))
 	}

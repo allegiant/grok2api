@@ -281,6 +281,8 @@ func TestEditVerificationTimeline(t *testing.T) {
 	pass := check("pass", "go test ./...", "exit: 0\nok")
 	const wrapped = `& "C:\tools\nvim.exe" --headless -u NONE -i NONE -l tests/ui.lua; Write-Host "EXIT $LASTEXITCODE"`
 	fail := check("fail", wrapped, "exit: 1\nerror")
+	goFail := check("go-fail", "go test ./...", "exit: 1")
+	otherDir := strings.Replace(pass, `"arguments":"{`, `"arguments":"{\"workdir\":\"other\",`, 1)
 	prior := user + edit + saved + `,{"role":"assistant","content":"已调整。"},`
 	const complaint = `{"role":"user","content":"<user_query>\n还是有大问题，根本没改\n</user_query>"},`
 	for _, tc := range []struct {
@@ -316,7 +318,12 @@ func TestEditVerificationTimeline(t *testing.T) {
 		{"shell succeeded missing exit", user + check("t", wrapped, "exit: 0\ntruncated"), "Tests passed.", noEvidence, ""},
 		{"unrelated stdout", user + check("t", "go test ./...", "exit: 0\nEXIT 1"), "Tests passed.", passedCheck, ""},
 		{"honest failure", user + edit + saved + "," + fail, "测试未通过。", failedCheck, ""},
-		{"successful rerun", user + fail + "," + pass, "Tests passed.", passedCheck, ""},
+		{"successful rerun", user + goFail + "," + pass, "Tests passed.", passedCheck, ""},
+		{"other suite passed", user + fail + "," + pass, "All tests passed.", failedCheck, contradictedTestPass},
+		{"specific success", user + fail + "," + pass, "Go tests passed.", failedCheck, ""},
+		{"other directory passed", user + goFail + "," + otherDir, "测试全部通过。", failedCheck, contradictedTestPass},
+		{"one failure left", user + fail + "," + goFail + "," + pass, "测试通过。", failedCheck, contradictedTestPass},
+		{"edit invalidates old results", user + fail + "," + edit + saved + "," + pass, "Tests passed.", passedCheck, ""},
 		{"parallel edit and test", user + edit + pass + "," + saved, "测试通过。", noEvidence, ""},
 		{"later edit after parallel test", user + strings.ReplaceAll(edit+pass+","+saved, `"e"`, `"old"`) + "," + edit + saved, "修改已保存。测试通过，重启即可。", unverifiedEdit, unverifiedTestPass},
 		{"redundant edit", user + edit + strings.ReplaceAll(edit, `"e"`, `"noop"`) + saved + `,{"type":"function_call_output","call_id":"noop","output":"Old string and new string are the same"}`, "测试通过。", unverifiedEdit, unverifiedTestPass},
@@ -368,7 +375,7 @@ func TestEditVerificationWeakStop(t *testing.T) {
 		{"same account", low, false, false},
 		{"unknown cache", base, true, false},
 		{"high cache", strings.Replace(low, "128", "32000", 1), true, false},
-		{"small prompt", strings.Replace(low, "32200", "1300", 1), true, false},
+		{"small prompt", strings.Replace(low, "32200", "1300", 1), true, true},
 		{"unknown reasoning", strings.Replace(low, "reasoning_tokens", "absent", 1), true, false},
 		{"live summary", referenceDelta + low, true, false},
 		{"honest answer", strings.Replace(low, "接下来运行测试。", "已修改，未测试。", 1), true, false},

@@ -11,6 +11,7 @@ import (
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/domain/audit"
+	"github.com/chenyme/grok2api/backend/internal/infra/config"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
 
@@ -19,6 +20,71 @@ type guardConsoleAdapter struct{ *agentProtocolAdapter }
 func (a guardConsoleAdapter) Provider() account.Provider { return account.ProviderConsole }
 func (a guardConsoleAdapter) Definition() provider.Definition {
 	return testConversationDefinition(account.ProviderConsole)
+}
+
+func TestCooldownDefaultDeliversZeroOnce(t *testing.T) {
+	cfg := config.Config{ContinuationCheck: "cooldown"}
+	for _, route := range []string{"Build", "Console"} {
+		for _, tc := range []struct{ name, body, output string }{
+			{"chat", `{"model":"grok-4.7","stream":true,"reasoning":{"effort":"high"},"input":"Hello"}`, continuationText},
+			{"tool", toolHandoffBody(211), continuationCall},
+			{"verify-tool", verificationRequest(verificationTask, true), continuationCall},
+		} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				f, ids, a := deliveryFixture(t, route)
+				f.service.ConfigureZeroReasoningBlock(cfg.BlockZeroReasoningEnabled())
+				f.service.UpdateMaxAttempts(len(ids))
+				end := continuationSSE("accepted", tc.output, 0)
+				start := strings.TrimSuffix(agentWire(t, true, "accepted", tc.output, 0), end)
+				if tc.name == "chat" {
+					start = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n"
+				} else if tc.name == "verify-tool" {
+					start = strings.ReplaceAll(start, "lookup", "Shell")
+					end = strings.ReplaceAll(end, "lookup", "Shell")
+				}
+				// The upstream cannot supply usage until the client sees the
+				// text or tool prefix. A buffering regression fails the test.
+				r, w := io.Pipe()
+				defer r.Close()
+				defer w.Close()
+				timer := time.AfterFunc(4*time.Second, func() { w.CloseWithError(errors.New("waited for final usage")) })
+				defer timer.Stop()
+				for _, id := range ids {
+					a.responses[id] = []scriptedBuildResponse{{status: 200, stream: io.NopCloser(io.MultiReader(strings.NewReader(start), r))}}
+				}
+				res, err := f.service.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: route + "/grok-4.7",
+					RequestID: "zero-default", Streaming: true, Body: []byte(tc.body)})
+				if err != nil {
+					t.Fatalf("attempts=%v: %v", a.Attempts(), err)
+				}
+				defer res.Body.Close()
+				prefix := make([]byte, len(start))
+				if _, err := io.ReadFull(res.Body, prefix); err != nil || string(prefix) != start || len(prefix) == 0 {
+					t.Fatalf("prefix not delivered before usage: %v", err)
+				}
+				go func() {
+					_, _ = io.WriteString(w, end)
+					_ = w.Close()
+				}()
+				data, err := io.ReadAll(res.Body)
+				res.Finalize(Usage{Reported: true, InputTokens: 32200, OutputTokens: 350, ReasoningTokensReported: true}, "accepted", "")
+				if err != nil || string(data) != end || len(a.Attempts()) != 1 {
+					t.Fatalf("response changed or replayed: %v, attempts=%v", err, a.Attempts())
+				}
+				rows, _, err := f.audits.List(t.Context(), 0, 10)
+				if err != nil || len(rows) != 1 || rows[0].StatusCode != 200 || rows[0].ErrorCode != "" ||
+					rows[0].ReasoningTokensReported == nil || !*rows[0].ReasoningTokensReported || rows[0].ReasoningTokens != 0 {
+					t.Fatalf("zero usage must remain visible: %v %+v", err, rows)
+				}
+				if route == "Console" && tc.name == "tool" {
+					queue := f.service.continuationCheck.queue
+					if len(queue) != 1 || (<-queue).signal != zeroTool {
+						t.Fatal("missing background tool review")
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestDeliveryGuard(t *testing.T) {

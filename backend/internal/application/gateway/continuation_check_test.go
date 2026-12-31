@@ -223,6 +223,32 @@ func TestConsoleReviewWaitsForIdle(t *testing.T) {
 	}
 }
 
+func TestExplicitFunctionReviewWithoutSummary(t *testing.T) {
+	for _, route := range []string{"Build", "Console"} {
+		for _, choice := range []string{"auto", "required"} {
+			t.Run(route+"/"+choice, func(t *testing.T) {
+				f, ids, a := deliveryFixture(t, route)
+				f.service.ConfigureZeroReasoningBlock(false)
+				wire := strings.Replace(continuationSSE("text", continuationText, 17), "32200", "240", 1)
+				a.responses[ids[0]] = []scriptedBuildResponse{{status: 200, body: wire}}
+				body := `{"model":"grok-4.7","input":"look it up","stream":true,"tools":[{"type":"function","name":"lookup"}],"tool_choice":"` + choice + `"}`
+				res, err := f.service.CreateResponse(t.Context(), Input{ClientKey: f.key, PublicModel: route + "/grok-4.7", Streaming: true, RequestID: "choice", Body: []byte(body)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				data, err := io.ReadAll(res.Body)
+				res.Finalize(Usage{Reported: true, InputTokens: 240, OutputTokens: 350, ReasoningTokens: 17}, "text", "")
+				queue := f.service.continuationCheck.queue
+				if err != nil || string(data) != wire || len(a.requests) != 1 ||
+					choice == "auto" && len(queue) != 0 || choice == "required" && (len(queue) != 1 || (<-queue).signal != missingFunction) {
+					t.Fatalf("unexpected delivery or review: attempts=%v pending=%d err=%v", a.Attempts(), len(queue), err)
+				}
+			})
+		}
+	}
+}
+
 func TestContinuationStreamBoundaries(t *testing.T) {
 	zero := continuationSSE("second", continuationCall, 0)
 	for _, tc := range []struct {
@@ -236,7 +262,7 @@ func TestContinuationStreamBoundaries(t *testing.T) {
 		{"encrypted", continuationSSE("second", `{"type":"reasoning","encrypted_content":"cipher"},`+continuationCall, 0), false},
 		{"no usage field", strings.Replace(zero, "reasoning_tokens", "other", 1), false},
 		{"truncated", zero[:len(zero)/2], false},
-		{"short input", strings.Replace(zero, "32200", "24999", 1), false},
+		{"short input", strings.Replace(zero, "32200", "500", 1), true},
 		{"text only", continuationSSE("second", continuationText, 0), false},
 		{"upstream error", strings.Replace(zero, `"status":"completed"`, `"status":"failed"`, 1), false},
 		{"malformed event", "data: not-json\n\n" + zero, false},
@@ -466,11 +492,12 @@ func TestToolFollowupReview(t *testing.T) {
 	}{
 		{"short stop", body, zero, true},
 		{"implicit auto", strings.Replace(body, `"tool_choice":"auto",`, "", 1), zero, true},
-		{"short history", toolFollowupBody(63), zero, false},
+		{"short history", toolFollowupBody(1), zero, true},
+		{"no history", toolFollowupBody(0), zero, false},
 		{"opt out", strings.Replace(body, `"tool_choice":"auto"`, `"tool_choice":"none"`, 1), zero, false},
 		{"store", strings.Replace(body, `"store":false`, `"store":true`, 1), zero, false},
 		{"no earlier answer", strings.Replace(body, `{"role":"assistant","content":"I will update the table."},`, "", 1), zero, false},
-		{"small input", body, strings.Replace(zero, "169336", "24999", 1), false},
+		{"small input", body, strings.Replace(zero, "169336", "500", 1), true},
 		{"no reported reasoning", body, strings.Replace(zero, "reasoning_tokens", "absent", 1), false},
 		{"positive", body, continuationSSE("reason", continuationText, 9), false},
 		{"summary", body, referenceDelta + zero, false},

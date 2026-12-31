@@ -477,7 +477,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	}
 	modelCatalogChanged := a.modelCatalogChanged(request.Credential.ID, resp.Header.Get("x-models-etag"))
 	if isHTTPSuccess(resp.StatusCode) && request.Method == http.MethodPost && !isCompactPath(request.Path) {
-		resp.Body = request.ReasoningOrigins.Observe(resp.Body, a.reasoningOwner(request, base), request.Streaming)
+		resp.Body = request.ObserveReasoning(resp.Body, a.reasoningOwner(request, base))
 	}
 	// Capture or clear reasoning replay in the upstream Responses shape before protocol conversion.
 	if a.shouldCaptureReplay(request, resp, replayKey) {

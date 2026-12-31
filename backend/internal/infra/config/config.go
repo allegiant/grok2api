@@ -75,12 +75,10 @@ type Config struct {
 	Accounts           AccountsConfig          `yaml:"-"`
 }
 
-// BlockZeroReasoningEnabled keeps observation-only deployments unchanged.
+// BlockZeroReasoningEnabled is opt-in. A valid client tool call may report
+// zero reasoning tokens even when the request explicitly asks for reasoning.
 func (c *Config) BlockZeroReasoningEnabled() bool {
-	if c.BlockZeroReasoning != nil {
-		return *c.BlockZeroReasoning
-	}
-	return c.ContinuationCheck == "cooldown"
+	return c.BlockZeroReasoning != nil && *c.BlockZeroReasoning
 }
 
 type ServerConfig struct {

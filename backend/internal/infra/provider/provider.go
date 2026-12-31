@@ -378,6 +378,8 @@ type ResponseResourceRequest struct {
 	ReplayDelivery     *reasoningreplay.Delivery `json:"-"`
 	// Set on pooled conversation requests, including those without a session key.
 	ReasoningOrigins *ReasoningOrigins
+	// Optional attempt-local observation, published only on successful delivery.
+	ReasoningTrace *ReasoningTrace `json:"-"`
 	// AllowClientToolCacheRoute allows the Build native cache route to supplement existing client tools.
 	// This is a protocol compatibility signal, not a client authentication result.
 	AllowClientToolCacheRoute bool
@@ -472,6 +474,8 @@ func (g *ToolCallGroups) Group(digest [32]byte) int {
 // in audit records. It must never contain request content or credentials.
 type NormalizedRequestMetadata struct {
 	ReasoningEffort string
+	// All dropped opaque reasoning items, including ordinary conversation.
+	FilteredReasoning int
 	// Count only opaque items actually dropped before a client tool receipt
 	// on this attempt. A retained item still belongs to its original owner.
 	FilteredToolReasoning int

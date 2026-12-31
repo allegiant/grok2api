@@ -77,9 +77,27 @@ type conversationChoice struct {
 	session *selectionSession
 }
 
+// A client can rotate its session key between turns. Only a fingerprint
+// observed on that client's own delivered response can suggest an account.
+type reasoningRouteKey struct {
+	client uint64
+	item   [32]byte
+}
+
+func trackReasoningRoute(input Input, request qualityRequest, operation audit.Operation) bool {
+	return operation == audit.OperationResponses && input.ClientKey.ID != 0 &&
+		input.ForcedAccountID == 0 && input.ForcedEgressNodeID == 0 &&
+		!input.ThinkingRecovery && input.PreviousResponseID == "" && !request.hosted && !request.store
+}
+
 func (s *Service) preselectConversation(ctx context.Context, input Input, routes []model.Route, scope string, request qualityRequest, operation audit.Operation) (model.Route, *selectionSession, *accountLease, error) {
 	var ranks inspectionRanks
 	shared := comparableRoutes(input, routes, request, operation)
+	var origin uint64
+	if (shared || len(routes) == 1) && routes[0].UpstreamModel == thinkingRecoveryModel &&
+		request.lastReasoning != [32]byte{} && trackReasoningRoute(input, request, operation) {
+		origin, _ = s.reasoningRoutes.Get(reasoningRouteKey{input.ClientKey.ID, request.lastReasoning}, time.Now())
+	}
 	if shared {
 		ctx = s.pool.rankRequest(ctx, request)
 		ranks, _ = ctx.Value(inspectionRanksKey{}).(inspectionRanks)
@@ -116,7 +134,7 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 				}
 			}
 		}
-		if len(ranks) == 0 && !shared {
+		if len(ranks) == 0 && !shared && origin == 0 {
 			if route.Provider == account.ProviderConsole && soft && request.standalone {
 				session.renewSoftBinding, session.stickyTried = true, true
 			}
@@ -135,19 +153,33 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 			if err != nil {
 				return model.Route{}, nil, nil, fmt.Errorf("读取会话粘滞状态: %w", err)
 			}
-			if !ok && len(ranks) == 0 {
+			if !ok && len(ranks) == 0 && origin == 0 {
 				return fallback.route, fallback.session, nil, nil
 			}
 			if ok {
+				origin = 0 // An existing session binding takes precedence.
 				if _, eligible := routingCandidateByID(session.values, session.normalCandidates, id); eligible {
 					return route, session, nil, nil
+				}
+			}
+		}
+		// Never resurrect a cooling, exhausted or out-of-scope account. A
+		// busy origin falls through to the usual ranking and capacity path.
+		if origin != 0 {
+			if candidate, ok := routingCandidateByID(session.values, session.normalCandidates, origin); ok {
+				lease, err := s.reserveConversationCandidate(ctx, session, candidate)
+				if err != nil {
+					return model.Route{}, nil, nil, err
+				}
+				if lease != nil {
+					return route, session, lease, nil
 				}
 			}
 		}
 		if len(ranks) == 0 {
 			// Without ranking, keep the original route order except for an
 			// existing eligible binding on a later provider.
-			if session.stickyKey == "" || s.selector.sticky == nil || soft && request.standalone {
+			if origin == 0 && (session.stickyKey == "" || s.selector.sticky == nil || soft && request.standalone) {
 				return fallback.route, fallback.session, nil, nil
 			}
 			continue
@@ -183,22 +215,29 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 			return best.route, session, nil, nil
 		}
 		candidate, _ := session.normalPlan.Next()
-		if _, limited := s.activeTeamModelRateLimit(candidate.Credential, session.upstreamModel, time.Now().UTC()); limited {
-			continue
-		}
-		lease, err := s.selector.claimAccountSlotTracked(ctx, candidate.Credential, &session.materialFailures)
-		if errors.Is(err, errRoutingCredentialStale) {
-			session.markCandidateStale(candidate.Credential.ID)
-			continue
-		}
+		lease, err := s.reserveConversationCandidate(ctx, session, candidate)
 		if err != nil {
 			return model.Route{}, nil, nil, err
 		}
 		if lease != nil {
-			lease.routingCandidate = &candidate
 			return best.route, session, lease, nil
 		}
 	}
+}
+
+func (s *Service) reserveConversationCandidate(ctx context.Context, session *selectionSession, candidate account.RoutingCandidate) (*accountLease, error) {
+	if _, limited := s.activeTeamModelRateLimit(candidate.Credential, session.upstreamModel, time.Now().UTC()); limited {
+		return nil, nil
+	}
+	lease, err := s.selector.claimAccountSlotTracked(ctx, candidate.Credential, &session.materialFailures)
+	if errors.Is(err, errRoutingCredentialStale) {
+		session.markCandidateStale(candidate.Credential.ID)
+		return nil, nil
+	}
+	if lease != nil {
+		lease.routingCandidate = &candidate
+	}
+	return lease, err
 }
 
 // A recent Console pass can be used without a separate quota probe.

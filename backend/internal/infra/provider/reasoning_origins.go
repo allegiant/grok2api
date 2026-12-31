@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
 )
@@ -98,6 +99,7 @@ func lastClientToolResult(input []json.RawMessage) int {
 func (r ResponseResourceRequest) FilterReasoningHistory(body []byte, owner string, logger *slog.Logger) []byte {
 	if r.NormalizedMetadata != nil {
 		// A fallback on a different plane re-evaluates the original history.
+		r.NormalizedMetadata.FilteredReasoning = 0
 		r.NormalizedMetadata.FilteredToolReasoning = 0
 	}
 	if r.ReasoningOrigins == nil || !bytes.Contains(body, []byte(`"encrypted_content"`)) {
@@ -150,6 +152,9 @@ func (r ResponseResourceRequest) FilterReasoningHistory(body []byte, owner strin
 	if removed == 0 {
 		return body
 	}
+	if r.NormalizedMetadata != nil {
+		r.NormalizedMetadata.FilteredReasoning = removed
+	}
 	if logger != nil {
 		logger.Info("reasoning_history_filtered", "request_id", r.RequestID, "account_id", r.Credential.ID,
 			"removed", removed, "summaries_kept", summarized,
@@ -160,18 +165,40 @@ func (r ResponseResourceRequest) FilterReasoningHistory(body []byte, owner strin
 	return result
 }
 
+// ReasoningTrace tracks only the last opaque item on one physical response.
+// A routing hint is never proof of ownership for FilterReasoningHistory.
+type ReasoningTrace struct {
+	last atomic.Pointer[[32]byte]
+}
+
+func (t *ReasoningTrace) Last() *[32]byte {
+	if t == nil {
+		return nil
+	}
+	return t.last.Load()
+}
+
+func (r ResponseResourceRequest) ObserveReasoning(body io.ReadCloser, owner string) io.ReadCloser {
+	return r.ReasoningOrigins.observe(body, owner, r.Streaming, r.ReasoningTrace)
+}
+
 // Observe upstream output before protocol conversion. Streaming reads never
 // wait for another chunk. Only a single SSE line is retained at a time.
 func (o *ReasoningOrigins) Observe(body io.ReadCloser, owner string, stream bool) io.ReadCloser {
+	return o.observe(body, owner, stream, nil)
+}
+
+func (o *ReasoningOrigins) observe(body io.ReadCloser, owner string, stream bool, trace *ReasoningTrace) io.ReadCloser {
 	if o == nil || owner == "" || body == nil {
 		return body
 	}
-	return &originReader{ReadCloser: body, origins: o, owner: owner, stream: stream}
+	return &originReader{ReadCloser: body, origins: o, owner: owner, stream: stream, trace: trace}
 }
 
 type originReader struct {
 	io.ReadCloser
 	origins *ReasoningOrigins
+	trace   *ReasoningTrace
 	owner   string
 	stream  bool
 	buf     []byte
@@ -236,8 +263,12 @@ func (b *originReader) finish() {
 		return
 	}
 	for _, item := range result.Output {
-		if item.Type == "reasoning" {
+		if item.Type == "reasoning" && item.Encrypted != "" {
 			b.origins.matches(b.owner, item.Encrypted, true)
+			if b.trace != nil {
+				key := sha256.Sum256([]byte(item.Encrypted))
+				b.trace.last.Store(&key)
+			}
 		}
 	}
 }
