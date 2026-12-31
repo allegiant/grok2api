@@ -39,7 +39,12 @@ func (p *poolInspector) pause(until time.Time) {
 	}
 }
 
-func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection, cfg settings.PoolInspectionConfig, parallel int, longSample, lookup, coding bool) {
+type poolProbeOptions struct {
+	longSample, lookup, coding, firstTool bool
+}
+
+func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection, cfg settings.PoolInspectionConfig, parallel int, opts poolProbeOptions) {
+	coding, lookup := opts.coding, opts.lookup
 	p := s.pool
 	timeout := thinkingRecoveryTimeout
 	if coding {
@@ -80,14 +85,17 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 		return
 	}
 	confirmFailure := item.Failures > 0
-	long := confirmFailure || longSample && item.Passes > 0
+	long := confirmFailure || opts.longSample && item.Passes > 0
 	rows, minimum := 48, int64(1000)
 	if long {
 		rows, minimum = 650, 25000
 	}
 	var body []byte
 	var grade probeGrader
-	if coding {
+	if opts.firstTool {
+		body, grade = firstToolProbe(rand.Uint64())
+		minimum = 1
+	} else if coding {
 		var answer codingAnswer
 		body, answer = codingProbe(rand.Uint64())
 		grade, minimum = answer.grade, 400
@@ -144,18 +152,18 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 			p.mu.Unlock()
 		}
 		if sent {
-			s.logger.Info("pool_inspection_result", "account_id", t.id, "provider", t.provider, "long", long, "coding", coding, "outcome", outcome,
+			s.logger.Info("pool_inspection_result", "account_id", t.id, "provider", t.provider, "long", long, "coding", coding, "first_tool", opts.firstTool, "outcome", outcome,
 				"previous_result", previousResult, "result", item.Verdict(),
 				"early", early, "previous_passes", previousPasses, "previous_pass_age_s", previousAge,
 				"current", changed, "passes", item.Passes, "failures", item.Failures, "paused", !pause.IsZero(),
 				"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens,
 				"reasoning_tokens_reported", usage.ReasoningTokensReported, probeCost(usage))
 		}
-		if !coding && changed && ctx.Err() == nil && m.cooldown && confirmFailure && outcome == probeWrongTool {
+		if !coding && !opts.firstTool && changed && ctx.Err() == nil && m.cooldown && confirmFailure && outcome == probeWrongTool {
 			s.coolContinuation(final, t)
 		}
 	}()
-	if ctx.Err() != nil || !p.canStart(cfg) || coding && p.load() != 0 {
+	if ctx.Err() != nil || !p.canStart(cfg) || (coding || opts.firstTool) && p.load() != 0 {
 		return
 	}
 	if lookup {
@@ -170,7 +178,16 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 		}
 	}
 	sent = true
-	if coding {
+	if opts.firstTool {
+		item.FirstToolProbeAt = now
+		p.mu.Lock()
+		p.nextFirstTool = now.Add(max(2*time.Minute, 24*time.Hour/time.Duration(max(1, cfg.DailyBudget/inspectionSampleStride))))
+		p.nextFirstProvider = account.ProviderConsole
+		if item.Provider == account.ProviderConsole {
+			p.nextFirstProvider = account.ProviderBuild
+		}
+		p.mu.Unlock()
+	} else if coding {
 		item.CodingProbeAt = now
 	} else {
 		item.LastProbe = now
@@ -180,7 +197,12 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 	if ctx.Err() != nil {
 		outcome = probeInconclusive
 	}
-	if coding {
+	if opts.firstTool {
+		if outcome == probePassed || outcome == probeWrongTool {
+			item.FirstToolPassed = outcome == probePassed
+			item.FirstToolResultAt = now
+		}
+	} else if coding {
 		if outcome == probePassed || outcome == probeWrongTool {
 			item.CodingPassed = outcome == probePassed
 			item.CodingResultAt = now

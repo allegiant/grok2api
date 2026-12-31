@@ -40,4 +40,8 @@ type PoolInspection struct {
 	CodingProbeAt  time.Time
 	CodingResultAt time.Time
 	CodingPassed   bool
+	// An automatic first call and a continuation are independent tasks.
+	FirstToolProbeAt  time.Time
+	FirstToolResultAt time.Time
+	FirstToolPassed   bool
 }

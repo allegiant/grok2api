@@ -24,6 +24,10 @@ func normalizeRequest(body []byte, spec ModelSpec) ([]byte, error) {
 }
 
 func normalizeRequestWithMetadata(body []byte, spec ModelSpec, metadata *provider.NormalizedRequestMetadata) ([]byte, error) {
+	return normalizeConsoleRequest(body, spec, metadata, false)
+}
+
+func normalizeConsoleRequest(body []byte, spec ModelSpec, metadata *provider.NormalizedRequestMetadata, requireWebSearch bool) ([]byte, error) {
 	var payload map[string]any
 	if err := tooljson.Decode(body, &payload); err != nil {
 		return nil, fmt.Errorf("解析 Console Responses 请求: %w", err)
@@ -51,30 +55,24 @@ func normalizeRequestWithMetadata(body []byte, spec ModelSpec, metadata *provide
 	normalizeReasoning(payload, spec)
 	updateConsoleReasoningMetadata(payload, spec, requestedEffort, metadata)
 	ensureReasoningInclude(payload)
-	retainedClientTools, err := normalizeConsoleTools(payload)
-	if err != nil {
+	if err := normalizeConsoleTools(payload); err != nil {
 		return nil, err
 	}
 	if spec.NoSearchTools {
 		stripConsoleSearchTools(payload)
 	}
-	normalizeConsoleToolChoice(payload, retainedClientTools)
-	ensureConsoleToolChoicePair(payload)
+	// Messages converts a named hosted search to "required". Preserve
+	// that target when another tool could satisfy the generic requirement.
+	if requireWebSearch {
+		tools, _ := payload["tools"].([]any)
+		if len(tools) != 1 || toolIdentity(tools[0]) != "web_search" {
+			payload["tool_choice"] = map[string]any{"type": "web_search"}
+		}
+	}
+	if err := normalizeConsoleToolChoice(payload); err != nil {
+		return nil, err
+	}
 	return json.Marshal(payload)
-}
-
-// ensureConsoleToolChoicePair enforces the upstream invariant that tool_choice
-// may only be sent when at least one valid tool declaration is present.
-func ensureConsoleToolChoicePair(payload map[string]any) {
-	choice, hasChoice := payload["tool_choice"]
-	if !hasChoice || choice == nil {
-		return
-	}
-	tools, ok := payload["tools"].([]any)
-	if !ok || len(tools) == 0 {
-		delete(payload, "tools")
-		delete(payload, "tool_choice")
-	}
 }
 
 func hasRecognizedConsoleReasoningEffort(payload map[string]any) bool {
@@ -276,30 +274,31 @@ func ensureReasoningInclude(payload map[string]any) {
 	payload["include"] = result
 }
 
-func normalizeConsoleTools(payload map[string]any) (bool, error) {
-	value, exists := payload["tools"]
-	if !exists || value == nil {
-		delete(payload, "tools")
-		delete(payload, "tool_choice")
-		return false, nil
+func consoleToolKind(tool map[string]any) string {
+	kind, _ := tool["type"].(string)
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	switch kind {
+	case "web_search_preview", "web_search_preview_2025_03_11", "web_search_2025_08_26":
+		return "web_search"
 	}
-	tools, ok := value.([]any)
-	if !ok {
+	return kind
+}
+
+func normalizeConsoleTools(payload map[string]any) error {
+	tools, _ := payload["tools"].([]any)
+	if len(tools) == 0 {
 		delete(payload, "tools")
-		delete(payload, "tool_choice")
-		return false, nil
+		return nil
 	}
 	hasClientViewImage := hasConsoleFunctionTool(tools, "view_image")
 	result := make([]any, 0, len(tools))
-	retainedClientTools := false
 	for _, rawTool := range tools {
 		tool, ok := rawTool.(map[string]any)
 		if !ok {
 			continue
 		}
-		typeName, _ := tool["type"].(string)
-		switch strings.ToLower(strings.TrimSpace(typeName)) {
-		case "web_search", "web_search_preview", "web_search_preview_2025_03_11", "web_search_2025_08_26":
+		switch consoleToolKind(tool) {
+		case "web_search":
 			// xAI equips web_search with a server-side tool also named view_image
 			// when image understanding is enabled. Prefer the client's function of
 			// that name so Codex can still inspect local files without mgw rejecting
@@ -353,7 +352,7 @@ func normalizeConsoleTools(payload map[string]any) (bool, error) {
 					if field == "parameters" {
 						normalized, _, err := cli.NormalizeBuildFunctionParametersRoot(fieldValue, "tools.parameters", strings.TrimSpace(name))
 						if err != nil {
-							return false, err
+							return err
 						}
 						clean[field] = normalized
 						continue
@@ -362,26 +361,23 @@ func normalizeConsoleTools(payload map[string]any) (bool, error) {
 				}
 			}
 			result = append(result, clean)
-			retainedClientTools = true
 		case "mcp", "shell", "image_generation", "collections_search", "file_search", "code_execution", "code_interpreter":
 			// These are native xAI Responses tool variants. Keep their payloads,
 			// while namespace/tool_search remain client-side abstractions and are
 			// intentionally omitted instead of causing an upstream 400.
 			result = append(result, tool)
-			retainedClientTools = true
 		}
 	}
 	if len(result) == 0 {
 		delete(payload, "tools")
-		delete(payload, "tool_choice")
-		return false, nil
+		return nil
 	}
 	payload["tools"] = result
-	return retainedClientTools, nil
+	return nil
 }
 
 // stripConsoleSearchTools removes built-in search tools the model ignores.
-// When nothing remains, tools and tool_choice are dropped together.
+// Validate the original choice only after all tool filtering has finished.
 func stripConsoleSearchTools(payload map[string]any) {
 	tools, ok := payload["tools"].([]any)
 	if !ok {
@@ -398,7 +394,6 @@ func stripConsoleSearchTools(payload map[string]any) {
 	}
 	if len(kept) == 0 {
 		delete(payload, "tools")
-		delete(payload, "tool_choice")
 		return
 	}
 	payload["tools"] = kept
@@ -419,50 +414,85 @@ func hasConsoleFunctionTool(tools []any, target string) bool {
 	return false
 }
 
-func normalizeConsoleToolChoice(payload map[string]any, retainedClientTools bool) {
-	if _, exists := payload["tools"]; !exists {
+// Never turn a missing or mandatory choice into an automatic one. With no
+// tools Console rejects even the optional modes, which have no effect then.
+func normalizeConsoleToolChoice(payload map[string]any) error {
+	choice := payload["tool_choice"]
+	if choice == nil {
 		delete(payload, "tool_choice")
-		return
+		return nil
 	}
-	choice, exists := payload["tool_choice"]
-	if !exists {
-		payload["tool_choice"] = "auto"
-		return
-	}
+	tools, _ := payload["tools"].([]any)
 	if value, ok := choice.(string); ok {
-		switch strings.ToLower(strings.TrimSpace(value)) {
+		value = strings.ToLower(strings.TrimSpace(value))
+		switch value {
 		case "none", "auto":
-			payload["tool_choice"] = strings.ToLower(strings.TrimSpace(value))
+			if len(tools) == 0 {
+				delete(payload, "tool_choice")
+				return nil
+			}
 		case "required":
-			if !retainedClientTools {
-				payload["tool_choice"] = "auto"
+			if len(tools) == 0 {
+				return fmt.Errorf("tool_choice 为 required，但当前 Console 模型没有可调用的工具")
 			}
 		default:
-			payload["tool_choice"] = "auto"
+			return fmt.Errorf("tool_choice 必须是 auto、none、required 或工具选择对象")
 		}
-		return
+		payload["tool_choice"] = value
+		return nil
 	}
-	object, ok := choice.(map[string]any)
-	if !ok {
-		payload["tool_choice"] = "auto"
-		return
-	}
+	object, _ := choice.(map[string]any)
 	typeName, _ := object["type"].(string)
-	if typeName != "function" || !retainedClientTools {
-		payload["tool_choice"] = "auto"
-		return
+	if typeName == "" || len(tools) == 0 {
+		return fmt.Errorf("tool_choice 缺少有效的工具类型或可用工具")
 	}
-	name, _ := object["name"].(string)
-	if strings.TrimSpace(name) == "" {
-		if function, ok := object["function"].(map[string]any); ok {
+	if typeName == "allowed_tools" {
+		// This restricts the declared set. Never expand it to all tools
+		// when normalization drops a member of the requested subset.
+		allowed, _ := object["tools"].([]any)
+		if len(allowed) == 0 {
+			return fmt.Errorf("tool_choice.allowed_tools 缺少工具列表")
+		}
+		for _, item := range allowed {
+			ref, _ := item.(map[string]any)
+			if err := normalizeConsoleToolTarget(ref, tools); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return normalizeConsoleToolTarget(object, tools)
+}
+
+func normalizeConsoleToolTarget(object map[string]any, tools []any) error {
+	typeName := consoleToolKind(object)
+	if typeName == "" {
+		return fmt.Errorf("tool_choice 缺少工具类型")
+	}
+	object["type"] = typeName
+	if typeName == "function" {
+		if ns, _ := object["namespace"].(string); ns != "" {
+			return fmt.Errorf("Console 不支持带 namespace 的 tool_choice")
+		}
+		name, _ := object["name"].(string)
+		if strings.TrimSpace(name) == "" {
+			function, _ := object["function"].(map[string]any)
 			name, _ = function["name"].(string)
 		}
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return fmt.Errorf("tool_choice 缺少函数名")
+		}
+		object["name"] = name
+		delete(object, "function")
 	}
-	if strings.TrimSpace(name) == "" {
-		payload["tool_choice"] = "auto"
-		return
+	for _, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		if consoleToolKind(tool) == typeName && (typeName != "function" || tool["name"] == object["name"]) {
+			return nil
+		}
 	}
-	payload["tool_choice"] = map[string]any{"type": "function", "name": strings.TrimSpace(name)}
+	return fmt.Errorf("tool_choice 指定的工具未声明或当前 Console 模型不支持")
 }
 
 func toolIdentity(value any) string {

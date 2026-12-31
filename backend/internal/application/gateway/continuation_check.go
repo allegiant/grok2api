@@ -159,6 +159,7 @@ func (s *Service) observeFilteredHandoff(t *qualityTail, target continuationTarg
 	recovered := st.reasoningTokens > 0 || st.continuation.streamedSummary
 	t.mu.Unlock()
 	if valid && (zero || recovered) && s.continuationCheck.observeHandoff(now, target, key, results, filtered, id, recovered) {
+		s.pool.pendingReview(target.id)
 		s.logger.Info("continuation_check_queued", "account_id", target.id, "provider", target.provider,
 			"signal", zeroTool, "filtered_handoff", true)
 	}
@@ -247,6 +248,7 @@ func (s *Service) observeContinuation(t *qualityTail, c account.Credential, rout
 
 func (s *Service) noteContinuation(target continuationTarget, responseID string, signal continuationSignal) {
 	if s.continuationCheck.observe(time.Now(), target, responseID, signal) {
+		s.pool.pendingReview(target.id)
 		if signal == textWithoutSummary || signal == withoutSummary {
 			signal = repeatedMissingSummary
 		}
@@ -639,7 +641,9 @@ func gradeInventory(items []qualityResponsesOutputItem, want map[string]inventor
 				return probeInconclusive
 			}
 			got, valid := parseInventoryAnswer(args)
-			if !valid || got.Batch != w.Batch || got.Row != w.Row {
+			// Only continuation tasks have older batches that require
+			// separate replay verification before grading a mismatch.
+			if !valid || len(want) > 1 && (got.Batch != w.Batch || got.Row != w.Row) {
 				return probeInconclusive
 			}
 			if got == w {
@@ -649,8 +653,8 @@ func gradeInventory(items []qualityResponsesOutputItem, want map[string]inventor
 			return probeInconclusive
 		}
 	}
-	if len(names) == 3 {
-		if hits == 3 {
+	if len(want) > 0 && len(names) == len(want) {
+		if hits == len(want) {
 			return probePassed
 		}
 		if hits <= 1 {

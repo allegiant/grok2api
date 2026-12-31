@@ -34,6 +34,10 @@ type poolInspector struct {
 	status             PoolInspectionStatus
 	ranks              inspectionRanks
 	historyRanks       inspectionRanks
+	firstToolRanks     inspectionRanks
+	firstToolRunning   bool
+	nextFirstTool      time.Time
+	nextFirstProvider  account.Provider
 	coding             map[uint64]bool
 	codingRunning      bool
 	nextCoding         time.Time
@@ -74,6 +78,7 @@ func (s *Service) UpdatePoolInspection(cfg settings.PoolInspectionConfig) {
 	p.cfg = cfg
 	p.ranks = nil
 	p.historyRanks = nil
+	p.firstToolRanks = nil
 	p.coding = nil
 	mode := "off"
 	if s.continuationCheck != nil {
@@ -113,6 +118,27 @@ func (p *poolInspector) flagStalledTurn(id uint64, now time.Time) {
 	}
 	p.stalled[id] = now
 	delete(p.recent, id)
+	p.withdrawBonusLocked(id)
+}
+
+// A queued review can start between scans. Withdraw the positive scores
+// from new plans immediately without changing an existing lease or session.
+func (p *poolInspector) pendingReview(id uint64) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.status.Enabled && p.status.Mode == "cooldown" {
+		p.withdrawBonusLocked(id)
+	}
+}
+
+func (p *poolInspector) withdrawBonusLocked(id uint64) {
+	if p.firstToolRanks[id] > 0 {
+		p.firstToolRanks = maps.Clone(p.firstToolRanks)
+		delete(p.firstToolRanks, id)
+	}
 	if p.ranks[id] > 0 {
 		p.ranks = maps.Clone(p.ranks)
 		p.ranks.withholdPending([]uint64{id}, &p.status)
@@ -253,15 +279,11 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	}
 
 	skip := make(map[uint64]time.Time)
-	var pendingReviews []uint64
 	m := s.continuationCheck
 	m.mu.Lock()
 	for id, h := range m.history {
 		if h.pending != nil {
 			skip[id] = now.Add(continuationWindow)
-			if now.Before(h.retryAt) {
-				pendingReviews = append(pendingReviews, id)
-			}
 		} else if h.retryAt.After(now) {
 			skip[id] = h.retryAt
 		}
@@ -320,12 +342,23 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	st.countTestResults(c, now, records, held)
 	resuming := !pause.IsZero() && !pause.After(now) && now.Before(pause.Add(account.InspectionResumeWindow))
 	due, ranks := inspectionPlan(c, now, cs, records, skip, &st, resuming)
-	ranks.withholdPending(pendingReviews, &st)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cfg != c || ctx.Err() != nil {
 		return interval
 	}
+	// Re-read pending jobs under the publication lock. Enqueuers release
+	// m.mu before calling pendingReview, so a slow scan cannot restore a
+	// bonus just withdrawn by a foreground request.
+	var pendingReviews []uint64
+	m.mu.Lock()
+	for id, h := range m.history {
+		if h.pending != nil && now.Before(h.retryAt) {
+			pendingReviews = append(pendingReviews, id)
+		}
+	}
+	m.mu.Unlock()
+	ranks.withholdPending(pendingReviews, &st)
 	p.applyStalls(now, records, ranks, &st)
 	if t := p.status.PausedUntil; t != nil && t.After(pause) {
 		pause = *t
@@ -343,7 +376,7 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 	} else if st.PausedUntil == nil && st.RecoveryDue != nil && *st.RecoveryDue > 0 {
 		s.lendInspectionSlots(ctx, limit, *st.RecoveryDue)
 	}
-	var codingID uint64
+	var codingID, firstToolID uint64
 	capacity := min(inspectionCapacity(c, st.Load, st.Healthy, st.Eligible), max(0, limit-p.borrowed))
 	available := min(capacity-len(p.running), c.DailyBudget-used)
 	// Recovery has already reserved its workers. A continuous backlog must
@@ -354,6 +387,15 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 			codingID = review.AccountID
 			due = slices.Insert(due, slot, review)
 			st.Due = len(due)
+		}
+	}
+	if st.Mode == "cooldown" && st.Load == 0 && !resuming && st.PausedUntil == nil {
+		if slot, review := p.firstToolSlot(now, available, due, records, ranks, skip, lookupID); slot >= 0 {
+			firstToolID = review.AccountID
+			if slot == len(due) || due[slot].AccountID != firstToolID {
+				due = slices.Insert(due, slot, review)
+				st.Due = len(due)
+			}
 		}
 	}
 	switch {
@@ -382,6 +424,10 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 				p.nextKeyLookup = now.Add(30 * time.Second)
 			}
 			coding := item.AccountID == codingID
+			firstTool := item.AccountID == firstToolID
+			if firstTool {
+				p.firstToolRunning = true
+			}
 			timeout := thinkingRecoveryTimeout
 			if coding {
 				p.codingRunning = true
@@ -391,7 +437,7 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 					p.nextCodingProvider = account.ProviderConsole
 				}
 			}
-			longSample := !coding && (resuming || i == 0 && used%inspectionSampleStride == 0 && st.Mode == "cooldown" && item.Provider == account.ProviderConsole)
+			longSample := !coding && !firstTool && (resuming || i == 0 && used%inspectionSampleStride == 0 && st.Mode == "cooldown" && item.Provider == account.ProviderConsole)
 			job, cancelJob := context.WithTimeout(ctx, timeout)
 			p.running[item.AccountID] = cancelJob
 			p.workers.Go(func() {
@@ -399,6 +445,9 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 					cancelJob()
 					p.mu.Lock()
 					delete(p.running, item.AccountID)
+					if firstTool {
+						p.firstToolRunning = false
+					}
 					if coding {
 						p.codingRunning = false
 						// Give inventory scans a chance even if a slow check occupied the only slot.
@@ -413,13 +462,24 @@ func (s *Service) inspectPool(ctx context.Context, now time.Time) time.Duration 
 						p.fail()
 					}
 				}()
-				s.runPoolProbe(job, item, c, parallel, longSample, lookup, coding)
+				s.runPoolProbe(job, item, c, parallel, poolProbeOptions{longSample: longSample, lookup: lookup, coding: coding, firstTool: firstTool})
 			})
 		}
 	}
 	p.status = st
 	p.ranks = ranks
 	p.historyRanks = ranks.forToolHistory(records)
+	p.firstToolRanks = ranks.forFirstTool(c, now, cs, records)
+	for _, id := range pendingReviews {
+		if p.firstToolRanks[id] > 0 {
+			delete(p.firstToolRanks, id)
+		}
+	}
+	for id := range p.stalled {
+		if p.firstToolRanks[id] > 0 {
+			delete(p.firstToolRanks, id)
+		}
+	}
 	// Refill more often while the reserve is critically low, without
 	// exceeding the load cap or holding any client response.
 	if st.Reason == "ready" && st.Healthy*100 < c.LowPercent*st.Eligible {

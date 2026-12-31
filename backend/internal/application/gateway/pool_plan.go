@@ -129,6 +129,8 @@ const (
 	inspectionValid        = 1
 	inspectionFresh        = 2
 	inspectionRepeated     = 3
+	inspectionFirstTool    = 3
+	inspectionBothTools    = 4
 	inspectionSampleStride = 8
 	// One active coding session, a parallel tool branch and a spare.
 	consoleReserveTarget = 3
@@ -206,15 +208,20 @@ func (p *poolInspector) rankRequest(ctx context.Context, request qualityRequest)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.status.Mode != "cooldown" || !p.status.Enabled || len(p.ranks) == 0 || p.status.UpdatedAt == nil ||
+	if p.status.Mode != "cooldown" || !p.status.Enabled || p.status.UpdatedAt == nil ||
 		time.Since(*p.status.UpdatedAt) > max(continuationWindow, 2*time.Duration(p.cfg.TickSeconds)*time.Second) {
 		return ctx
 	}
 	ranks := p.ranks
 	// Repeated inventory passes cannot establish coding proficiency. Keep
 	// the base freshness and let coding grades and reserves decide ties.
-	if request.longToolHistory && !request.coding && p.historyRanks != nil {
+	if request.firstAutoTool && p.firstToolRanks != nil {
+		ranks = p.firstToolRanks
+	} else if request.longToolHistory && !request.coding && p.historyRanks != nil {
 		ranks = p.historyRanks
+	}
+	if len(ranks) == 0 {
+		return ctx
 	}
 	if request.coding && len(p.coding) > 0 {
 		ctx = context.WithValue(ctx, codingGradesKey{}, p.coding)
@@ -242,7 +249,7 @@ func inspectionPlan(c settings.PoolInspectionConfig, now time.Time, candidates, 
 			i = 1
 		}
 		lifetime := inspectionLifetime(c, r)
-		free := !r.LeaseUntil.After(now) && !skip[r.AccountID].After(now)
+		free := !r.LeaseUntil.After(now) && !skip[r.AccountID].After(now) && now.Sub(r.FirstToolProbeAt) >= continuationWindow
 		switch {
 		case r.Failures > 0:
 			ranks[r.AccountID] = -1

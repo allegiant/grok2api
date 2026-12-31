@@ -11,7 +11,7 @@ const (
 	// The measured coding continuations took 75–280 seconds. Use the normal
 	// inspection budget and at most one idle slot instead of a new worker.
 	codingProbeTimeout = 5 * time.Minute
-	inspectionCoding   = inspectionRepeated + 1
+	inspectionCoding   = inspectionBothTools + 1
 )
 
 // Review only candidates with a current inventory pass. Publish grades separately
@@ -71,7 +71,7 @@ func (s *Selector) nextCodingCheck(now time.Time, records, due []account.PoolIns
 		if passed, ok := p.coding[id]; ok && (passed || now.Sub(r.CodingResultAt) < time.Duration(p.cfg.SuspectHours)*time.Hour) {
 			continue
 		}
-		if now.Sub(r.CodingProbeAt) < continuationWindow {
+		if now.Sub(r.CodingProbeAt) < continuationWindow || now.Sub(r.FirstToolProbeAt) < continuationWindow {
 			continue
 		}
 		if best.AccountID != 0 {

@@ -34,6 +34,47 @@ func newInspectionItem(t *testing.T, repo *AccountRepository, provider account.P
 	return account.PoolInspection{AccountID: c.ID, Provider: provider}
 }
 
+func TestFirstToolResultRestartAndRecovery(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "first-tool.db")
+	r := openInspectionRepository(t, path)
+	row := newInspectionItem(t, r, account.ProviderConsole)
+	now := time.Now().UTC()
+	claim := func(v account.PoolInspection, want bool) account.PoolInspection {
+		t.Helper()
+		v.LeaseUntil = now.Add(time.Minute)
+		if ok, err := r.ClaimPoolInspection(ctx, v, now, v.LeaseUntil, 10, 1); ok != want || err != nil {
+			t.Fatalf("claim=%v expected %v: %v", ok, want, err)
+		}
+		return v
+	}
+	stale := row
+	row = claim(row, true)
+	row.FirstToolProbeAt, row.FirstToolResultAt, row.FirstToolPassed = now, now, true
+	if ok, err := r.FinishPoolInspection(ctx, row, time.Time{}); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if err := r.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r = openInspectionRepository(t, path)
+	r.SetContinuationRecoveryEnabled(true)
+	rows, used, _, err := r.PoolInspections(ctx, now)
+	if err != nil || len(rows) != 1 || used != 1 || !rows[0].FirstToolPassed || !rows[0].FirstToolResultAt.Equal(now) ||
+		!rows[0].LastProbe.IsZero() || rows[0].Verdict() != "" {
+		t.Fatalf("persisted first-turn result: %+v used=%d err=%v", rows, used, err)
+	}
+	claim(stale, false)
+	h := account.ContinuationRecovery{AccountID: row.AccountID, Provider: row.Provider, UpstreamModel: "grok-4.7", NextProbeAt: now}
+	if ok, err := r.StartContinuationRecovery(ctx, h); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	rows, used, _, err = r.PoolInspections(ctx, now)
+	if err != nil || len(rows) != 1 || used != 1 || rows[0].FirstToolPassed || !rows[0].FirstToolResultAt.IsZero() {
+		t.Fatalf("hold retained an automatic first-call bonus: %+v used=%d err=%v", rows, used, err)
+	}
+}
+
 func TestPoolInspectionRestartAndFencing(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "pool.db")

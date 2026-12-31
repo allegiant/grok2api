@@ -192,6 +192,49 @@ func TestConsoleCreateAPIKeyBodyUsesConnectEnvelope(t *testing.T) {
 	}
 }
 
+func TestConsoleRejectsUnsatisfiableToolChoiceBeforeForwarding(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	adapter, credential := newConsoleTestAdapter(t, server.URL)
+	const functions = `{"input":"hello","tools":[{"type":"function","name":"lookup"}],"tool_choice":`
+	for _, tc := range []struct{ op, model, body string }{
+		{conversation.OperationResponses, "grok-4.7", `{"input":"hello","tool_choice":"required"}`},
+		{conversation.OperationResponses, "grok-4.7", `{"input":"hello","tools":[],"tool_choice":"required"}`},
+		{conversation.OperationResponses, "grok-4.7", `{"input":"hello","tools":null,"tool_choice":"required"}`},
+		{conversation.OperationResponses, "grok-4.7", `{"input":"hello","tools":[{"type":"namespace"}],"tool_choice":"required"}`},
+		{conversation.OperationResponses, "grok-4.7", functions + `"invalid"}`},
+		{conversation.OperationResponses, "grok-4.7", functions + `{"type":"function"}}`},
+		{conversation.OperationResponses, "grok-4.7", functions + `{"type":"function","name":"Lookup"}}`},
+		{conversation.OperationResponses, "grok-4.7", functions + `{"type":"function","namespace":"other","name":"lookup"}}`},
+		{conversation.OperationResponses, "grok-4.7", functions + `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"removed"}]}}`},
+		{conversation.OperationResponses, "grok-4.5", `{"input":"hello","tools":[{"type":"web_search"}],"tool_choice":"required"}`},
+		{conversation.OperationResponses, "grok-4.5", `{"input":"hello","tools":[{"type":"web_search"},{"type":"function","name":"lookup"}],"tool_choice":{"type":"web_search"}}`},
+		{conversation.OperationMessages, "grok-4.5", `{"messages":[{"role":"user","content":"hello"}],"max_tokens":128,"tools":[{"type":"web_search_20250305","name":"web_search"},{"name":"lookup","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"web_search"}}`},
+	} {
+		t.Run(tc.op, func(t *testing.T) {
+			resp, err := adapter.ForwardResponse(t.Context(), provider.ResponseResourceRequest{
+				Credential: credential, Method: http.MethodPost, Path: "/responses", Model: tc.model,
+				Operation: tc.op, NormalizeBody: true, Body: []byte(tc.body),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != 400 || !strings.Contains(string(body), "tool_choice") || !strings.Contains(string(body), "invalid_request_error") {
+				t.Fatalf("unexpected response %d %s %v for %s", resp.StatusCode, body, err, tc.body)
+			}
+		})
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("got %d unexpected upstream requests", calls.Load())
+	}
+}
+
 func TestConsoleGrok47StreamsThroughDPoPResponses(t *testing.T) {
 	var minted, forwarded atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -209,11 +252,13 @@ func TestConsoleGrok47StreamsThroughDPoPResponses(t *testing.T) {
 			}
 			verifyTestDPoPProof(t, r)
 			var payload struct {
-				Model           string  `json:"model"`
-				MaxOutputTokens int     `json:"max_output_tokens"`
-				Temperature     float64 `json:"temperature"`
-				TopP            float64 `json:"top_p"`
-				Stream          bool    `json:"stream"`
+				Model           string            `json:"model"`
+				MaxOutputTokens int               `json:"max_output_tokens"`
+				Temperature     float64           `json:"temperature"`
+				TopP            float64           `json:"top_p"`
+				Tools           []json.RawMessage `json:"tools"`
+				ToolChoice      json.RawMessage   `json:"tool_choice"`
+				Stream          bool              `json:"stream"`
 				Reasoning       struct {
 					Effort string `json:"effort"`
 				} `json:"reasoning"`
@@ -222,6 +267,9 @@ func TestConsoleGrok47StreamsThroughDPoPResponses(t *testing.T) {
 				t.Errorf("decode Console Responses payload: %v", err)
 				w.WriteHeader(http.StatusBadRequest)
 				return
+			}
+			if len(payload.Tools) != 1 || payload.ToolChoice != nil {
+				t.Errorf("tools=%v tool_choice=%s", payload.Tools, payload.ToolChoice)
 			}
 			if payload.Model != "grok-4.7" || payload.MaxOutputTokens != 500_000 || payload.Temperature != 0.7 || payload.TopP != 0.95 || !payload.Stream || payload.Reasoning.Effort != "low" {
 				t.Errorf("Console Responses payload = %+v", payload)
@@ -243,6 +291,7 @@ func TestConsoleGrok47StreamsThroughDPoPResponses(t *testing.T) {
 			"model":"grok-4.7",
 			"input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}],
 			"max_output_tokens":500000,"temperature":0.7,"top_p":0.95,
+			"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
 			"reasoning":{"effort":"low"},"stream":true
 		}`),
 	})

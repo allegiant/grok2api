@@ -34,6 +34,7 @@ func inspectConversationQuality(body []byte, op audit.Operation, model string, m
 	}
 	q.compatTools = shape.hasToolResult
 	q.preferToolBudget = shape.preferToolBudget && !q.store && orig["previous_response_id"] == nil && orig["conversation"] == nil
+	q.firstAutoTool = shape.firstAutoTool && q.preferToolBudget && q.standalone
 	q.longToolHistory, q.shortFollowup = shape.longToolHistory, shape.shortFollowup
 	q.handoffFollowup = shape.handoffFollowup
 	q.afterToolResult, q.hasToolResult = shape.afterToolResult, shape.hasToolResult

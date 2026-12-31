@@ -116,27 +116,48 @@ func TestCatalogContainsAllConsoleModelsAndAliases(t *testing.T) {
 	}
 }
 
-func TestConsoleToolChoiceRequiresNonEmptyTools(t *testing.T) {
-	for name, payload := range map[string]map[string]any{
-		"missing tools": {"tool_choice": "auto"},
-		"nil tools":     {"tools": nil, "tool_choice": "required"},
-		"empty tools":   {"tools": []any{}, "tool_choice": "auto"},
+func TestConsolePreservesToolChoice(t *testing.T) {
+	spec, _ := Resolve("grok-4.7")
+	const responses = `{"input":"hello","tools":[{"type":"function","name":"lookup"}]`
+	const chat = `{"messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]`
+	const messages = `{"max_tokens":128,"messages":[{"role":"user","content":"hello"}],"tools":[{"name":"lookup","input_schema":{"type":"object"}}]`
+	const named = `{"name":"lookup","type":"function"}`
+	for _, tc := range []struct{ op, body, want string }{
+		{conversation.OperationResponses, responses + `}`, ""},
+		{conversation.OperationResponses, responses + `,"tool_choice":null}`, ""},
+		{conversation.OperationResponses, responses + `,"tool_choice":"auto"}`, `"auto"`},
+		{conversation.OperationResponses, responses + `,"tool_choice":"none"}`, `"none"`},
+		{conversation.OperationResponses, responses + `,"tool_choice":"required"}`, `"required"`},
+		{conversation.OperationResponses, responses + `,"tool_choice":{"type":"function","name":"lookup"}}`, named},
+		{conversation.OperationResponses, responses + `,"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"lookup"}]}}`, `{"mode":"required","tools":[{"name":"lookup","type":"function"}],"type":"allowed_tools"}`},
+		{conversation.OperationResponses, `{"input":"hello","tools":[{"type":"web_search_preview"}],"tool_choice":{"type":"web_search_preview"}}`, `{"type":"web_search"}`},
+		{conversation.OperationResponses, `{"input":"hello","tools":[{"type":"web_search"}],"tool_choice":"required"}`, `"required"`},
+		{conversation.OperationResponses, `{"input":"hello","tools":[{"type":"x_search"}],"tool_choice":{"type":"x_search"}}`, `{"type":"x_search"}`},
+		{conversation.OperationChat, chat + `}`, ""},
+		{conversation.OperationChat, chat + `,"tool_choice":"required"}`, `"required"`},
+		{conversation.OperationChat, chat + `,"tool_choice":{"type":"function","function":{"name":"lookup"}}}`, named},
+		{conversation.OperationMessages, messages + `}`, ""},
+		{conversation.OperationMessages, messages + `,"tool_choice":{"type":"any"}}`, `"required"`},
+		{conversation.OperationMessages, messages + `,"tool_choice":{"type":"tool","name":"lookup"}}`, named},
+		{conversation.OperationMessages, `{"messages":[{"role":"user","content":"hello"}],"max_tokens":128,"tools":[{"type":"web_search_20250305","name":"web_search"},{"name":"lookup","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"web_search"}}`, `{"type":"web_search"}`},
 	} {
-		t.Run(name, func(t *testing.T) {
-			ensureConsoleToolChoicePair(payload)
-			if _, exists := payload["tool_choice"]; exists {
-				t.Fatalf("tool_choice remained without tools: %#v", payload)
+		t.Run(tc.op, func(t *testing.T) {
+			body, options, err := conversation.ConvertRequestWithOptions([]byte(tc.body), spec.UpstreamModel, tc.op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := normalizeConsoleRequest(body, spec, nil, options.AnthropicWebSearchRequired)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload map[string]json.RawMessage
+			if err := json.Unmarshal(out, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(payload["tool_choice"]); got != tc.want || payload["tools"] == nil {
+				t.Fatalf("for %s got %s, want tool_choice=%q", tc.body, out, tc.want)
 			}
 		})
-	}
-
-	payload := map[string]any{
-		"tools":       []any{map[string]any{"type": "web_search"}},
-		"tool_choice": "auto",
-	}
-	ensureConsoleToolChoicePair(payload)
-	if payload["tool_choice"] != "auto" || len(payload["tools"].([]any)) != 1 {
-		t.Fatalf("valid tool/tool_choice pair was changed: %#v", payload)
 	}
 }
 
@@ -154,7 +175,7 @@ func TestNormalizeRequestPreservesToolNumbers(t *testing.T) {
 	}
 }
 
-func TestNormalizeRequestDropsToolChoiceWhenToolsEmpty(t *testing.T) {
+func TestNormalizeRequestDropsOptionalToolChoiceWhenToolsEmpty(t *testing.T) {
 	spec, ok := Resolve("grok-4.5")
 	if !ok {
 		t.Fatal("grok-4.5 missing")
@@ -162,7 +183,7 @@ func TestNormalizeRequestDropsToolChoiceWhenToolsEmpty(t *testing.T) {
 	for name, body := range map[string]string{
 		"missing tools": `{"model":"public","input":"hello","tool_choice":"auto"}`,
 		"null tools":    `{"model":"public","input":"hello","tools":null,"tool_choice":"none"}`,
-		"empty tools":   `{"model":"public","input":"hello","tools":[],"tool_choice":"required"}`,
+		"empty tools":   `{"model":"public","input":"hello","tools":[],"tool_choice":"auto"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			normalized, err := normalizeRequest([]byte(body), spec)
@@ -729,7 +750,7 @@ func TestNormalizeRequestAvoidsClientViewImageToolCollision(t *testing.T) {
 func TestNormalizeRequestDoesNotInjectToolsForConsoleCatalog(t *testing.T) {
 	for _, spec := range catalog {
 		t.Run(spec.PublicID, func(t *testing.T) {
-			body, err := normalizeRequest([]byte(`{"model":"public","input":"hello","tool_choice":"required"}`), spec)
+			body, err := normalizeRequest([]byte(`{"model":"public","input":"hello"}`), spec)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -877,7 +898,7 @@ func TestNormalizeRequestAppliesConsoleCompatibilityBoundary(t *testing.T) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload["response_format"] != nil || payload["reasoning"] != nil || payload["tool_choice"] != "auto" {
+	if payload["response_format"] != nil || payload["reasoning"] != nil || payload["tool_choice"] != "required" {
 		t.Fatalf("payload boundary = %#v", payload)
 	}
 	include, _ := payload["include"].([]any)

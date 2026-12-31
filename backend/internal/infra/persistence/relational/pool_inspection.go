@@ -14,20 +14,23 @@ const inspectedModel = "grok-4.7"
 
 // 时间戳用 Unix 纳秒，避免 PostgreSQL 时间精度截断后租约标识不再相等。
 type poolInspectionModel struct {
-	AccountID      uint64        `gorm:"primaryKey;autoIncrement:false"`
-	Provider       string        `gorm:"size:32;not null"`
-	LastProbe      int64         `gorm:"not null"`
-	LastPass       int64         `gorm:"not null"`
-	Passes         int           `gorm:"not null"`
-	Failures       int           `gorm:"not null"`
-	Signal         string        `gorm:"size:20;not null;default:''"`
-	LeaseUntil     int64         `gorm:"not null;index:idx_pool_inspections_lease"`
-	LeaseStart     int64         `gorm:"not null"`
-	RetryAt        int64         `gorm:"not null;default:0"`
-	CodingProbeAt  int64         `gorm:"not null;default:0"`
-	CodingResultAt int64         `gorm:"not null;default:0"`
-	CodingPassed   bool          `gorm:"not null;default:false"`
-	Account        *accountModel `gorm:"foreignKey:AccountID;references:ID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE"`
+	AccountID         uint64        `gorm:"primaryKey;autoIncrement:false"`
+	Provider          string        `gorm:"size:32;not null"`
+	LastProbe         int64         `gorm:"not null"`
+	LastPass          int64         `gorm:"not null"`
+	Passes            int           `gorm:"not null"`
+	Failures          int           `gorm:"not null"`
+	Signal            string        `gorm:"size:20;not null;default:''"`
+	LeaseUntil        int64         `gorm:"not null;index:idx_pool_inspections_lease"`
+	LeaseStart        int64         `gorm:"not null"`
+	RetryAt           int64         `gorm:"not null;default:0"`
+	CodingProbeAt     int64         `gorm:"not null;default:0"`
+	CodingResultAt    int64         `gorm:"not null;default:0"`
+	CodingPassed      bool          `gorm:"not null;default:false"`
+	FirstToolProbeAt  int64         `gorm:"not null;default:0"`
+	FirstToolResultAt int64         `gorm:"not null;default:0"`
+	FirstToolPassed   bool          `gorm:"not null;default:false"`
+	Account           *accountModel `gorm:"foreignKey:AccountID;references:ID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE"`
 }
 
 func (poolInspectionModel) TableName() string { return "account_pool_inspections" }
@@ -105,6 +108,7 @@ func (r *AccountRepository) PoolInspections(ctx context.Context, now time.Time) 
 			LastProbe: inspectionTime(row.LastProbe), LastPass: inspectionTime(row.LastPass),
 			Passes: row.Passes, Failures: row.Failures, LeaseUntil: inspectionTime(row.LeaseUntil), RetryAt: inspectionTime(row.RetryAt),
 			CodingProbeAt: inspectionTime(row.CodingProbeAt), CodingResultAt: inspectionTime(row.CodingResultAt), CodingPassed: row.CodingPassed,
+			FirstToolProbeAt: inspectionTime(row.FirstToolProbeAt), FirstToolResultAt: inspectionTime(row.FirstToolResultAt), FirstToolPassed: row.FirstToolPassed,
 		})
 	}
 	return items, budget.Used, inspectionTime(budget.PauseUntil), nil
@@ -184,6 +188,7 @@ func (r *AccountRepository) ClaimPoolInspection(ctx context.Context, item accoun
 		// A hold can reset passes without changing the last probe timestamp.
 		// Reject a pre-hold snapshot even just after recovery has released it.
 		if row.LastProbe != inspectionNanos(item.LastProbe) || row.CodingProbeAt != inspectionNanos(item.CodingProbeAt) ||
+			row.FirstToolProbeAt != inspectionNanos(item.FirstToolProbeAt) ||
 			row.Passes != item.Passes || row.LeaseUntil > now.UnixNano() || row.RetryAt > now.UnixNano() {
 			return nil
 		}
@@ -222,7 +227,10 @@ func (r *AccountRepository) FinishPoolInspection(ctx context.Context, item accou
 			}
 			return nil
 		}
-		if row.CodingProbeAt != inspectionNanos(item.CodingProbeAt) {
+		if row.FirstToolProbeAt != inspectionNanos(item.FirstToolProbeAt) {
+			row.FirstToolProbeAt = inspectionNanos(item.FirstToolProbeAt)
+			row.FirstToolResultAt, row.FirstToolPassed = inspectionNanos(item.FirstToolResultAt), item.FirstToolPassed
+		} else if row.CodingProbeAt != inspectionNanos(item.CodingProbeAt) {
 			row.CodingProbeAt = inspectionNanos(item.CodingProbeAt)
 			row.CodingResultAt, row.CodingPassed = inspectionNanos(item.CodingResultAt), item.CodingPassed
 		} else if row.LastProbe == inspectionNanos(item.LastProbe) {
@@ -235,6 +243,7 @@ func (r *AccountRepository) FinishPoolInspection(ctx context.Context, item accou
 			row.Passes, row.Failures, row.Signal = item.Passes, item.Failures, item.Verdict()
 			if row.Failures > 0 {
 				row.CodingResultAt, row.CodingPassed = 0, false
+				row.FirstToolResultAt, row.FirstToolPassed = 0, false
 			}
 		}
 		row.LeaseUntil, row.LeaseStart = 0, 0

@@ -468,6 +468,7 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 type qualityRequest struct {
 	lastReasoning    [32]byte
 	standalone       bool
+	firstAutoTool    bool
 	store            bool
 	checkSummary     bool
 	defaultSummary   bool
@@ -568,6 +569,8 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 		payload["previous_response_id"] == nil && payload["conversation"] == nil
 	request.coding = request.coding && !request.hosted && !request.store && payload["tool_choice"] != "none" &&
 		payload["previous_response_id"] == nil && payload["conversation"] == nil
+	request.firstAutoTool = request.standalone && request.preferToolBudget && !request.coding &&
+		payload["background"] != true && (payload["tool_choice"] == nil || payload["tool_choice"] == "auto")
 	request.largeToolInput = request.preferToolBudget && len(body) >= 128<<10 && payload["tool_choice"] != "none"
 	// History volume affects capacity planning only. A short conversation
 	// with paired client calls has the same evidence as a long one.

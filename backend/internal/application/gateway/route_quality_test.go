@@ -97,6 +97,16 @@ func TestConversationQualityRouting(t *testing.T) {
 	run("editor-next", "grok-4.7", editor, b2)
 	s.pool.coding = nil
 	run("ordinary-new", "grok-4.7", toolFollowupBody(2), c.ID)
+	// A first-call miss must not affect binding, the final receipt, ordinary
+	// conversation or a client-selected function. The model still decides.
+	const automatic = `{"model":"grok-4.7","input":"start","tools":[{"type":"function","name":"any_name"}],"tool_choice":"auto"}`
+	s.pool.firstToolRanks = inspectionRanks{b2: inspectionBothTools, c.ID: -1}
+	run("auto-start", "grok-4.7", automatic, b2)
+	run("auto-start", "grok-4.7", toolFollowupBody(2), b2)
+	run("auto-plain", "grok-4.7", plain, c.ID)
+	run("auto-required", "grok-4.7", strings.Replace(automatic, `"auto"`, `"required"`, 1), c.ID)
+	run("auto-pinned", "Console/grok-4.7", automatic, c.ID)
+	s.pool.firstToolRanks = nil
 	run("deep-explicit", "Console/grok-4.7", toolFollowupBody(497), c.ID)
 	s.pool.historyRanks = nil
 	s.pool.ranks = inspectionRanks{b1: inspectionValid, b2: inspectionFresh, c.ID: inspectionFresh}
