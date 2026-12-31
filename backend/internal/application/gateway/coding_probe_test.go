@@ -103,21 +103,26 @@ func TestCodingProbeArguments(t *testing.T) {
 	for _, tc := range []struct {
 		name, raw string
 		outcome   probeOutcome
+		detail    string
 	}{
-		{"correct zero reasoning", continuationSSE("ok", pass, 0), probePassed},
-		{"incorrect high reasoning", continuationSSE("bad", call("{}"), 20000), probeWrongTool},
-		{"wrong tool", continuationSSE("bad", continuationCall, 25), probeWrongTool},
-		{"text only", continuationSSE("stop", continuationText, 0), probeWrongTool},
-		{"unsolicited text with call", continuationSSE("mixed", continuationText+","+pass, 0), probeWrongTool},
-		{"two calls", continuationSSE("dup", pass+","+pass, 0), probeWrongTool},
-		{"damaged", continuationSSE("bad", pass, 0) + "data: {", probeInconclusive},
-		{"model mismatch", strings.Replace(continuationSSE("ok", pass, 0), "grok-4.7", "other", 1), probeInconclusive},
-		{"missing usage", strings.Replace(continuationSSE("ok", pass, 0), "32200", "0", 1), probeInconclusive},
-		{"incomplete", strings.Replace(continuationSSE("ok", pass, 0), "response.completed", "response.incomplete", 1), probeInconclusive},
+		{"correct zero reasoning", continuationSSE("ok", pass, 0), probePassed, ""},
+		{"incorrect high reasoning", continuationSSE("bad", call("{}"), 20000), probeWrongTool, "argument_mismatch"},
+		{"wrong tool", continuationSSE("bad", continuationCall, 25), probeWrongTool, "unexpected_tool"},
+		{"text only", continuationSSE("stop", continuationText, 0), probeWrongTool, "text_only"},
+		{"unsolicited text with call", continuationSSE("mixed", continuationText+","+pass, 0), probeWrongTool, "extra_text"},
+		{"two calls", continuationSSE("dup", pass+","+pass, 0), probeWrongTool, "multiple_calls"},
+		{"damaged", continuationSSE("bad", pass, 0) + "data: {", probeInconclusive, ""},
+		{"model mismatch", strings.Replace(continuationSSE("ok", pass, 0), "grok-4.7", "other", 1), probeInconclusive, ""},
+		{"missing usage", strings.Replace(continuationSSE("ok", pass, 0), "32200", "0", 1), probeInconclusive, ""},
+		{"incomplete", strings.Replace(continuationSSE("ok", pass, 0), "response.completed", "response.incomplete", 1), probeInconclusive, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, _, _ := scanGeneratedProbe([]byte(tc.raw), &continuationSample{}, 400, want.grade); got != tc.outcome {
+			var detail string
+			if got, _, _ := scanGeneratedProbe([]byte(tc.raw), &continuationSample{}, 400, want.grader(&detail)); got != tc.outcome {
 				t.Errorf("got %s want %s", got, tc.outcome)
+			}
+			if detail != tc.detail {
+				t.Errorf("unexpected probe diagnostic %q", detail)
 			}
 		})
 	}
@@ -145,7 +150,8 @@ func TestCodingProbeDelivery(t *testing.T) {
 					adapter = inspectionConsoleAdapter{fake}
 				}
 				cred := account.Credential{ID: 1, Provider: source}
-				got, usage, backoff := sendPoolProbe(t.Context(), adapter, cred, body, answer.grade, 400)
+				var detail string
+				got, usage, backoff := sendPoolProbe(t.Context(), adapter, cred, body, answer.grader(&detail), 400)
 				if got != tc.want || len(fake.Attempts()) != 1 {
 					t.Fatalf("got %v after %d attempts", got, len(fake.Attempts()))
 				}

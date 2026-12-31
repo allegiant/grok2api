@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"time"
@@ -55,7 +56,7 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 	if !ok || !p.canStart(cfg) {
 		return
 	}
-	lease, err := s.selector.acquirePinned(ctx, t.provider, t.id, 0, thinkingRecoveryModel, t.quota, true, pinnedContinuationCheck, t.scope)
+	lease, err := s.selector.acquirePinned(ctx, t.provider, t.id, 0, thinkingRecoveryModel, t.quota, true, pinnedPoolInspection, t.scope)
 	if lease != nil {
 		defer lease.Release()
 	}
@@ -92,17 +93,18 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 	}
 	var body []byte
 	var grade probeGrader
+	var codingReason, inventoryReason string
 	if opts.firstTool {
 		body, grade = firstToolProbe(rand.Uint64())
 		minimum = 1
 	} else if coding {
 		var answer codingAnswer
 		body, answer = codingProbe(rand.Uint64())
-		grade, minimum = answer.grade, 400
+		grade, minimum = answer.grader(&codingReason), 400
 	} else {
 		var want map[string]inventoryAnswer
 		body, want = inventoryProbeWithRows(rand.Uint64(), rows)
-		grade = inventoryGrader(body, want)
+		grade = inventoryGrader(body, want, &inventoryReason)
 	}
 	now := time.Now().UTC()
 	previousResult := item.Verdict()
@@ -152,12 +154,18 @@ func (s *Service) runPoolProbe(ctx context.Context, item account.PoolInspection,
 			p.mu.Unlock()
 		}
 		if sent {
+			var detail slog.Attr
+			if outcome == probeWrongTool && codingReason != "" {
+				detail = slog.String("coding_failure", codingReason)
+			} else if outcome == probeWrongTool && inventoryReason != "" {
+				detail = slog.String("inventory_failure", inventoryReason)
+			}
 			s.logger.Info("pool_inspection_result", "account_id", t.id, "provider", t.provider, "long", long, "coding", coding, "first_tool", opts.firstTool, "outcome", outcome,
 				"previous_result", previousResult, "result", item.Verdict(),
 				"early", early, "previous_passes", previousPasses, "previous_pass_age_s", previousAge,
 				"current", changed, "passes", item.Passes, "failures", item.Failures, "paused", !pause.IsZero(),
 				"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens,
-				"reasoning_tokens_reported", usage.ReasoningTokensReported, probeCost(usage))
+				"reasoning_tokens_reported", usage.ReasoningTokensReported, probeCost(usage), detail)
 		}
 		if !coding && !opts.firstTool && changed && ctx.Err() == nil && m.cooldown && confirmFailure && outcome == probeWrongTool {
 			s.holdContinuation(final, t, outcome)

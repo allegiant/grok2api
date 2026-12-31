@@ -427,8 +427,9 @@ func TestFilteredHistoryDelivery(t *testing.T) {
 }
 
 func TestFilteredToolHandoffReview(t *testing.T) {
-	for _, route := range []string{"Build", "Console"} {
-		t.Run(route, func(t *testing.T) {
+	for _, scenario := range []string{"Build", "Console", "Console/first_key", "Console/not_saved"} {
+		t.Run(scenario, func(t *testing.T) {
+			route, keyMode, _ := strings.Cut(scenario, "/")
 			f, ids, a := deliveryFixture(t, route)
 			s := f.service
 			s.ConfigureZeroReasoningBlock(false)
@@ -436,7 +437,16 @@ func TestFilteredToolHandoffReview(t *testing.T) {
 			if route == "Console" {
 				p = account.ProviderConsole
 			}
-			s.providers = provider.NewRegistry(filteredDeliveryAdapter{a, p})
+			var adapter provider.ResponseAdapter = filteredDeliveryAdapter{a, p}
+			if keyMode != "" {
+				if err := f.accounts.UpdateConsoleAPIKeyID(t.Context(), ids[0], ""); err != nil {
+					t.Fatal(err)
+				}
+				if keyMode == "first_key" {
+					adapter = burstConsoleAdapter{adapter, f.accounts.UpdateConsoleAPIKeyID}
+				}
+			}
+			s.providers = provider.NewRegistry(adapter)
 			m := s.continuationCheck
 			const lost = `{"type":"reasoning","encrypted_content":"prior-owner"},`
 			body := func(n int) string {
@@ -468,6 +478,16 @@ func TestFilteredToolHandoffReview(t *testing.T) {
 				}
 			}
 			run(228, "r1", 0, 0)
+			if keyMode == "not_saved" {
+				run(229, "r2", 0, 0)
+				if m.history[ids[0]].handoff != nil {
+					t.Fatal("observed a handoff with no persisted key")
+				}
+				return
+			}
+			if e := m.history[ids[0]].handoff; e == nil || e.responseID != "r1" {
+				t.Fatal("first handoff was not observed")
+			}
 			run(228, "retry", 0, 0)
 			run(229, "r2", 0, 1)
 			run(230, "r3", 0, 1)

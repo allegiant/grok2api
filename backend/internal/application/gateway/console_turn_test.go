@@ -158,6 +158,125 @@ func TestConsoleTurnConcurrentQuotaReload(t *testing.T) {
 	}
 }
 
+func TestConsoleTurnLargerThanWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		keep bool
+	}{
+		{"shared", false}, {"interrupted", false}, {"different_binding", false},
+		{"explicit", true}, {"active", true}, {"encrypted", true}, {"different_history", true},
+		{"no_reserve", true}, {"failed_task", true}, {"under_review", true},
+		{"stale_reserve", true}, {"cooling", true}, {"higher_grade", true},
+		{"both_graded", false}, {"exhausted", false},
+		{"within_window", true}, {"better_console", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f, ids := newStallRetryFixture(t)
+			s, build := f.service, f.credentials[0].ID
+			s.providers = provider.NewRegistry(f.adapter, meteredConsoleAdapter{budgetConsoleAdapter{inspectionConsoleAdapter{f.adapter}}})
+			s.pool.ranks = inspectionRanks{ids[0]: inspectionFresh, build: inspectionFresh}
+			now := time.Now().UTC()
+			key := stickySessionKey(resolveBuildSessionIdentity(f.key.ID, account.ProviderBuild, thinkingRecoveryModel, "", "bound", nil).affinityKey)
+			if err := s.selector.sticky.Set(ctx, key, ids[0], now.Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range ids {
+				total := 100
+				left := total
+				if tc.name == "exhausted" {
+					s.pool.ranks[id] = inspectionFresh
+					if id == ids[0] {
+						left = 0
+					}
+				}
+				if tc.name == "better_console" && id == ids[1] {
+					total, left = 200, 200
+					s.pool.ranks[id] = inspectionFresh
+				}
+				if err := f.accounts.SaveQuotaWindows(ctx, id, "", now, []account.QuotaWindow{{
+					AccountID: id, Mode: "console", Remaining: left, Total: total, Source: account.QuotaSourceUpstream, SyncedAt: &now,
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name != "no_reserve" {
+				synced := now
+				if tc.name == "stale_reserve" {
+					synced = now.Add(-time.Hour)
+				}
+				if err := f.accounts.SaveBilling(ctx, account.Billing{AccountID: build, MonthlyLimit: 100, Used: 10, SyncedAt: synced}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			model, body, code := thinkingRecoveryModel, toolFollowupBody(9), ""
+			previous := consoleTurnSpend{accountID: ids[0], results: 9, calls: 5, ticks: 12500000000}
+			switch tc.name {
+			case "explicit":
+				model = "Console/grok-4.7"
+			case "interrupted":
+				code = "client_stream_interrupted"
+			case "active":
+				body = toolHandoffBody(10)
+			case "encrypted":
+				body = strings.Replace(body, `"input":[`, `"input":[{"type":"reasoning","encrypted_content":"old"},`, 1)
+			case "different_history":
+				previous.results--
+			case "failed_task":
+				s.pool.coding = map[uint64]bool{build: false}
+			case "cooling":
+				if err := s.selector.MarkModelAccessDenied(ctx, f.credentials[0], thinkingRecoveryModel, time.Hour); err != nil {
+					t.Fatal(err)
+				}
+			case "higher_grade":
+				s.pool.coding = map[uint64]bool{ids[0]: true}
+			case "both_graded":
+				s.pool.coding = map[uint64]bool{ids[0]: true, build: true}
+			case "under_review":
+				s.pool.pendingReview(build)
+			case "within_window":
+				previous.ticks = 10000000000
+			}
+			s.consoleTurns.Set(key, previous, now)
+			res, err := s.CreateResponse(ctx, Input{ClientKey: f.key, PublicModel: model, PromptCacheSeed: "bound", RequestID: "boundary", Streaming: true, Body: []byte(body)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if _, err := io.ReadAll(res.Body); err != nil {
+				t.Fatal(err)
+			}
+			if id, _, _ := s.selector.sticky.Get(ctx, key, now); id != ids[0] {
+				t.Fatal("changed binding before successful delivery")
+			}
+			want := build
+			if tc.keep {
+				want = ids[0]
+				if tc.name == "better_console" {
+					want = ids[1]
+				}
+			}
+			if tc.name == "different_binding" {
+				if err := s.selector.sticky.Set(ctx, key, ids[2], now.Add(time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res.Finalize(Usage{Reported: true, OutputTokens: 47}, "answer", code)
+			if got := f.adapter.Attempts(); len(got) != 1 || got[0] != want || string(f.adapter.requestBodies[0]) != body {
+				t.Fatalf("attempts %v, want %d without rewriting history", got, want)
+			}
+			if code != "" {
+				want = ids[0]
+			} else if tc.name == "different_binding" {
+				want = ids[2]
+			}
+			if id, _, _ := s.selector.sticky.Get(ctx, key, now); id != want {
+				t.Fatalf("binding %d, want %d", id, want)
+			}
+		})
+	}
+}
+
 func TestConsoleTurnHandoffAcrossTwoRequests(t *testing.T) {
 	ctx := t.Context()
 	f, ids := newStallRetryFixture(t)

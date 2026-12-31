@@ -1086,9 +1086,8 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		trackReasoningRoute(input, qualityInput, operation)
 	trackTurn := trackOrigin && route.Provider == accountdomain.ProviderConsole && qualityInput.preferToolBudget &&
 		selection.stickyKey != "" && !input.skipQualityHold && path == "/responses"
-	var budgetFrom uint64
 	if trackTurn && reserved == nil && qualityInput.newToolTurn {
-		reserved, budgetFrom = s.reserveConsoleTurn(ctx, selection, qualityInput)
+		reserved = s.reserveConsoleTurn(ctx, selection, qualityInput)
 	}
 	responseStartedAt := startedAt
 	transientRetry := input.GrokTransientRetry
@@ -1269,7 +1268,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			"previous_status", status, "outcome", outcome)
 	}
 	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, observation qualityObservation) *Result {
-		if deliveryPlan.switched && !qualityHoldEnabled && (selection == nil || selection.reviewFrom == 0) && response.StatusCode >= 200 && response.StatusCode < 300 {
+		if deliveryPlan.switched && !qualityHoldEnabled && (selection == nil || selection.reviewFrom == 0 && selection.budgetFrom == 0) && response.StatusCode >= 200 && response.StatusCode < 300 {
 			_ = selection.bindDeliveredAccount(ctx, credential.ID)
 		}
 		response.ReplayDelivery.Accept()
@@ -1281,7 +1280,12 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		historyLoss := normalizedMetadata.FilteredReasoning > 0
 		checkSummary := qualityInput.checkSummary || normalizedMetadata.DefaultedReasoningSummary
 		buildRequired := credential.Provider == accountdomain.ProviderBuild && qualityInput.explicitFunction
-		if watchShortText && !lease.QuotaProbe && !historyLoss && response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
+		observeHandoff := historyLoss && observeSummaries && trackOrigin && checkSummary && !lease.QuotaProbe &&
+			qualityInput.handoffFollowup && normalizedMetadata.FilteredToolReasoning == normalizedMetadata.FilteredReasoning
+		// The receiving Console account may have acquired its first key during
+		// this turn. Count it only in the appropriate, separate evidence stream.
+		if (observeHandoff || watchShortText && !lease.QuotaProbe && !historyLoss) &&
+			response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
 			credential = s.withCachedConsoleKey(ctx, credential)
 		}
 		if agent != nil && agent.monitor != nil && continuationAccount(credential) && response.RecoveredPrimaryFailure == nil && len(response.RecoveredAttempts) == 0 {
@@ -1355,16 +1359,13 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 				// Account for paid Console turns before releasing the slot and
 				// scheduling a review that might try to use the same balance.
 				pricedConsole := successful && s.recordConsoleSpend(budget, credential, lease.QuotaMode, usage)
-				if trackTurn && successful && !lease.QuotaProbe {
-					if pricedConsole {
-						s.noteConsoleTurn(selection.stickyKey, qualityInput, accountID, usage.CostInUSDTicks)
-					}
-					if budgetFrom != 0 && accountID != budgetFrom {
-						s.commitTurnBinding(budget, "console_turn_binding", selection.stickyKey, budgetFrom, accountID)
-					}
+				if trackTurn && pricedConsole && !lease.QuotaProbe {
+					s.noteConsoleTurn(selection.stickyKey, qualityInput, accountID, usage.CostInUSDTicks)
 				}
 				if successful && selection != nil && !lease.QuotaProbe {
-					if from := selection.reviewFrom; from != 0 && from != accountID {
+					if from := selection.budgetFrom; from != 0 && from != accountID {
+						s.commitTurnBinding(budget, "console_turn_binding", selection.stickyKey, from, accountID)
+					} else if from := selection.reviewFrom; from != 0 && from != accountID {
 						s.commitTurnBinding(budget, "build_review_binding", selection.stickyKey, from, accountID)
 					} else if idleRetryFrom != 0 && idleRetryFrom != accountID {
 						s.commitTurnBinding(budget, "build_resume_binding", selection.stickyKey, idleRetryFrom, accountID)
@@ -1385,8 +1386,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					s.pool.flagStalledTurn(credential.ID, time.Now())
 					s.noteContinuation(continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope}, eventID, reasoningStall)
 				}
-				if monitor != nil && successful && historyLoss && observeSummaries && trackOrigin && checkSummary &&
-					!lease.QuotaProbe && qualityInput.handoffFollowup && normalizedMetadata.FilteredToolReasoning == normalizedMetadata.FilteredReasoning {
+				if monitor != nil && successful && observeHandoff {
 					s.observeFilteredHandoff(monitor, continuationTarget{credential.Provider, credential.ID, route.ID, quotaMode, accountScope},
 						reasoningRouteKey{input.ClientKey.ID, qualityInput.lastReasoning}, qualityInput.toolResults, normalizedMetadata.FilteredToolReasoning)
 				}

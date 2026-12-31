@@ -104,6 +104,8 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 	}
 	fallback := conversationChoice{route: routes[0]}
 	var choices []conversationChoice
+	var owner conversationChoice
+	var originCandidate account.RoutingCandidate
 	for _, route := range routes {
 		affinityKey := ""
 		var soft bool
@@ -157,7 +159,12 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 				return fallback.route, fallback.session, nil, nil
 			}
 			if ok {
-				origin = 0 // An existing session binding takes precedence.
+				if shared && route.Provider == account.ProviderConsole && request.newToolTurn && len(ranks) > 0 &&
+					operation == audit.OperationResponses && !input.skipQualityHold && !s.qualityRetryConfig().Enabled {
+					if next, lease := s.reserveBuildForConsoleTurn(ctx, input, routes, affinityKey, request, session, id); lease != nil {
+						return next.route, next.session, lease, nil
+					}
+				}
 				if _, eligible := routingCandidateByID(session.values, session.normalCandidates, id); eligible {
 					if route.Provider == account.ProviderBuild && route.UpstreamModel == thinkingRecoveryModel &&
 						request.handoffFollowup && input.Streaming && !input.skipQualityHold && trackReasoningRoute(input, request, operation) {
@@ -169,17 +176,11 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 				}
 			}
 		}
-		// Never resurrect a cooling, exhausted or out-of-scope account. A
-		// busy origin falls through to the usual ranking and capacity path.
+		// A sticky ID can be stale or belong to a later provider. Remember
+		// the eligible owner, but let any live binding win before claiming it.
 		if origin != 0 {
 			if candidate, ok := routingCandidateByID(session.values, session.normalCandidates, origin); ok {
-				lease, err := s.reserveConversationCandidate(ctx, session, candidate)
-				if err != nil {
-					return model.Route{}, nil, nil, err
-				}
-				if lease != nil {
-					return route, session, lease, nil
-				}
+				owner, originCandidate = conversationChoice{route, session}, candidate
 			}
 		}
 		if len(ranks) == 0 {
@@ -203,6 +204,16 @@ func (s *Service) preselectConversation(ctx context.Context, input Input, routes
 		heap.Init(plan)
 		session.normalPlan = plan
 		choices = append(choices, conversationChoice{route, session})
+	}
+
+	if owner.session != nil {
+		lease, err := s.reserveConversationCandidate(ctx, owner.session, originCandidate)
+		if err != nil {
+			return model.Route{}, nil, nil, err
+		}
+		if lease != nil {
+			return owner.route, owner.session, lease, nil
+		}
 	}
 
 	// Reserve just the winner. Another request may take its last slot between

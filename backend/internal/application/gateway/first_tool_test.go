@@ -135,6 +135,51 @@ func TestFirstToolRanksAndExpiry(t *testing.T) {
 	}
 }
 
+func TestFirstToolBonusWithConflictingContinuation(t *testing.T) {
+	now, cfg := time.Now().UTC(), config.DefaultPoolInspectionConfig()
+	review := time.Duration(cfg.SuspectHours) * time.Hour
+	for _, source := range []account.Provider{account.ProviderBuild, account.ProviderConsole} {
+		ranks := inspectionRanks{1: inspectionFresh, 2: inspectionFresh, 3: inspectionFresh, 4: inspectionFresh, 5: inspectionFresh}
+		rows := make([]account.PoolInspection, 5)
+		for i := range rows {
+			rows[i] = account.PoolInspection{AccountID: uint64(i + 1), Provider: source,
+				FirstToolPassed: true, FirstToolResultAt: now.Add(-time.Minute)}
+		}
+		rows[0].CodingResultAt = now.Add(-time.Hour)
+		rows[1].CodingResultAt = now.Add(-review)
+		rows[2].CodingProbeAt = now // no conclusive grade
+		rows[3].CodingResultAt, rows[3].CodingPassed = now, true
+		rows[4].CodingResultAt, rows[4].FirstToolPassed = now, false
+		got := ranks.forFirstTool(cfg, now, rows, rows)
+		if got[1] != inspectionFresh || got[2] != inspectionBothTools || got[3] != inspectionBothTools ||
+			got[4] != inspectionBothTools || got[5] != -1 || ranks[5] != inspectionFresh {
+			t.Errorf("%s: first-tool ranks %v, base %v", source, got, ranks)
+		}
+	}
+}
+
+func TestInspectionInProgressWithholdsBonusOnlyForNewPlans(t *testing.T) {
+	now := time.Now()
+	p := &poolInspector{status: PoolInspectionStatus{Mode: "cooldown", Enabled: true, UpdatedAt: &now},
+		ranks:          inspectionRanks{1: inspectionFresh, 2: inspectionValid, 3: -1},
+		historyRanks:   inspectionRanks{1: inspectionRepeated, 2: inspectionValid, 3: -1},
+		firstToolRanks: inspectionRanks{1: inspectionBothTools, 2: inspectionValid, 3: -1},
+		running:        make(map[uint64]context.CancelFunc)}
+	for _, q := range []qualityRequest{{}, {firstAutoTool: true}, {longToolHistory: true}, {coding: true}} {
+		current := func() inspectionRanks {
+			return p.rankRequest(t.Context(), q).Value(inspectionRanksKey{}).(inspectionRanks)
+		}
+		before := current()
+		p.running[1], p.running[3] = func() {}, func() {}
+		during := current()
+		clear(p.running)
+		after := current()
+		if before[1] <= 0 || during[1] != 0 || during[2] != inspectionValid || during[3] != -1 || after[1] != before[1] {
+			t.Fatalf("before=%v active=%v finished=%v", before, during, after)
+		}
+	}
+}
+
 func TestFirstToolWithUncachedConsole(t *testing.T) {
 	f, a, cs := setupConsoleLookup(t, "empty", "active")
 	s, ctx, now := f.service, t.Context(), time.Now().UTC()

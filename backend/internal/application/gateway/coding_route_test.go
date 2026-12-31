@@ -116,6 +116,41 @@ func TestCodingRankingAndReserve(t *testing.T) {
 	}
 }
 
+func TestPairedToolGradesAreIndependent(t *testing.T) {
+	now := time.Now().UTC()
+	p := &poolInspector{
+		cfg:    config.DefaultPoolInspectionConfig(),
+		status: PoolInspectionStatus{Mode: "cooldown", Enabled: true, UpdatedAt: &now},
+		ranks:  inspectionRanks{1: inspectionFresh, 2: inspectionFresh, 3: inspectionFresh},
+		coding: map[uint64]bool{1: false, 2: true, 4: true},
+	}
+	p.historyRanks = inspectionRanks{1: inspectionRepeated, 2: inspectionFresh, 3: inspectionFresh}
+	get := func(body string) inspectionRanks {
+		q := inspectQualityRequest([]byte(body), 64)
+		r, _ := p.rankRequest(t.Context(), q).Value(inspectionRanksKey{}).(inspectionRanks)
+		return r
+	}
+	history := strings.Replace(toolFollowupBody(8), "I will update the table.", strings.Repeat("a", 2048), 1)
+	history = strings.Replace(history, `"input":[`, `"input":[{"type":"reasoning","encrypted_content":"old"},`, 1)
+	for _, body := range []string{toolHandoffBody(1), toolFollowupBody(8), toolHandoffBody(412), localToolHistory(2), history} {
+		r := get(body)
+		if r[1] >= 0 || r[2] != inspectionCoding || r[3] != inspectionFresh || r[4] != 0 {
+			t.Fatalf("unexpected task ranks: %v", r)
+		}
+	}
+	if p.ranks[1] != inspectionFresh || p.historyRanks[1] != inspectionRepeated || get(`{"input":"hello"}`)[2] != inspectionFresh {
+		t.Fatal("task grades leaked into ordinary rankings")
+	}
+	p.pendingReview(2)
+	if get(toolHandoffBody(2))[2] != 0 {
+		t.Fatal("a coding pass overrode a pending review")
+	}
+	p.status.Mode = "verify"
+	if len(get(toolHandoffBody(2))) != 0 {
+		t.Fatal("verify mode changed routing")
+	}
+}
+
 func TestCodingReserveAcrossProviders(t *testing.T) {
 	choices := make([]conversationChoice, 2)
 	for i, p := range []account.Provider{account.ProviderConsole, account.ProviderBuild} {

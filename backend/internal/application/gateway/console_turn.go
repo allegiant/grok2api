@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
+	"github.com/chenyme/grok2api/backend/internal/domain/model"
 	"github.com/chenyme/grok2api/backend/internal/repository"
 )
 
@@ -87,31 +88,101 @@ func (session *selectionSession) confirmConsoleBalance(ctx context.Context, c ac
 	return false
 }
 
+func (s *Service) previousConsoleTurn(session *selectionSession, q qualityRequest, now time.Time) (consoleTurnSpend, int64) {
+	if _, ok := s.selector.sticky.(repository.StickySessionReplacer); !ok || session.stickyKey == "" {
+		return consoleTurnSpend{}, 0
+	}
+	prev, ok := s.consoleTurns.Get(session.stickyKey, now)
+	if !ok || prev.calls < 2 || prev.results != q.toolResults || prev.ticks <= 0 {
+		return consoleTurnSpend{}, 0
+	}
+	const ticksPerCent = 100_000_000
+	return prev, 1 + (prev.ticks-1)/ticksPerCent
+}
+
+// Only at a clean user boundary on the shared route. If the previous turn
+// exceeded an entire Console window, look for a verified Build peer with
+// fresh headroom. Build percentages are never converted to Console cents.
+func (s *Service) reserveBuildForConsoleTurn(ctx context.Context, input Input, routes []model.Route, affinityKey string, q qualityRequest, session *selectionSession, boundID uint64) (conversationChoice, *accountLease) {
+	now := time.Now().UTC()
+	prev, need := s.previousConsoleTurn(session, q, now)
+	if need == 0 || prev.accountID != boundID {
+		return conversationChoice{}, nil
+	}
+	// The final debit may have removed the old account from the eligible
+	// set. Use its window size only, never offer it a new request.
+	bound, eligible := routingCandidateByID(session.values, session.normalCandidates, boundID)
+	if !eligible {
+		for _, c := range session.values {
+			if c.Credential.ID == boundID && quotaWindowExhausted(c, session.quotaConsumed) &&
+				accountScopeAllowsCandidate(session.provider, input.ClientKey.AccountScope(), c) {
+				bound = c
+				break
+			}
+		}
+	}
+	w := bound.QuotaWindow
+	if w == nil || w.Mode != "console" || w.Source != account.QuotaSourceUpstream || w.Total <= 0 ||
+		(w.ResetAt != nil && !w.ResetAt.After(now)) || need <= int64(w.Total) {
+		return conversationChoice{}, nil
+	}
+	ranks, _ := ctx.Value(inspectionRanksKey{}).(inspectionRanks)
+	minRank := max(inspectionFresh, ranks[prev.accountID])
+	for _, idx := range session.normalCandidates {
+		c := session.values[idx]
+		if c.Credential.Priority < bound.Credential.Priority || ranks[c.Credential.ID] < max(0, ranks[prev.accountID]) {
+			continue
+		}
+		if int64(session.consoleRemaining(c, now)) >= need {
+			return conversationChoice{}, nil
+		}
+		minRank = max(minRank, ranks[c.Credential.ID])
+	}
+	for _, route := range routes {
+		if route.Provider != account.ProviderBuild {
+			continue
+		}
+		next, err := s.selector.beginSelectionSessionForKey(ctx, route.Provider, route.ID, route.UpstreamModel,
+			s.providers.QuotaMode(route.Provider, route.UpstreamModel), affinityKey, nil, false, input.ClientKey.AccountScope())
+		if err != nil || next.stickyKey != session.stickyKey {
+			continue
+		}
+		var indexes []int
+		for _, idx := range next.normalCandidates {
+			c := next.values[idx]
+			if ranks[c.Credential.ID] < minRank || c.Credential.Priority < bound.Credential.Priority ||
+				!continuationAccount(c.Credential) || taskReserve(c, next.quotaConsumed, now) <= 1 {
+				continue
+			}
+			indexes = append(indexes, idx)
+		}
+		if lease := s.reserveTurnPeer(next.requestPlanContext(ctx, q), next, indexes, prev.accountID, now); lease != nil {
+			return conversationChoice{route, next}, lease
+		}
+	}
+	return conversationChoice{}, nil
+}
+
 // At a clean user boundary, prefer a peer that can fund the last turn or
 // at least one additional average call. Preserve account scope, eligibility,
 // priority and inspection quality. No upstream quota lookup on the hot path.
-func (s *Service) reserveConsoleTurn(ctx context.Context, session *selectionSession, q qualityRequest) (*accountLease, uint64) {
-	if _, ok := s.selector.sticky.(repository.StickySessionReplacer); !ok {
-		return nil, 0
-	}
+func (s *Service) reserveConsoleTurn(ctx context.Context, session *selectionSession, q qualityRequest) *accountLease {
 	now := time.Now().UTC()
-	prev, ok := s.consoleTurns.Get(session.stickyKey, now)
-	if !ok || prev.calls < 2 || prev.results != q.toolResults || prev.ticks <= 0 {
-		return nil, 0
+	prev, need := s.previousConsoleTurn(session, q, now)
+	if need == 0 {
+		return nil
 	}
 	bound, ok := routingCandidateByID(session.values, session.normalCandidates, prev.accountID)
 	if !ok {
-		return nil, 0
+		return nil
 	}
 	left := session.consoleRemaining(bound, now)
-	const ticksPerCent = 100_000_000
-	need := 1 + (prev.ticks-1)/ticksPerCent
 	if left <= 0 || int64(left) >= need {
-		return nil, 0
+		return nil
 	}
 	id, ok, err := s.selector.sticky.Get(ctx, session.stickyKey, now)
 	if err != nil || !ok || id != prev.accountID {
-		return nil, 0
+		return nil
 	}
 	minimum := min(need, int64(left)+1+(need-1)/prev.calls)
 	ctx = session.requestPlanContext(s.pool.rankRequest(ctx, q), q)
@@ -126,24 +197,34 @@ func (s *Service) reserveConsoleTurn(ctx context.Context, session *selectionSess
 		}
 		indexes = append(indexes, index)
 	}
+	return s.reserveTurnPeer(ctx, session, indexes, id, now)
+}
+
+func (s *Service) reserveTurnPeer(ctx context.Context, session *selectionSession, indexes []int, from uint64, now time.Time) *accountLease {
 	if len(indexes) == 0 {
-		return nil, 0
+		return nil
 	}
 	plan, err := s.selector.planCandidateIndexes(ctx, session.values, indexes, now, nil)
 	if err != nil {
-		return nil, 0
+		return nil
 	}
-	candidate, ok := plan.Next()
-	if !ok {
-		return nil, 0
+	for candidate, ok := plan.Next(); ok && ctx.Err() == nil; candidate, ok = plan.Next() {
+		lease, err := s.reserveConversationCandidate(ctx, session, candidate)
+		if err != nil {
+			return nil
+		}
+		if lease == nil {
+			continue
+		}
+		if session.provider == account.ProviderBuild && !continuationAccount(lease.Credential) {
+			lease.Release()
+			continue
+		}
+		// Only successful delivery may replace the original binding.
+		session.deferStickyBind, session.budgetFrom = true, from
+		return lease
 	}
-	lease, err := s.reserveConversationCandidate(ctx, session, candidate)
-	if err != nil || lease == nil {
-		return nil, 0
-	}
-	// A failed request must not steal the existing session binding.
-	session.deferStickyBind = true
-	return lease, id
+	return nil
 }
 
 func (s *Service) commitTurnBinding(budget finalizationBudget, event, key string, from, to uint64) {

@@ -238,5 +238,5 @@ func (s *Service) finishContinuationRecovery(ctx context.Context, h account.Cont
 	s.logger.Info("continuation_recovery_result", "account_id", h.AccountID, "provider", h.Provider, "model", h.UpstreamModel,
 		"outcome", outcome, "attempts", attempts, "current", changed, "stage", stage, "next_probe_at", next,
 		"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens,
-		"reasoning_tokens_reported", usage.ReasoningTokensReported, probeCost(usage))
+		"reasoning_tokens_reported", usage.ReasoningTokensReported, probeCost(usage), result.inventoryDetail())
 }

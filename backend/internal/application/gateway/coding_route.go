@@ -22,10 +22,17 @@ func codingTool(kind string, tool map[string]any) bool {
 
 type taskReserveKey struct{}
 
+// The coding probe is itself an automatic, paired function continuation.
+// Use that evidence on the same wire shape without classifying arbitrary
+// function names as local tools or enabling retries for a new request type.
+func (q qualityRequest) useTaskGrades() bool {
+	return q.coding || q.pairedToolTurn
+}
+
 func (session *selectionSession) requestPlanContext(ctx context.Context, request qualityRequest) context.Context {
 	ctx = session.toolPlanContext(ctx, request.preferToolBudget || request.coding)
 	if session.upstreamModel == thinkingRecoveryModel && (session.provider == account.ProviderBuild || session.provider == account.ProviderConsole) &&
-		(request.coding || request.longToolHistory || request.largeToolInput) {
+		(request.useTaskGrades() || request.longToolHistory || request.largeToolInput) {
 		return context.WithValue(ctx, taskReserveKey{}, session.quotaConsumed)
 	}
 	return ctx

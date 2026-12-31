@@ -69,6 +69,16 @@ func TestConversationQualityRouting(t *testing.T) {
 	key := reasoningRouteKey{f.key.ID, inspectQualityRequest([]byte(resumed), 8).lastReasoning}
 	s.reasoningRoutes.Set(key, b2, now)
 	run("lost-session", "grok-4.7", resumed, b2)
+	staleKey := stickySessionKey(resolveBuildSessionIdentity(f.key.ID, account.ProviderBuild, thinkingRecoveryModel, "", "stale-binding", nil).affinityKey)
+	if err := s.selector.sticky.Set(ctx, staleKey, 999999, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	replay := strings.Replace(toolHandoffBody(2), `"input":[`, `"input":[{"type":"reasoning","encrypted_content":"recent"},`, 1)
+	run("stale-binding", "grok-4.7", replay, b2)
+	if id, ok, err := s.selector.sticky.Get(ctx, staleKey, now); err != nil || !ok || id != b2 {
+		t.Fatalf("stale binding still points to %d, want %d: %v", id, b2, err)
+	}
+	run("stale-binding", "grok-4.7", followup, b2)
 	run("tie", "grok-4.7", resumed, c.ID)
 	run("explicit-route", "Console/grok-4.7", resumed, c.ID)
 	s.reasoningRoutes.Set(key, b2, now.Add(-2*continuationWindow))
@@ -82,6 +92,19 @@ func TestConversationQualityRouting(t *testing.T) {
 	s.pool.coding = map[uint64]bool{b2: false, c.ID: true}
 	run("coding-balanced", "grok-4.7", coding, b2)
 	run("coding-next", "grok-4.7", coding, c.ID)
+	// The same follow-up is portable across tools with arbitrary names.
+	// Its completed calls, not the names or the amount of text, matter.
+	s.pool.coding = map[uint64]bool{b1: false, b2: true, c.ID: false}
+	paired := strings.ReplaceAll(toolHandoffBody(2), "lookup", "custom_inventory")
+	run("paired", "grok-4.7", paired, b2)
+	run("new-turn", "grok-4.7", toolFollowupBody(2), b2)
+	run("paired-explicit", "Console/grok-4.7", paired, c.ID)
+	run("unpaired", "grok-4.7", strings.Replace(paired, `"id0"`, `"unknown"`, 1), c.ID)
+	run("no-tool", "grok-4.7", strings.Replace(paired, `"auto"`, `"none"`, 1), c.ID)
+	run("plain-long", "grok-4.7", strings.Replace(plain, "hello", strings.Repeat("x", 160000), 1), c.ID)
+	s.pool.coding = map[uint64]bool{b1: false, b2: false}
+	run("paired", "grok-4.7", paired, b2) // A live binding wins.
+	run("new-paired", "grok-4.7", paired, c.ID)
 	s.pool.coding = nil
 	// A fresh repeat pass wins only on deep tool histories. Existing
 	// affinity and explicit routing must take precedence over this preference.

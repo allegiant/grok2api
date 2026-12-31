@@ -163,41 +163,60 @@ func (want codingAnswer) matches(args string) bool {
 	return err == nil && t == json.Delim('}') && len(seen) == len(want) && strings.TrimSpace(args[d.InputOffset():]) == ""
 }
 
-func (want codingAnswer) grade(items []qualityResponsesOutputItem, toolCall bool) probeOutcome {
-	calls, correct, text := 0, false, false
+// The diagnostic contains only fixed categories, never arguments, tool names
+// or text returned by the provider. It does not change the probe verdict.
+func (want codingAnswer) evaluate(items []qualityResponsesOutputItem, toolCall bool) (probeOutcome, string) {
+	calls, expectedTool, correct, text := 0, false, false, false
 	for _, item := range items {
 		if item.Status != "" && item.Status != "completed" {
-			return probeInconclusive
+			return probeInconclusive, ""
 		}
 		switch item.Type {
 		case "reasoning":
 		case "message":
 			if item.Role != "assistant" {
-				return probeInconclusive
+				return probeInconclusive, ""
 			}
 			for _, p := range item.Content {
 				if p.Type != "output_text" {
-					return probeInconclusive
+					return probeInconclusive, ""
 				}
 				text = text || strings.TrimSpace(p.Text) != ""
 			}
 		case "function_call":
 			var args string
 			if item.CallID == "" || item.Arguments == nil || json.Unmarshal(*item.Arguments, &args) != nil {
-				return probeInconclusive
+				return probeInconclusive, ""
 			}
 			calls++
-			correct = item.Name == "stage_fix" && want.matches(args)
+			expectedTool = item.Name == "stage_fix"
+			correct = expectedTool && want.matches(args)
 		default:
-			return probeInconclusive
+			return probeInconclusive, ""
 		}
 	}
 	switch {
-	case calls == 1 && correct && !text:
-		return probePassed
-	case calls > 0 || text && !toolCall:
-		return probeWrongTool
+	case calls == 0 && text && !toolCall:
+		return probeWrongTool, "text_only"
+	case calls == 0:
+		return probeInconclusive, ""
+	case calls > 1:
+		return probeWrongTool, "multiple_calls"
+	case !expectedTool:
+		return probeWrongTool, "unexpected_tool"
+	case !correct:
+		return probeWrongTool, "argument_mismatch"
+	case text:
+		return probeWrongTool, "extra_text"
 	default:
-		return probeInconclusive
+		return probePassed, ""
+	}
+}
+
+func (want codingAnswer) grader(reason *string) probeGrader {
+	return func(items []qualityResponsesOutputItem, toolCall bool) probeOutcome {
+		result, detail := want.evaluate(items, toolCall)
+		*reason = detail
+		return result
 	}
 }

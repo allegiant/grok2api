@@ -16,8 +16,12 @@ import (
 )
 
 type burstConsoleAdapter struct {
-	guardConsoleAdapter
+	provider.ResponseAdapter
 	save func(context.Context, uint64, string) error
+}
+
+func (a burstConsoleAdapter) Definition() provider.Definition {
+	return testConversationDefinition(a.Provider())
 }
 
 func (a burstConsoleAdapter) ForwardResponse(ctx context.Context, req provider.ResponseResourceRequest) (*provider.Response, error) {
@@ -26,7 +30,7 @@ func (a burstConsoleAdapter) ForwardResponse(ctx context.Context, req provider.R
 			return nil, err
 		}
 	}
-	return a.guardConsoleAdapter.ForwardResponse(ctx, req)
+	return a.ResponseAdapter.ForwardResponse(ctx, req)
 }
 
 func TestBurstConsoleKeyResolvedDuringFirstAttempt(t *testing.T) {

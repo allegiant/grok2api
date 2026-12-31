@@ -484,6 +484,7 @@ type qualityRequest struct {
 	coding           bool
 	largeToolInput   bool
 	preferToolBudget bool
+	pairedToolTurn   bool
 	newToolTurn      bool
 	shortFollowup    bool
 	handoffFollowup  bool
@@ -577,21 +578,16 @@ func inspectQualityRequest(body []byte, minOutput int64) qualityRequest {
 	// History volume affects capacity planning only. A short conversation
 	// with paired client calls has the same evidence as a long one.
 	request.longToolHistory = results >= 64 && request.preferToolBudget
-	if request.hasToolResult && request.preferToolBudget {
-		if choice := payload["tool_choice"]; choice == nil || choice == "auto" {
-			if request.afterToolResult {
-				// Only the background monitor can use this signal, and only
-				// after the selector confirms a change of bound account.
-				request.handoffFollowup = pairedClientFunctions(payload["tools"], items)
-			} else {
-				// A new user turn following another short assistant message.
-				short := strings.TrimSpace(previousShortReply(items, 64)) != ""
-				boundary := !hasReasoningHistory && payload["background"] != true && startsAfterAssistant(items)
-				if (short || boundary) && pairedClientFunctions(payload["tools"], items) {
-					request.shortFollowup, request.newToolTurn = short, boundary
-				}
-			}
-		}
+	choice := payload["tool_choice"]
+	if request.hasToolResult && request.preferToolBudget && (choice == nil || choice == "auto") &&
+		pairedClientFunctions(payload["tools"], items) {
+		// A usable task grade does not imply that the turn can be moved.
+		// Keep the short-answer monitor independent of both decisions.
+		boundary := !request.afterToolResult && startsAfterAssistant(items)
+		request.pairedToolTurn = payload["background"] != true && (request.afterToolResult || boundary)
+		request.handoffFollowup = request.afterToolResult
+		request.newToolTurn = boundary && request.pairedToolTurn && !hasReasoningHistory
+		request.shortFollowup = !request.afterToolResult && strings.TrimSpace(previousShortReply(items, 64)) != ""
 	}
 	return request
 }

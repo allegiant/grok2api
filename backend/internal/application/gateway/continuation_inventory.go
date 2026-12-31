@@ -60,8 +60,10 @@ func replayedInventory(items []qualityResponsesOutputItem, generated []byte) boo
 		history[answer.Batch][call.Name] = answer
 	}
 	for _, batch := range history {
-		if len(batch) == 3 && gradeInventory(items, batch, true) == probePassed {
-			return true
+		if len(batch) == 3 {
+			if result, _ := gradeInventory(items, batch, true); result == probePassed {
+				return true
+			}
 		}
 	}
 	return false

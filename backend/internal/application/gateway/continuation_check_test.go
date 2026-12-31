@@ -74,9 +74,35 @@ func TestContinuationInventoryCheck(t *testing.T) {
 			output = append(output, fmt.Sprintf(`{"type":"function_call","call_id":%q,"name":%q,"arguments":%q}`, name, name, string(args)))
 		}
 		// Correct calls with neither summary nor reasoning tokens must pass.
-		got, _, retry := checkInventory([]byte(continuationSSE("id", strings.Join(output, ","), 0)), want)
-		if got != tc.result || retry != (tc.wrong == 1) {
-			t.Errorf("wrong=%d got %s retry=%t", tc.wrong, got, retry)
+		var detail string
+		got, _, retry := scanGeneratedProbe([]byte(continuationSSE("id", strings.Join(output, ","), 0)), &continuationSample{}, 25000, inventoryGrader(raw, want, &detail))
+		expected := ""
+		if tc.result == probeWrongTool {
+			expected = "argument_mismatch"
+		}
+		if got != tc.result || retry != (tc.wrong == 1) || detail != expected {
+			t.Errorf("wrong=%d got %s retry=%t detail=%q", tc.wrong, got, retry, detail)
+		}
+	}
+	var previous []string
+	for _, item := range req.Input[7:10] {
+		call, _ := json.Marshal(item)
+		previous = append(previous, string(call))
+	}
+	for _, tc := range []struct {
+		output string
+		result probeOutcome
+		detail string
+	}{
+		{continuationText, probeWrongTool, "text_only"},
+		{strings.Join(previous, ","), probeWrongTool, "replayed_batch"},
+		{strings.Join(previous[:2], ","), probeInconclusive, ""},
+	} {
+		var detail string
+		stream := []byte(continuationSSE("id", tc.output, 0))
+		got, _, _ := scanGeneratedProbe(stream, &continuationSample{}, 25000, inventoryGrader(raw, want, &detail))
+		if got != tc.result || detail != tc.detail {
+			t.Errorf("got %s %q, want %s %q", got, detail, tc.result, tc.detail)
 		}
 	}
 	text := continuationSSE("resp", continuationText, 100)

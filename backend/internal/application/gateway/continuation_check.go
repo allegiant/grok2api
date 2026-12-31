@@ -499,7 +499,7 @@ func (s *Service) runContinuationJob(ctx context.Context, j *continuationJob) {
 	s.logger.Info("continuation_check_result", "account_id", j.target.id, "provider", j.target.provider,
 		"signal", j.signal, "outcome", result, "attempts", attempts, "current", current, "queue_wait_ms", queueWait.Milliseconds(),
 		"input_tokens", usage.InputTokens, "output_tokens", usage.OutputTokens, "reasoning_tokens", usage.ReasoningTokens,
-		"reasoning_tokens_reported", usage.ReasoningTokensReported, probeCost(usage))
+		"reasoning_tokens_reported", usage.ReasoningTokensReported, probeCost(usage), check.inventoryDetail())
 	if current && ctx.Err() == nil && m.cooldown {
 		s.holdContinuation(ctx, j.target, result)
 	}
@@ -513,9 +513,17 @@ func probeCost(usage Usage) slog.Attr {
 }
 
 type continuationResult struct {
-	outcome probeOutcome
-	usage   Usage
-	retryAt time.Time
+	outcome          probeOutcome
+	usage            Usage
+	retryAt          time.Time
+	inventoryFailure string
+}
+
+func (r continuationResult) inventoryDetail() slog.Attr {
+	if r.inventoryFailure == "" {
+		return slog.Attr{}
+	}
+	return slog.String("inventory_failure", r.inventoryFailure)
 }
 
 // A timed-out background request is not a wrong answer. Keep it separate
@@ -628,32 +636,40 @@ func (s *Service) probeContinuation(parent context.Context, t continuationTarget
 		return fail, false
 	}
 	sample := &continuationSample{}
-	grade, usage, retry := scanGeneratedInventory(raw, body, want, sample, 25000)
+	var result continuationResult
+	grade, usage, retry := scanGeneratedProbe(raw, sample, 25000, inventoryGrader(body, want, &result.inventoryFailure))
+	result.outcome, result.usage = grade, usage
 	s.recordConsoleSpend(newFinalizationBudget(string(audit.OperationResponses), string(c.Provider)), c, t.quota, usage)
 	if !fixed {
-		return continuationResult{outcome: grade, usage: usage}, retry
+		return result, retry
 	}
-	outcome := referenceOutcome(grade, usage, sample.streamedSummary)
+	result.outcome = referenceOutcome(grade, usage, sample.streamedSummary)
 	s.logger.Info("continuation_reference_result", "account_id", t.id, "provider", t.provider,
 		"streamed_summary", sample.streamedSummary, "input_tokens", usage.InputTokens,
-		"reference_low_input", usage.InputTokens == inventoryReferenceLowInput, "task_grade", grade, "outcome", outcome)
+		"reference_low_input", usage.InputTokens == inventoryReferenceLowInput, "task_grade", grade, "outcome", result.outcome, result.inventoryDetail())
 	// Never apply a reference token count to a randomized second question.
-	return continuationResult{outcome: outcome, usage: usage}, false
+	if result.outcome != probeWrongTool {
+		result.inventoryFailure = ""
+	}
+	return result, false
 }
 
 // Only a metered task with a clean terminal event can request a second
 // opinion. A broken stream or an upstream error must never trigger a retry.
 func scanGeneratedInventory(raw, generated []byte, want map[string]inventoryAnswer, sample *continuationSample, minimum int64) (probeOutcome, Usage, bool) {
-	return scanGeneratedProbe(raw, sample, minimum, inventoryGrader(generated, want))
+	return scanGeneratedProbe(raw, sample, minimum, inventoryGrader(generated, want, nil))
 }
 
 type probeGrader func([]qualityResponsesOutputItem, bool) probeOutcome
 
-func inventoryGrader(generated []byte, want map[string]inventoryAnswer) probeGrader {
+func inventoryGrader(generated []byte, want map[string]inventoryAnswer, failure *string) probeGrader {
 	return func(items []qualityResponsesOutputItem, toolCall bool) probeOutcome {
-		result := gradeInventory(items, want, toolCall)
+		result, reason := gradeInventory(items, want, toolCall)
 		if result == probeInconclusive && toolCall && len(generated) > 0 && replayedInventory(items, generated) {
-			return probeWrongTool
+			result, reason = probeWrongTool, "replayed_batch"
+		}
+		if failure != nil {
+			*failure = reason
 		}
 		return result
 	}
@@ -683,24 +699,25 @@ func scanGeneratedProbe(raw []byte, sample *continuationSample, minimum int64, g
 }
 
 // Accept correct arguments even if usage reports no reasoning.
-func gradeInventory(items []qualityResponsesOutputItem, want map[string]inventoryAnswer, toolCall bool) probeOutcome {
+// Use only fixed reason codes. Never log generated or returned field values.
+func gradeInventory(items []qualityResponsesOutputItem, want map[string]inventoryAnswer, toolCall bool) (probeOutcome, string) {
 	names := map[string]bool{}
 	ids := map[string]bool{}
 	hits := 0
 	text := false
 	for _, v := range items {
 		if v.Status != "" && v.Status != "completed" {
-			return probeInconclusive
+			return probeInconclusive, ""
 		}
 		switch v.Type {
 		case "reasoning":
 		case "message":
 			if v.Role != "assistant" {
-				return probeInconclusive
+				return probeInconclusive, ""
 			}
 			for _, p := range v.Content {
 				if p.Type != "output_text" {
-					return probeInconclusive
+					return probeInconclusive, ""
 				}
 				if p.Text != "" {
 					text = true
@@ -709,37 +726,37 @@ func gradeInventory(items []qualityResponsesOutputItem, want map[string]inventor
 		case "function_call":
 			w, found := want[v.Name]
 			if !found || v.CallID == "" || ids[v.CallID] || names[v.Name] || v.Arguments == nil {
-				return probeInconclusive
+				return probeInconclusive, ""
 			}
 			names[v.Name] = true
 			ids[v.CallID] = true
 			var args string
 			if json.Unmarshal(*v.Arguments, &args) != nil {
-				return probeInconclusive
+				return probeInconclusive, ""
 			}
 			got, valid := parseInventoryAnswer(args)
 			// Only continuation tasks have older batches that require
 			// separate replay verification before grading a mismatch.
 			if !valid || len(want) > 1 && (got.Batch != w.Batch || got.Row != w.Row) {
-				return probeInconclusive
+				return probeInconclusive, ""
 			}
 			if got == w {
 				hits++
 			}
 		default:
-			return probeInconclusive
+			return probeInconclusive, ""
 		}
 	}
 	if len(want) > 0 && len(names) == len(want) {
 		if hits == len(want) {
-			return probePassed
+			return probePassed, ""
 		}
 		if hits <= 1 {
-			return probeWrongTool
+			return probeWrongTool, "argument_mismatch"
 		}
 	}
 	if len(names) == 0 && text && !toolCall {
-		return probeWrongTool
+		return probeWrongTool, "text_only"
 	}
-	return probeInconclusive
+	return probeInconclusive, ""
 }

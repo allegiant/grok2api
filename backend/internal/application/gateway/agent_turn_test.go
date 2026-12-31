@@ -177,5 +177,11 @@ func TestAgentTurnCompatHistory(t *testing.T) {
 		if other := inspectConversationQuality([]byte(edited), op, "grok-4.7", 8); other != q {
 			t.Errorf("%s renaming a client function changed classification", op)
 		}
+		longAnswer := strings.Replace(body, "我先对比一下。", strings.Repeat("a", 2048), 1)
+		for _, raw := range []string{body, longAnswer} {
+			if !inspectConversationQuality([]byte(raw), op, thinkingRecoveryModel, 8).useTaskGrades() {
+				t.Errorf("%s missed paired tool history after an assistant answer", op)
+			}
+		}
 	}
 }

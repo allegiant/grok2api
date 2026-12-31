@@ -21,6 +21,7 @@ type candidateScore struct {
 	billingFresh      bool
 	inFlight          int
 	toolReliability   int
+	taskFailed        bool
 	reserve           int
 	consoleBudget     int
 	remaining         float64
@@ -82,6 +83,9 @@ func candidateScoreBetter(values []account.RoutingCandidate, leftScore, rightSco
 	}
 	if leftKnown != rightKnown {
 		return leftKnown
+	}
+	if leftScore.taskFailed != rightScore.taskFailed {
+		return !leftScore.taskFailed
 	}
 	if leftScore.toolReliability != rightScore.toolReliability && max(leftScore.toolReliability, rightScore.toolReliability) >= inspectionCoding {
 		return leftScore.toolReliability > rightScore.toolReliability
@@ -236,13 +240,8 @@ func (s *Selector) planCandidateIndexesWithHints(ctx context.Context, values []a
 			score.remaining = candidate.Billing.Remaining()
 			score.billingFresh = now.Sub(candidate.Billing.SyncedAt) <= 30*time.Minute
 		}
-		if pass, ok := grades[candidate.Credential.ID]; ok && score.toolReliability > 0 {
-			if pass {
-				score.toolReliability = inspectionCoding
-			} else {
-				score.toolReliability = 0
-			}
-		}
+		pass, graded := grades[candidate.Credential.ID]
+		score.taskFailed = graded && !pass
 		if preferReserve {
 			score.reserve = taskReserve(candidate, taskConsumed, now)
 		}

@@ -30,7 +30,7 @@ func firstToolProbe(seed uint64) ([]byte, probeGrader) {
 		"input":     []obj{{"type": "message", "role": "user", "content": fmt.Sprintf("请调用 %s 读取这条模拟库存记录，参数为 %s。只调用一次，等待工具返回结果。", name, args)}},
 		"reasoning": obj{"effort": "xhigh", "summary": "concise"}, "include": []string{"reasoning.encrypted_content"}, "max_output_tokens": 2500,
 	})
-	return body, inventoryGrader(nil, map[string]inventoryAnswer{name: want})
+	return body, inventoryGrader(nil, map[string]inventoryAnswer{name: want}, nil)
 }
 
 // Reuse the existing early review interval. Results are relevant only to
@@ -57,6 +57,10 @@ func (ranks inspectionRanks) forFirstTool(c settings.PoolInspectionConfig, now t
 		switch {
 		case !r.FirstToolPassed:
 			out[id] = -1
+		case !r.CodingPassed && !r.CodingResultAt.IsZero() && now.Before(r.CodingResultAt.Add(time.Duration(c.SuspectHours)*time.Hour)):
+			// A simple first call cannot settle a recent failed multi-step
+			// check. Keep the base score until recheck or expiry.
+			continue
 		case ranks[id] > 0:
 			out[id] = inspectionBothTools
 		case ranks[id] == 0:

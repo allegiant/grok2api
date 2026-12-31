@@ -96,6 +96,61 @@ func (a inspectionConsoleAdapter) Definition() provider.Definition {
 	return statelessConsoleAdapter{}.Definition()
 }
 
+func TestPoolInspectionSkipsBusyAccountsWithSpareCapacity(t *testing.T) {
+	ctx := t.Context()
+	f := newQualityAttemptFixture(t, scriptedBuildResponse{status: 200})
+	build := f.credentials[0]
+	build.MaxConcurrent = 8
+	if _, err := f.accounts.Update(ctx, build); err != nil {
+		t.Fatal(err)
+	}
+	console, _, err := f.accounts.UpsertByIdentity(ctx, account.Credential{
+		Provider: account.ProviderConsole, Name: "busy", SourceKey: "busy", ConsoleAPIKeyID: "key",
+		EncryptedAccessToken: "fixture", Enabled: true, AuthStatus: account.AuthStatusActive, MaxConcurrent: 8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.adapter.responses[console.ID] = []scriptedBuildResponse{{status: 200}}
+	s := f.service
+	s.providers = provider.NewRegistry(f.adapter, inspectionConsoleAdapter{f.adapter})
+	s.ConfigureContinuationCheck("cooldown")
+	cfg := config.DefaultPoolInspectionConfig()
+	cfg.Enabled = true
+	s.ConfigurePoolInspection(cfg, func() int { return 0 })
+	var leases []*accountLease
+	for _, c := range []account.Credential{build, console} {
+		quota := s.providers.QuotaMode(c.Provider, thinkingRecoveryModel)
+		lease, err := s.selector.AcquirePinned(ctx, c.Provider, c.ID, 0, thinkingRecoveryModel, quota, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(lease.Release)
+		leases = append(leases, lease)
+		// A second real request must still be able to use the spare slots.
+		second, err := s.selector.AcquirePinned(ctx, c.Provider, c.ID, 0, thinkingRecoveryModel, quota, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second.Release()
+	}
+	now := time.Now().UTC()
+	s.inspectPool(ctx, now)
+	s.pool.workers.Wait()
+	rows, used, _, err := f.accounts.PoolInspections(ctx, now)
+	if err != nil || used != 0 || len(rows) != 0 || len(f.adapter.Attempts()) != 0 {
+		t.Fatalf("probed active accounts: calls=%v used=%d rows=%d err=%v", f.adapter.Attempts(), used, len(rows), err)
+	}
+	for _, lease := range leases {
+		lease.Release()
+	}
+	s.inspectPool(ctx, now.Add(2*time.Minute))
+	s.pool.workers.Wait()
+	if got := f.adapter.Attempts(); len(got) != 2 || got[0] == got[1] {
+		t.Fatalf("expected both accounts to be inspected once idle, got %v", got)
+	}
+}
+
 func TestPoolInspectionBothProviders(t *testing.T) {
 	for _, mode := range []string{"verify", "cooldown"} {
 		t.Run(mode, func(t *testing.T) {

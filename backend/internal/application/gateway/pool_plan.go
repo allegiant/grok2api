@@ -223,7 +223,33 @@ func (p *poolInspector) rankRequest(ctx context.Context, request qualityRequest)
 	if len(ranks) == 0 {
 		return ctx
 	}
-	if request.coding && len(p.coding) > 0 {
+	// A proactive probe may already be running when a new request arrives.
+	// Withdraw positive preferences only, leaving bindings and fallback
+	// capacity intact. Never mutate a snapshot held by another request.
+	cloned := false
+	for id := range p.running {
+		if ranks[id] > 0 {
+			if !cloned {
+				ranks = maps.Clone(ranks)
+				cloned = true
+			}
+			delete(ranks, id)
+		}
+	}
+	// Publish one effective rank to normal selection, retries, quota checks
+	// and turn reservations. Never promote an account under review. A recent
+	// task failure ranks below untested peers but does not remove capacity.
+	if request.useTaskGrades() && len(p.coding) > 0 {
+		if !cloned {
+			ranks = maps.Clone(ranks)
+		}
+		for id, pass := range p.coding {
+			if !pass {
+				ranks[id] = -1
+			} else if ranks[id] > 0 {
+				ranks[id] = inspectionCoding
+			}
+		}
 		ctx = context.WithValue(ctx, codingGradesKey{}, p.coding)
 	}
 	return context.WithValue(ctx, inspectionRanksKey{}, ranks)

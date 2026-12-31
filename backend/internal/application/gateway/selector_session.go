@@ -21,6 +21,7 @@ type selectionSession struct {
 	stickyKey        string
 	previousBinding  uint64
 	reviewFrom       uint64
+	budgetFrom       uint64
 	values           []account.RoutingCandidate
 	quotaConsumed    map[accountQuotaConsumptionKey]int
 	normalCandidates []int
@@ -335,7 +336,7 @@ func (session *selectionSession) acquireNormal(ctx context.Context, excluded map
 				if candidate.Credential.ID != stickyID {
 					continue
 				}
-				lease, err := session.selector.acquirePinnedCapacity(ctx, candidate.Credential, &session.materialFailures, false)
+				lease, err := session.selector.acquirePinnedCapacity(ctx, candidate.Credential, &session.materialFailures, pinnedNormal)
 				if err != nil {
 					if errors.Is(err, errRoutingCredentialStale) {
 						session.markCandidateStale(stickyID)
